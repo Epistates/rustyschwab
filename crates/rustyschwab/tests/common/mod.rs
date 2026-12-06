@@ -60,6 +60,13 @@ pub fn mock_client_with(
     (SchwabClient::new(config).unwrap(), dir, tokens)
 }
 
+/// The longest baseline age a risk policy accepts (1 to 60,000 ms), for the
+/// fixtures of tests that aren't about freshness: a runner that stalls for
+/// seconds between reconciling and an order mustn't make their baseline
+/// stale. The tests that are about freshness date their baselines or set
+/// their own limits.
+pub const MAX_SNAPSHOT_AGE_MS: i64 = 60_000;
+
 /// Record in `database` that Schwab calls each of `symbols` plain common
 /// stock, as the built-in risk provider's screen of a buy of it would have,
 /// for tests that reserve or check through the provider directly.
