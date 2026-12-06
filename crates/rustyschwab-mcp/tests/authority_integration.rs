@@ -70,7 +70,18 @@ fn grants() -> Value {
         }
     ])
 }
+/// The longest baseline age the risk policy accepts (1 to 60,000 ms). The
+/// tests that share `setup` are about the gateway, not freshness, so a runner
+/// that stalls for seconds between setup and an order mustn't make their
+/// baseline stale. `gateway_refuses_an_order_on_a_stale_baseline` covers the
+/// stale refusal with a baseline dated past this limit.
+const MAX_SNAPSHOT_AGE_MS: i64 = 60_000;
 async fn setup() -> Setup {
+    setup_with_baseline(chrono::Utc::now().timestamp_millis()).await
+}
+/// `setup`, with account A's baseline reconciled as of `baseline_at` (Unix
+/// milliseconds).
+async fn setup_with_baseline(baseline_at: i64) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let broker = MockServer::start().await;
     let mut config = SchwabConfig::default();
@@ -99,7 +110,7 @@ async fn setup() -> Setup {
     db.reconcile_snapshot(
         "A",
         0,
-        chrono::Utc::now().timestamp_millis(),
+        baseline_at,
         json!({"securitiesAccount":{"positions":[],"currentBalances":{"availableFunds":1000}}}),
         vec![],
     )
@@ -113,7 +124,7 @@ async fn setup() -> Setup {
                 max_open_quantity: 2.into(),
                 max_open_notional: 100.into(),
                 max_position_quantity: 10.into(),
-                max_snapshot_age_ms: 5000,
+                max_snapshot_age_ms: MAX_SNAPSHOT_AGE_MS,
                 max_daily_loss: None,
                 option_multipliers: Default::default(),
             },
@@ -465,6 +476,37 @@ async fn gateway_reports_broker_rejections_with_a_typed_envelope() {
             .is_some_and(|m| !m.contains("Symbol not tradable")),
         "broker detail must not cross the gateway: {result}"
     );
+    s.broker.verify().await;
+}
+
+/// The gateway won't trade on a baseline older than the policy allows: the
+/// order is refused with a typed envelope and never reaches the broker. The
+/// baseline is dated past the limit, so the refusal doesn't depend on how
+/// fast the runner is.
+#[tokio::test]
+async fn gateway_refuses_an_order_on_a_stale_baseline() {
+    let stale_at = chrono::Utc::now().timestamp_millis() - MAX_SNAPSHOT_AGE_MS - 1_000;
+    let s = setup_with_baseline(stale_at).await;
+    Mock::given(method("POST"))
+        .and(path("/trader/v1/accounts/A/orders"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(&s.broker)
+        .await;
+    let order = order("gateway-stale");
+    approve(&s, &order).await;
+    let lease: Value = post(&s, "/v1/lease", 't', json!({"action":"acquire"}))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let request = json!({"request_id":uuid::Uuid::new_v4().to_string(),"account_hash":"A","action":{"kind":"place","order":order},"lease":lease});
+    let response = post(&s, "/v1/orders", 't', request).await;
+    assert_eq!(response.status(), 200);
+    let result: Value = response.json().await.unwrap();
+    assert_eq!(result["status"], "rejected", "{result}");
+    assert_eq!(result["error"]["kind"], "baseline_stale", "{result}");
+    assert_eq!(result["error"]["account"], "A", "{result}");
     s.broker.verify().await;
 }
 
