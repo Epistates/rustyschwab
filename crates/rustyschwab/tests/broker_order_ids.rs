@@ -1035,11 +1035,12 @@ async fn a_replacement_names_the_order_it_replaces_by_a_whole_number() {
 
 /// The repair for a file that fails the open check (edited by hand past
 /// its migration) is the migration's own audited canonicalization, run on
-/// demand. Listing the changes first changes nothing. Applying them, in an
-/// operator's name, rewrites or sets aside every stored order ID that is
-/// not one (orders, accepted submissions and reservations alike), audits
-/// each as the migration does, and the file opens. A second run finds
-/// nothing to do.
+/// demand. Listing the changes first changes nothing, and each change
+/// reads as one line naming the table, the row and what the ID becomes.
+/// Applying them, in an operator's name, rewrites or sets aside every
+/// stored order ID that is not one (orders, accepted submissions and
+/// reservations alike), audits each as the migration does, and the file
+/// opens. A second run finds nothing to do.
 #[tokio::test]
 async fn a_state_file_that_fails_the_open_check_is_repaired_on_demand() {
     let dir = tempfile::tempdir().unwrap();
@@ -1106,10 +1107,16 @@ async fn a_state_file_that_fails_the_open_check_is_repaired_on_demand() {
     ];
     let database = StateDatabase::new(path.clone());
     let before = everything();
+    let listed = database.order_id_repairs().await.unwrap();
     assert_eq!(
-        changes(database.order_id_repairs().await.unwrap()),
-        expected
+        listed.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        [
+            "orders (account …A): \"007\" -> \"7\"".to_string(),
+            format!("submissions (submission {attempt}): \"abc\" -> set aside"),
+            "reservations (reservation moving): \"+8\" -> \"8\"".to_string(),
+        ]
     );
+    assert_eq!(changes(listed), expected);
     assert!(matches!(
         database.repair_order_ids(" ").await,
         Err(Error::InvalidParameter(_))
