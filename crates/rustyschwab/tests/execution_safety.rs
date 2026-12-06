@@ -31,7 +31,7 @@ fn limits() -> PortfolioLimits {
         max_open_quantity: 100.into(),
         max_open_notional: 10_000.into(),
         max_position_quantity: 200.into(),
-        max_snapshot_age_ms: 5000,
+        max_snapshot_age_ms: common::MAX_SNAPSHOT_AGE_MS,
         max_daily_loss: None,
         option_multipliers: Default::default(),
     }
