@@ -144,6 +144,10 @@ jobs:
           MUTANTS_RESULT: ${{ needs.mutants.result }}
           SELFTEST_RESULT: ${{ needs.mutant-runner-selftest.result }}
         run: |
+          # A download that matched no artifact leaves no folder (no shard
+          # had a marker, on a clean run), and `find` on a missing folder
+          # fails the step. An empty folder means the same: nothing found.
+          mkdir -p reports markers
           status=0
           for shard in 0 1 2 3 4 5 6 7; do
             outcomes="reports/mutants-shard-$shard/outcomes.json"
