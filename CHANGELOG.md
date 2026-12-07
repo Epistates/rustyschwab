@@ -691,9 +691,14 @@ understated, so ETF support is left to a later release on purpose.
   These are notices, not vulnerabilities. The crates stay on chrono for now
   because its types are part of their public API and replacing them is a
   breaking change.
+- rustls 0.23.48 in the lockfiles. The streamer's WebSocket and the OAuth
+  callback server now use rustls's aws-lc-rs crypto provider, which offers
+  post-quantum key exchange (X25519MLKEM768) by default. They used the ring
+  provider, which 0.23.48 deprecates because it has no post-quantum
+  algorithms. Both providers were already built into the SDK.
 - Every other compatible update in the lockfiles (rustix 1.1.6, openssl
   0.10.82, uuid 1.29.3, rustls-webpki 0.103.17, keyring-core 1.1.0,
-  serde_with 3.25.0, clap 4.6.9 and others).
+  serde_with 3.25.0, clap 4.6.10 and others).
 - The minimum dependency versions the manifests declare are raised to ones
   the crates build with. `serde_json = "1.0"` allowed 1.0.0, which has no
   `float_roundtrip` feature; metrics 0.24.0 to 0.24.2 and anyhow 1.0.1 do

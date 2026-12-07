@@ -87,13 +87,15 @@ fn limits() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
 ///
 /// With rustls, the configuration is built here: ring and aws-lc-rs are both
 /// in the dependency tree, so rustls cannot choose a process-level crypto
-/// provider, and the certificate verifier is the operating system's, as for
-/// reqwest's rustls backend. With native-tls (which wins when both features
-/// are on, as in reqwest), tungstenite builds the platform connector itself.
+/// provider. The provider is aws-lc-rs, whose defaults include post-quantum
+/// key exchange, and the certificate verifier is the operating system's, as
+/// for reqwest's rustls backend. With native-tls (which wins when both
+/// features are on, as in reqwest), tungstenite builds the platform connector
+/// itself.
 #[cfg(all(feature = "rustls", not(feature = "native-tls")))]
 fn tls_connector() -> Result<Option<Connector>> {
     use rustls_platform_verifier::BuilderVerifierExt;
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .and_then(|builder| builder.with_platform_verifier())

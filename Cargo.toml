@@ -112,11 +112,13 @@ tower = "0.5.3"
 
 # Security - Best-in-class 2026
 ring = "0.17"
-# "ring" feature: lets the callback server pick the ring CryptoProvider
-# explicitly — both ring and aws-lc-rs end up in the dependency tree, so
-# rustls cannot auto-select a process-level provider.
+# "aws_lc_rs" feature: lets the callback server and the streamer pick the
+# aws-lc-rs CryptoProvider (post-quantum key exchange by default) explicitly,
+# since both ring and aws-lc-rs end up in the dependency tree and rustls
+# cannot auto-select a process-level provider. rustls 0.23.48 deprecated the
+# ring provider for its lack of post-quantum algorithms.
 # 0.23.46 fixes RUSTSEC-2026-0346..0349.
-rustls = { version = "0.23.46", features = ["ring"] }
+rustls = { version = "0.23.46", features = ["aws_lc_rs"] }
 # The operating system's trust store for the streamer's WebSocket, the same
 # verifier reqwest's rustls backend uses for HTTPS.
 rustls-platform-verifier = "0.7"

@@ -115,7 +115,7 @@ otel = [
     "dep:tracing-opentelemetry",
     "dep:metrics-opentelemetry",
 ]
-# The streamer's WebSocket gets an explicit rustls configuration (ring
+# The streamer's WebSocket gets an explicit rustls configuration (aws-lc-rs
 # provider, platform verifier): both ring and aws-lc-rs are in the tree, so
 # rustls cannot pick a process-level provider on its own. The tungstenite
 # roots feature only compiles in its rustls connector; its roots go unused.
