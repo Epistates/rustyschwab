@@ -22,6 +22,10 @@ A release of `rustyschwab-mcp` alone. The `rustyschwab` and
   `rustyschwab-mcp` 0.3.0 made before 2026-12-07, and any
   `cargo install --locked` of 0.3.0. Reinstalling 0.3.1 fixes it:
   `cargo install rustyschwab-mcp --locked`.
+- url 2.5.9, for RUSTSEC-2026-0592, and rustix 1.1.6, for
+  RUSTSEC-2026-0486, in the lockfile that `cargo install --locked` uses.
+- pin-project-lite 0.2.19, replacing 0.2.17, which was yanked for a
+  soundness bug.
 
 ## [0.3.0] - 2026-10-24
 
