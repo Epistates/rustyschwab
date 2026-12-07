@@ -1262,9 +1262,9 @@ impl AuthManager {
             // never arrive.
             let (chain, key) = callback_tls_identity(&self.config)?;
 
-            // Pick the aws-lc-rs provider explicitly (its defaults include
-            // post-quantum key exchange): both ring and aws-lc-rs are in the
-            // dependency tree, so rustls cannot auto-select one.
+            // Name the aws-lc-rs provider (its defaults include post-quantum
+            // key exchange), so the choice never depends on which rustls
+            // features other crates switch on or on a process default.
             let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let server_config = rustls::ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()

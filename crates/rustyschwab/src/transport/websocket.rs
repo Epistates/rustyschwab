@@ -85,11 +85,11 @@ fn limits() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
 
 /// The TLS connector for `wss://`, matching the HTTP client's backend.
 ///
-/// With rustls, the configuration is built here: ring and aws-lc-rs are both
-/// in the dependency tree, so rustls cannot choose a process-level crypto
-/// provider. The provider is aws-lc-rs, whose defaults include post-quantum
-/// key exchange, and the certificate verifier is the operating system's, as
-/// for reqwest's rustls backend. With native-tls (which wins when both
+/// With rustls, the configuration is built here. The crypto provider is named
+/// (aws-lc-rs, whose defaults include post-quantum key exchange) so the
+/// choice never depends on which rustls features other crates switch on or
+/// on a process default, and the certificate verifier is the operating
+/// system's, as for reqwest's rustls backend. With native-tls (which wins when both
 /// features are on, as in reqwest), tungstenite builds the platform connector
 /// itself.
 #[cfg(all(feature = "rustls", not(feature = "native-tls")))]
