@@ -354,12 +354,12 @@ async fn the_callback_server_serves_a_configured_trusted_certificate() {
         .1
         .into_owned();
 
-    // A client that trusts the local CA and nothing else (rustls on ring,
-    // as the workspace pins it).
+    // A client that trusts the local CA and nothing else (rustls on
+    // aws-lc-rs, as the workspace configures it).
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.der().clone()).unwrap();
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
