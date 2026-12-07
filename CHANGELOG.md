@@ -64,6 +64,15 @@ how fast the machine ran.
   `Retry-After`), the audit trail's and activity log's times, and the
   paper venue keep the system's clock. Durations are still measured with
   `Instant`.
+- **MCP server and authority:** each principal's journal is kept on the
+  client's clock, and so are the decisions read from it: an approval the
+  client's user gives, a delegation's end, the daily budget's trading day,
+  when an interrupted dispatch counts as stranded, the dead-man switch's
+  lookback, an operator's list of pending intents, and the server time
+  `get_server_status` reports. Identity and credential expiries and the
+  stream cache's freshness, which are judged against times others set,
+  keep the system's clock. `Backend::clock` returns the clock a backend
+  keeps its state by.
 
 ### Changed — a timeout names the failure behind it
 

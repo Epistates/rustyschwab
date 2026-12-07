@@ -42,6 +42,8 @@ struct Setup {
     _dir: tempfile::TempDir,
     broker: MockServer,
     client: Arc<SchwabClient>,
+    /// The client's clock, stopped at setup.
+    clock: Arc<ManualClock>,
     url: String,
     policy: std::path::PathBuf,
     task: tokio::task::JoinHandle<()>,
@@ -88,7 +90,7 @@ async fn setup_with_baseline_age(age_ms: i64) -> Setup {
     let clock = Arc::new(ManualClock::new(chrono::Utc::now()));
     let baseline_at = clock.now().timestamp_millis() - age_ms;
     let mut config = SchwabConfig::default();
-    config.client.clock = clock;
+    config.client.clock = clock.clone();
     config.oauth.app_key = "k".repeat(32);
     config.oauth.app_secret = "s".repeat(16);
     config.oauth.tokens_file = dir.path().join("tokens.json");
@@ -171,6 +173,7 @@ async fn setup_with_baseline_age(age_ms: i64) -> Setup {
         _dir: dir,
         broker,
         client,
+        clock,
         url,
         policy,
         task,
@@ -522,6 +525,49 @@ async fn gateway_refuses_an_order_on_a_stale_baseline() {
     assert_eq!(result["error"]["kind"], "baseline_stale", "{result}");
     assert_eq!(result["error"]["account"], "A", "{result}");
     s.broker.verify().await;
+}
+
+/// An operator's list of intents awaiting approval covers the hours asked
+/// for by the client's clock: one last asked for exactly an hour ago is
+/// listed, one a millisecond older is not.
+#[tokio::test]
+async fn pending_intents_cover_exactly_the_hours_asked_by_the_clients_clock() {
+    use rustyschwab::broker::TradingBackend;
+    use rustyschwab::execution::OrderJournal;
+    let s = setup().await;
+    let asked_at = s.clock.now();
+    let journal = OrderJournal::with_clock(
+        s.client
+            .principal_journal_path(&rustyschwab_mcp::policy::digest(b"desk")),
+        s.clock.clone(),
+    );
+    let args = json!({"account_hash": "A", "order": order("pending")});
+    let digest = rustyschwab_mcp::policy::intent_digest("place_order", &args);
+    journal
+        .record_intent("desk", &digest, "place_order", &args)
+        .await
+        .unwrap();
+    for (after_ms, listed) in [(3_600_000, true), (3_600_001, false)] {
+        s.clock
+            .set(asked_at + chrono::Duration::milliseconds(after_ms));
+        let pending: Value = post(
+            &s,
+            "/v1/operator",
+            'o',
+            json!({"action": "pending", "principal": "desk", "hours": 1}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        let digests: Vec<&str> = pending["intents"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{pending}"))
+            .iter()
+            .filter_map(|i| i["digest"].as_str())
+            .collect();
+        assert_eq!(digests.contains(&digest.as_str()), listed, "{after_ms} ms");
+    }
 }
 
 #[tokio::test]
