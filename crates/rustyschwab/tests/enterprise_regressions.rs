@@ -944,7 +944,7 @@ async fn dispatch_revalidation_runs_after_quota_and_before_wire() {
     }
     let server = MockServer::start().await;
     let (base, _dir, _) = client(&server, false);
-    let mut config = SchwabConfig::builder()
+    let mut config = rustyschwab::config::ConfigBuilder::new()
         .oauth(base.auth_manager().config().clone())
         .client(base.client_config().clone())
         .streaming(None)

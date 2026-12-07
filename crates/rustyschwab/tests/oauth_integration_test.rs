@@ -9,7 +9,7 @@
 use rustyschwab::auth::AuthManager;
 use rustyschwab::auth::OAuthConfig;
 use rustyschwab::auth::TokenStoreKind;
-use rustyschwab::config::{ClientConfig, SchwabConfig};
+use rustyschwab::config::{ClientConfig, ConfigBuilder, SchwabConfig};
 use std::time::Duration;
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -20,7 +20,7 @@ fn create_test_config(mock_server_uri: &str) -> SchwabConfig {
     client.base_url = mock_server_uri.to_string();
     client.timeout = Duration::from_secs(10);
     client.user_agent = "rustyschwab-test/0.1.0".to_string();
-    SchwabConfig::builder()
+    ConfigBuilder::new()
         .oauth(OAuthConfig {
             app_key: "12345678901234567890123456789012".to_string(), // 32 chars (valid length)
             app_secret: "1234567890123456".to_string(),              // 16 chars (valid length)

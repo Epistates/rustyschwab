@@ -1628,7 +1628,7 @@ mod tests {
     ) -> (tempfile::TempDir, AuthorizedServer) {
         let dir = tempfile::tempdir().unwrap();
         let client = rustyschwab::SchwabClient::new(
-            rustyschwab::SchwabConfig::builder()
+            rustyschwab::config::ConfigBuilder::new()
                 .oauth(rustyschwab::OAuthConfig {
                     app_key: "k".repeat(32),
                     app_secret: "s".repeat(16),

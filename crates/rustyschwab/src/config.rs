@@ -24,7 +24,7 @@ const ALLOWED_API_DOMAINS: &[&str] = &[
 /// `*.localhost` name inherits their trust (or their plain `http`/`ws`).
 const LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost"];
 
-/// Everything a client needs. Build one with [`SchwabConfig::builder`],
+/// Everything a client needs. Build one with [`ConfigBuilder`],
 /// [`SchwabConfig::from_env`] or [`SchwabConfig::from_file`], or start from
 /// [`SchwabConfig::default`] and set its fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,11 +255,6 @@ impl Default for RateLimitConfig {
 }
 
 impl SchwabConfig {
-    /// A builder that starts from [`SchwabConfig::default`].
-    pub fn builder() -> ConfigBuilder {
-        ConfigBuilder::new()
-    }
-
     /// Validates that all configured URLs are from allowed domains (SSRF prevention).
     ///
     /// This security check prevents configuration injection attacks where an attacker
@@ -656,6 +651,29 @@ mod tests {
         assert_eq!(config.oauth.app_key, "test_key");
         assert_eq!(config.oauth.app_secret, "test_secret");
         assert_eq!(config.client.timeout, Duration::from_secs(60));
+    }
+
+    /// The builder's clock is the one the client and its state store judge
+    /// by, and `client` replaces the clock set before it.
+    #[test]
+    fn the_builder_sets_the_clock_the_client_judges_by() {
+        let at = chrono::DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        let stopped = || -> Arc<dyn Clock> { Arc::new(crate::clock::ManualClock::new(at)) };
+        let config = ConfigBuilder::new()
+            .app_key("key")
+            .app_secret("secret")
+            .clock(stopped())
+            .build()
+            .unwrap();
+        assert_eq!(config.client.clock.now(), at);
+        let replaced = ConfigBuilder::new()
+            .app_key("key")
+            .app_secret("secret")
+            .clock(stopped())
+            .client(ClientConfig::default())
+            .build()
+            .unwrap();
+        assert_ne!(replaced.client.clock.now(), at);
     }
 
     #[test]

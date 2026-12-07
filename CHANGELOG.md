@@ -36,7 +36,7 @@ each migration.
     of `String`.
   - Eight modules of `rustyschwab-mcp` are private.
   - `SchwabConfig` and `ClientConfig` are `#[non_exhaustive]`: build a
-    `SchwabConfig` with `SchwabConfig::builder()`, or start from `default()`
+    `SchwabConfig` with `config::ConfigBuilder`, or start from `default()`
     and set its fields.
 
 ### Changed — the clock is part of the configuration
@@ -51,13 +51,13 @@ how fast the machine ran.
   `#[non_exhaustive]`, so they can no longer be written as struct
   literals, with or without `..Default::default()`. Their fields stay
   public. Migration: replace `SchwabConfig { oauth, client, streaming }`
-  with `SchwabConfig::builder().oauth(oauth).client(client).streaming(streaming).build()?`,
+  with `ConfigBuilder::new().oauth(oauth).client(client).streaming(streaming).build()?`,
   and a `ClientConfig { .. }` literal with `ClientConfig::default()` and
   the fields you change set on it.
 - **Added (Rust):** the `clock` module, with the `Clock` trait,
   `SystemClock` and `ManualClock`; the `ClientConfig::clock` field, which
-  is not saved with the configuration; `SchwabConfig::builder()`;
-  `ConfigBuilder::oauth`, `client`, `streaming` and `clock`; and
+  is not saved with the configuration; `ConfigBuilder::oauth`, `client`,
+  `streaming` and `clock`; and
   `StateDatabase::with_clock`, `StateDatabase::clock` and
   `OrderJournal::with_clock` for a store or journal built on its own.
 - Readings compared only with times Schwab sets (token lifetimes,

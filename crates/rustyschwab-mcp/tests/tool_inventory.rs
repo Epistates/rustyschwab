@@ -67,7 +67,7 @@ const EXPECTED_TOOLS: &[&str] = &[
 fn server() -> (SchwabMcp, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let dummy = rustyschwab::SchwabClient::new(
-        rustyschwab::SchwabConfig::builder()
+        rustyschwab::config::ConfigBuilder::new()
             .oauth(rustyschwab::OAuthConfig {
                 app_key: "x".repeat(32),
                 app_secret: "y".repeat(16),
