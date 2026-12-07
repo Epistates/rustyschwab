@@ -3,7 +3,12 @@
 
 use chrono::{Duration as CDuration, Utc};
 use rustyschwab::auth::{FileTokenStore, TokenSet, TokenStore, TokenStoreKind};
+use rustyschwab::clock::ManualClock;
+use rustyschwab::execution::OrderJournal;
+use rustyschwab::storage::StateDatabase;
 use rustyschwab::{SchwabClient, SchwabConfig};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use wiremock::MockServer;
 
@@ -60,20 +65,35 @@ pub fn mock_client_with(
     (SchwabClient::new(config).unwrap(), dir, tokens)
 }
 
-/// The longest baseline age a risk policy accepts (1 to 60,000 ms), for the
-/// fixtures of tests that aren't about freshness: a runner that stalls for
-/// seconds between reconciling and an order mustn't make their baseline
-/// stale. The tests that are about freshness date their baselines or set
-/// their own limits.
-pub const MAX_SNAPSHOT_AGE_MS: i64 = 60_000;
+/// The baseline age a risk policy trusts when it leaves
+/// `max_snapshot_age_ms` out. The fixtures that use it keep their state on
+/// a [`stopped_clock`], so a runner that stalls between reconciling and an
+/// order does not age the baseline.
+pub const DEFAULT_SNAPSHOT_AGE_MS: i64 = 5_000;
+
+/// A clock stopped at the current time: nothing a store on it keeps ages
+/// unless the test moves it.
+pub fn stopped_clock() -> Arc<ManualClock> {
+    Arc::new(ManualClock::new(Utc::now()))
+}
+
+/// The journal at `path`, its store on a [`stopped_clock`].
+pub fn stopped_journal(path: PathBuf) -> OrderJournal {
+    OrderJournal::with_clock(path, stopped_clock())
+}
+
+/// What `database`'s clock reads, in milliseconds since the epoch.
+pub fn now_ms(database: &StateDatabase) -> i64 {
+    database.clock().now().timestamp_millis()
+}
 
 /// Record in `database` that Schwab calls each of `symbols` plain common
 /// stock, as the built-in risk provider's screen of a buy of it would have
 /// now, by the store's clock, for tests that reserve or check through the
 /// provider directly.
-pub fn common_stock(database: &rustyschwab::storage::StateDatabase, symbols: &[&str]) {
+pub fn common_stock(database: &StateDatabase, symbols: &[&str]) {
     let connection = rusqlite::Connection::open(database.path()).unwrap();
-    let screened_at = database.clock().now().timestamp_millis();
+    let screened_at = now_ms(database);
     for symbol in symbols {
         connection
             .execute(

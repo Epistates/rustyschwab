@@ -6,7 +6,7 @@ mod common;
 
 use chrono::TimeDelta;
 use rustyschwab::{
-    clock::{Clock, ManualClock},
+    clock::Clock,
     coordination::Coordinator,
     execution::{ExecutionStore, OrderJournal, SubmissionOutcome, SubmissionRecord},
     risk::{PortfolioLimits, PortfolioRisk, RiskProvider},
@@ -15,7 +15,6 @@ use rustyschwab::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::Arc,
     time::Duration,
 };
 
@@ -34,7 +33,7 @@ fn limits() -> PortfolioLimits {
         max_open_quantity: 100.into(),
         max_open_notional: 10_000.into(),
         max_position_quantity: 200.into(),
-        max_snapshot_age_ms: common::MAX_SNAPSHOT_AGE_MS,
+        max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
         max_daily_loss: None,
         option_multipliers: Default::default(),
     }
@@ -48,7 +47,7 @@ async fn baseline(journal: &OrderJournal, account: Value, orders: Vec<Value>) {
         .reconcile_snapshot(
             "A",
             1,
-            chrono::Utc::now().timestamp_millis(),
+            common::now_ms(journal.database()),
             json!({ "securitiesAccount": account }),
             orders,
         )
@@ -117,7 +116,7 @@ fn age_submissions(journal: &OrderJournal, by: Duration) {
 #[tokio::test]
 async fn an_unarmed_intent_resolves_as_never_dispatched() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     baseline(&journal, funded()["securitiesAccount"].clone(), vec![]).await;
     let buy = order("BUY", "AAPL", 1, "10");
     let mut tagged = serde_json::to_value(&buy).unwrap();
@@ -135,13 +134,7 @@ async fn an_unarmed_intent_resolves_as_never_dispatched() {
     // Unsent, it cannot be at the broker, so the account stays reconciled.
     let report = journal
         .database()
-        .reconcile_snapshot(
-            "A",
-            1,
-            chrono::Utc::now().timestamp_millis(),
-            funded(),
-            vec![],
-        )
+        .reconcile_snapshot("A", 1, common::now_ms(journal.database()), funded(), vec![])
         .await
         .unwrap();
     assert!(report.unresolved_attempts.is_empty());
@@ -160,13 +153,7 @@ async fn an_unarmed_intent_resolves_as_never_dispatched() {
     age_submissions(&journal, Duration::from_secs(11 * 60));
     let report = journal
         .database()
-        .reconcile_snapshot(
-            "A",
-            1,
-            chrono::Utc::now().timestamp_millis(),
-            funded(),
-            vec![],
-        )
+        .reconcile_snapshot("A", 1, common::now_ms(journal.database()), funded(), vec![])
         .await
         .unwrap();
     assert_eq!(report.never_dispatched_attempts, vec![id.clone()]);
@@ -193,7 +180,7 @@ async fn an_unarmed_intent_resolves_as_never_dispatched() {
 #[tokio::test]
 async fn an_armed_intent_stays_unresolved() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let id = journal
         .begin("A", "place_order", json!({"tag": "t1"}))
         .await
@@ -205,7 +192,7 @@ async fn an_armed_intent_stays_unresolved() {
         .reconcile_snapshot(
             "A",
             1,
-            chrono::Utc::now().timestamp_millis(),
+            common::now_ms(journal.database()),
             json!({}),
             vec![],
         )
@@ -236,7 +223,7 @@ fn a_record_from_before_arming_reads_as_possibly_sent() {
 #[tokio::test]
 async fn only_our_tag_resolves_an_unknown_submission() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let mut request = serde_json::to_value(order("BUY", "AAPL", 1, "10.00")).unwrap();
     request["tag"] = json!("rs-ours");
     let id = journal
@@ -256,13 +243,7 @@ async fn only_our_tag_resolves_an_unknown_submission() {
         let database = journal.database().clone();
         async move {
             database
-                .reconcile_snapshot(
-                    "A",
-                    1,
-                    chrono::Utc::now().timestamp_millis(),
-                    json!({}),
-                    orders,
-                )
+                .reconcile_snapshot("A", 1, common::now_ms(&database), json!({}), orders)
                 .await
                 .unwrap()
         }
@@ -285,7 +266,7 @@ async fn only_our_tag_resolves_an_unknown_submission() {
 #[tokio::test]
 async fn only_an_order_that_fits_the_request_resolves_it() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let mut request = serde_json::to_value(order("BUY", "AAPL", 1, "10.00")).unwrap();
     request["tag"] = json!("rs-ours");
     let id = journal.begin("A", "place_order", request).await.unwrap();
@@ -309,13 +290,7 @@ async fn only_an_order_that_fits_the_request_resolves_it() {
         let database = journal.database().clone();
         async move {
             database
-                .reconcile_snapshot(
-                    "A",
-                    1,
-                    chrono::Utc::now().timestamp_millis(),
-                    json!({}),
-                    orders,
-                )
+                .reconcile_snapshot("A", 1, common::now_ms(&database), json!({}), orders)
                 .await
                 .unwrap()
         }
@@ -340,10 +315,10 @@ async fn only_an_order_that_fits_the_request_resolves_it() {
 #[tokio::test]
 async fn reconciliation_keeps_what_it_read_for_each_account() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let database = journal.database();
     assert!(database.known_accounts().await.unwrap().is_empty());
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = common::now_ms(database);
     let filled = json!({"orderId": 1, "status": "FILLED", "tag": "first"});
     let working = json!({"orderId": 2, "status": "WORKING", "tag": "second"});
     for (account, started_at, orders) in [
@@ -370,7 +345,7 @@ async fn reconciliation_keeps_what_it_read_for_each_account() {
 #[tokio::test]
 async fn an_operator_resolution_releases_the_reservation() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     baseline(
         &journal,
         json!({"currentBalances": {"availableFunds": "100"}, "positions": []}),
@@ -404,7 +379,7 @@ async fn an_operator_resolution_releases_the_reservation() {
 #[tokio::test]
 async fn an_operator_releases_a_reservation_only_for_a_resolved_submission() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     baseline(
         &journal,
         json!({"currentBalances": {"availableFunds": "100"}, "positions": []}),
@@ -475,7 +450,7 @@ async fn an_operator_releases_a_reservation_only_for_a_resolved_submission() {
 #[tokio::test]
 async fn a_resolution_audits_the_release_of_the_reservation_it_frees() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     baseline(&journal, funded()["securitiesAccount"].clone(), vec![]).await;
     let risk = risk(&journal, limits());
     let buy = order("BUY", "AAPL", 1, "10");
@@ -518,7 +493,7 @@ async fn a_resolution_audits_the_release_of_the_reservation_it_frees() {
 #[tokio::test]
 async fn a_late_refusal_of_an_intent_recovery_resolved_is_not_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let id = journal
         .begin("A", "place_order", json!({"tag": "t1"}))
         .await
@@ -526,13 +501,7 @@ async fn a_late_refusal_of_an_intent_recovery_resolved_is_not_a_conflict() {
     age_submissions(&journal, Duration::from_secs(11 * 60));
     let report = journal
         .database()
-        .reconcile_snapshot(
-            "A",
-            1,
-            chrono::Utc::now().timestamp_millis(),
-            funded(),
-            vec![],
-        )
+        .reconcile_snapshot("A", 1, common::now_ms(journal.database()), funded(), vec![])
         .await
         .unwrap();
     assert_eq!(report.never_dispatched_attempts, vec![id.clone()]);
@@ -567,7 +536,7 @@ async fn a_late_refusal_of_an_intent_recovery_resolved_is_not_a_conflict() {
 #[tokio::test]
 async fn a_cash_account_can_buy_and_sell() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     baseline(
         &journal,
         json!({
@@ -597,7 +566,7 @@ async fn a_cash_account_can_buy_and_sell() {
 #[tokio::test]
 async fn sells_are_judged_per_symbol() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let working_buy = json!({"orderId": 7, "status": "WORKING", "orderStrategyType": "SINGLE",
         "orderType": "LIMIT", "quantity": 1, "filledQuantity": 0, "remainingQuantity": 1,
         "price": 400, "orderLegCollection": [{"instruction": "BUY", "quantity": 1,
@@ -646,7 +615,7 @@ async fn sells_are_judged_per_symbol() {
 #[tokio::test]
 async fn a_held_etf_sells_down_to_nothing_and_no_further() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     baseline(
         &journal,
         json!({
@@ -699,7 +668,7 @@ async fn a_held_etf_sells_down_to_nothing_and_no_further() {
 #[tokio::test]
 async fn working_buys_do_not_reduce_what_may_be_sold() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let working_buy = json!({"orderId": 7, "status": "WORKING", "orderStrategyType": "SINGLE",
         "orderType": "LIMIT", "quantity": 5, "filledQuantity": 0, "remainingQuantity": 5,
         "price": 150, "orderLegCollection": [{"instruction": "BUY", "quantity": 5,
@@ -733,7 +702,7 @@ async fn working_buys_do_not_reduce_what_may_be_sold() {
 #[tokio::test]
 async fn another_symbols_working_orders_do_not_count_against_it() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let working = |order_id: u32, instruction: &str, quantity: u32| {
         json!({"orderId": order_id, "status": "WORKING", "orderStrategyType": "SINGLE",
             "orderType": "LIMIT", "quantity": quantity, "filledQuantity": 0,
@@ -771,8 +740,9 @@ async fn another_symbols_working_orders_do_not_count_against_it() {
 }
 
 /// A risk policy that leaves out `max_snapshot_age_ms` trusts a reconciled
-/// baseline for five seconds: an order is judged against a younger one,
-/// and refused as stale against an older one.
+/// baseline for five seconds: an order is judged against one exactly that
+/// old, and refused as stale against one a millisecond older. The store's
+/// clock is stopped, so the ages are exact.
 #[tokio::test]
 async fn a_policy_without_a_baseline_age_trusts_a_baseline_for_five_seconds() {
     let limits: PortfolioLimits = serde_json::from_value(json!({
@@ -782,31 +752,25 @@ async fn a_policy_without_a_baseline_age_trusts_a_baseline_for_five_seconds() {
     .unwrap();
     assert_eq!(limits.max_snapshot_age_ms, 5000);
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let reconciled_ago = |age_ms: i64| {
         let database = journal.database().clone();
         async move {
             database
-                .reconcile_snapshot(
-                    "A",
-                    1,
-                    chrono::Utc::now().timestamp_millis() - age_ms,
-                    funded(),
-                    vec![],
-                )
+                .reconcile_snapshot("A", 1, common::now_ms(&database) - age_ms, funded(), vec![])
                 .await
                 .unwrap();
         }
     };
     let risk = risk(&journal, limits);
     let buy = order("BUY", "AAPL", 1, "10");
-    reconciled_ago(7_500).await;
+    reconciled_ago(5_001).await;
     common::common_stock(journal.database(), &["AAPL"]);
     assert!(matches!(
         risk.reserve("A", "stale", &buy).await,
         Err(rustyschwab::Error::BaselineStale { .. })
     ));
-    reconciled_ago(2_500).await;
+    reconciled_ago(5_000).await;
     risk.reserve("A", "fresh", &buy).await.unwrap();
 }
 
@@ -817,7 +781,7 @@ async fn a_policy_without_a_baseline_age_trusts_a_baseline_for_five_seconds() {
 #[tokio::test]
 async fn a_baseline_is_trusted_for_exactly_its_age_limit() {
     let dir = tempfile::tempdir().unwrap();
-    let clock = Arc::new(ManualClock::new(chrono::Utc::now()));
+    let clock = common::stopped_clock();
     let journal = OrderJournal::with_clock(dir.path().join("orders.json"), clock.clone());
     let reconciled_at = clock.now();
     journal
@@ -860,7 +824,7 @@ async fn a_baseline_is_trusted_for_exactly_its_age_limit() {
 #[tokio::test]
 async fn a_screened_instrument_type_is_kept_for_exactly_an_hour() {
     let dir = tempfile::tempdir().unwrap();
-    let clock = Arc::new(ManualClock::new(chrono::Utc::now()));
+    let clock = common::stopped_clock();
     let journal = OrderJournal::with_clock(dir.path().join("orders.json"), clock.clone());
     let screened_at = clock.now();
     journal
@@ -898,7 +862,7 @@ async fn a_screened_instrument_type_is_kept_for_exactly_an_hour() {
 #[tokio::test]
 async fn a_policy_with_any_limit_out_of_range_refuses_every_order() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     baseline(
         &journal,
         json!({
@@ -971,7 +935,7 @@ async fn a_policy_with_any_limit_out_of_range_refuses_every_order() {
 #[tokio::test]
 async fn a_baseline_dated_after_now_is_stale() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     baseline(&journal, funded()["securitiesAccount"].clone(), vec![]).await;
     let risk = risk(&journal, limits());
     let buy = order("BUY", "AAPL", 1, "10");
@@ -993,7 +957,7 @@ async fn a_baseline_dated_after_now_is_stale() {
 #[tokio::test]
 async fn a_daily_loss_of_exactly_the_cap_still_trades() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let reconciled_at = |liquidation_value: &str| {
         let database = journal.database().clone();
         let snapshot = json!({
@@ -1006,13 +970,7 @@ async fn a_daily_loss_of_exactly_the_cap_still_trades() {
         });
         async move {
             database
-                .reconcile_snapshot(
-                    "A",
-                    1,
-                    chrono::Utc::now().timestamp_millis(),
-                    snapshot,
-                    vec![],
-                )
+                .reconcile_snapshot("A", 1, common::now_ms(&database), snapshot, vec![])
                 .await
                 .unwrap();
         }
@@ -1049,7 +1007,7 @@ async fn a_daily_loss_of_exactly_the_cap_still_trades() {
 #[tokio::test]
 async fn a_replacement_does_not_count_the_order_it_replaces() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let working_sell = json!({"orderId": 9, "status": "WORKING", "orderStrategyType": "SINGLE",
         "orderType": "LIMIT", "quantity": 100, "filledQuantity": 0, "remainingQuantity": 100,
         "price": 140, "orderLegCollection": [{"instruction": "SELL", "quantity": 100,
@@ -1119,7 +1077,7 @@ async fn a_provider_reserves_a_replacement_as_a_new_order_by_default() {
 #[test]
 fn only_an_account_with_a_daily_loss_cap_needs_the_days_transfers() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let capped = PortfolioLimits {
         max_daily_loss: Some(500.into()),
         ..limits()
@@ -1143,7 +1101,7 @@ fn only_an_account_with_a_daily_loss_cap_needs_the_days_transfers() {
 #[tokio::test]
 async fn the_built_in_provider_judges_only_long_equity_limit_orders() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     baseline(&journal, funded()["securitiesAccount"].clone(), vec![]).await;
     let risk = risk(&journal, limits());
     let single = |kind: &str, instruction: &str, asset: &str, symbol: &str, prices: Value| {
@@ -1232,7 +1190,7 @@ async fn the_built_in_provider_judges_only_long_equity_limit_orders() {
 #[tokio::test]
 async fn the_position_cap_bounds_shares_and_not_option_contracts() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let working_buy = json!({"orderId": 7, "status": "WORKING", "orderStrategyType": "SINGLE",
         "orderType": "LIMIT", "quantity": 30, "filledQuantity": 0, "remainingQuantity": 30,
         "price": 1, "orderLegCollection": [{"instruction": "BUY", "quantity": 30,
@@ -1284,7 +1242,7 @@ async fn the_position_cap_bounds_shares_and_not_option_contracts() {
 #[tokio::test]
 async fn dispatch_refuses_an_order_other_than_the_one_reserved() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     baseline(&journal, funded()["securitiesAccount"].clone(), vec![]).await;
     let risk = risk(&journal, limits());
     let reserved = order("BUY", "AAPL", 2, "10");
@@ -1315,7 +1273,7 @@ async fn dispatch_refuses_an_order_other_than_the_one_reserved() {
 #[tokio::test]
 async fn a_tag_the_broker_holds_cannot_be_reused() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     baseline(
         &journal,
         json!({}),
@@ -1346,7 +1304,7 @@ async fn a_tag_the_broker_holds_cannot_be_reused() {
 #[tokio::test]
 async fn only_unobserved_placeholders_are_forgotten() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     journal.track_order("A", "77").await.unwrap();
     baseline(
         &journal,
@@ -1371,7 +1329,7 @@ async fn only_unobserved_placeholders_are_forgotten() {
 #[tokio::test]
 async fn a_recorded_order_is_kept_as_reconciliation_keeps_it() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let working = json!({"orderId": 501, "status": "WORKING", "tag": "elsewhere"});
     journal.record_order("A", working.clone()).await.unwrap();
     assert_eq!(
@@ -1413,14 +1371,14 @@ async fn a_recorded_order_is_kept_as_reconciliation_keeps_it() {
 #[tokio::test]
 async fn unchanged_reconciliation_passes_are_not_audited() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let passes = || async {
         journal
             .database()
             .reconcile_snapshot(
                 "A",
                 1,
-                chrono::Utc::now().timestamp_millis(),
+                common::now_ms(journal.database()),
                 json!({}),
                 vec![],
             )
@@ -1445,7 +1403,7 @@ async fn unchanged_reconciliation_passes_are_not_audited() {
 #[tokio::test]
 async fn prune_history_keeps_working_orders_and_tags() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     baseline(
         &journal,
         json!({}),
@@ -1457,7 +1415,7 @@ async fn prune_history_keeps_working_orders_and_tags() {
     )
     .await;
     let pruned = journal
-        .prune_history(chrono::Utc::now().timestamp_millis() + 1)
+        .prune_history(common::now_ms(journal.database()) + 1)
         .await
         .unwrap();
     assert_eq!(pruned, 1);
@@ -1478,7 +1436,7 @@ async fn prune_history_keeps_working_orders_and_tags() {
 #[tokio::test]
 async fn leases_reacquire_for_their_owner_and_quotas_follow_configuration() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let db = journal.database();
     let first = db
         .acquire("execution", "me", Duration::from_secs(30))
@@ -1524,7 +1482,7 @@ async fn leases_reacquire_for_their_owner_and_quotas_follow_configuration() {
 async fn an_empty_account_without_positions_can_make_its_first_buy() {
     async fn reserve(account: Value) -> rustyschwab::Result<()> {
         let dir = tempfile::tempdir().unwrap();
-        let journal = OrderJournal::new(dir.path().join("orders.json"));
+        let journal = common::stopped_journal(dir.path().join("orders.json"));
         baseline(&journal, account, vec![]).await;
         let buy = order("BUY", "AAPL", 1, "10");
         let id = journal
@@ -1560,11 +1518,12 @@ async fn an_empty_account_without_positions_can_make_its_first_buy() {
 #[tokio::test]
 async fn a_clock_step_back_delays_requests_by_a_window_at_most() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let clock = common::stopped_clock();
+    let journal = OrderJournal::with_clock(dir.path().join("orders.json"), clock.clone());
     let db = journal.database();
     assert_eq!(db.quota("credential", 2, 2).await.unwrap(), Duration::ZERO);
     // As if the clock had been ten minutes ahead when two attempts were made.
-    let ahead = chrono::Utc::now().timestamp_millis() + 600_000;
+    let ahead = common::now_ms(db) + 600_000;
     let connection = rusqlite::Connection::open(journal.path()).unwrap();
     connection
         .execute(
@@ -1574,11 +1533,12 @@ async fn a_clock_step_back_delays_requests_by_a_window_at_most() {
         .unwrap();
     drop(connection);
     let wait = db.quota("credential", 2, 2).await.unwrap();
-    assert!(
-        wait > Duration::ZERO && wait <= Duration::from_secs(1),
-        "the full burst is still counted, for one second from now: {wait:?}"
+    assert_eq!(
+        wait,
+        Duration::from_secs(1),
+        "the full burst is still counted, for one second from now"
     );
-    tokio::time::sleep(wait + Duration::from_millis(50)).await;
+    clock.advance(TimeDelta::from_std(wait).unwrap());
     assert_eq!(db.quota("credential", 2, 2).await.unwrap(), Duration::ZERO);
 }
 
@@ -1589,10 +1549,10 @@ async fn a_clock_step_back_delays_requests_by_a_window_at_most() {
 #[tokio::test]
 async fn the_wait_lasts_until_the_window_is_below_its_cap() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let db = journal.database();
     assert_eq!(db.quota("credential", 2, 2).await.unwrap(), Duration::ZERO);
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = common::now_ms(db);
     let connection = rusqlite::Connection::open(journal.path()).unwrap();
     connection
         .execute_batch(&format!(
@@ -1613,7 +1573,7 @@ async fn the_wait_lasts_until_the_window_is_below_its_cap() {
 #[tokio::test]
 async fn a_restore_invalidates_every_baseline() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     baseline(&journal, json!({}), vec![]).await;
     assert!(
         journal
@@ -1651,7 +1611,7 @@ async fn a_restore_invalidates_every_baseline() {
 #[tokio::test]
 async fn a_deposit_does_not_hide_a_daily_loss() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let account = |transfers: &str| {
         json!({
             "securitiesAccount": {
@@ -1676,7 +1636,7 @@ async fn a_deposit_does_not_hide_a_daily_loss() {
         .reconcile_snapshot(
             "A",
             1,
-            chrono::Utc::now().timestamp_millis(),
+            common::now_ms(journal.database()),
             account("0"),
             vec![],
         )
@@ -1692,7 +1652,7 @@ async fn a_deposit_does_not_hide_a_daily_loss() {
         .reconcile_snapshot(
             "A",
             1,
-            chrono::Utc::now().timestamp_millis(),
+            common::now_ms(journal.database()),
             account("10000"),
             vec![],
         )
@@ -1709,9 +1669,9 @@ async fn a_deposit_does_not_hide_a_daily_loss() {
 #[tokio::test]
 async fn only_a_lapsed_approval_can_be_granted_again() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("audit.json"));
+    let journal = common::stopped_journal(dir.path().join("audit.json"));
     let digest = "a".repeat(64);
-    let later = || chrono::Utc::now().timestamp() + 600;
+    let later = || journal.database().clock().now().timestamp() + 600;
     journal
         .approve("desk", &digest, "operator", later())
         .await
@@ -1748,9 +1708,9 @@ async fn only_a_lapsed_approval_can_be_granted_again() {
 #[tokio::test]
 async fn an_approval_names_the_operator_who_granted_it() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("audit.json"));
+    let journal = common::stopped_journal(dir.path().join("audit.json"));
     let digest = "c".repeat(64);
-    let later = || chrono::Utc::now().timestamp() + 600;
+    let later = || journal.database().clock().now().timestamp() + 600;
     assert_eq!(journal.approval_operator(&digest).await.unwrap(), None);
     journal
         .approve("desk", &digest, "alice", later())
@@ -1786,10 +1746,10 @@ async fn an_approval_names_the_operator_who_granted_it() {
 #[tokio::test]
 async fn an_approval_needs_another_operator_a_digest_and_an_expiry_within_the_hour() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("audit.json"));
+    let journal = common::stopped_journal(dir.path().join("audit.json"));
     let digest = "d".repeat(64);
     let (short, long, not_hex) = ("d".repeat(63), "d".repeat(65), "g".repeat(64));
-    let now = chrono::Utc::now().timestamp();
+    let now = journal.database().clock().now().timestamp();
     for (case, (operator, digest, expires_at)) in [
         ("desk", &digest, now + 600),
         (" ", &digest, now + 600),
@@ -1826,7 +1786,7 @@ async fn an_approval_needs_another_operator_a_digest_and_an_expiry_within_the_ho
 async fn intents_awaiting_approval_are_recorded_with_their_state() {
     use rustyschwab::execution::IntentState;
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("audit.json"));
+    let journal = common::stopped_journal(dir.path().join("audit.json"));
     let digest = "b".repeat(64);
     let args = json!({"account_hash": "A", "order": {"tag": "mcp-x"}});
     for _ in 0..2 {
@@ -1856,7 +1816,7 @@ async fn intents_awaiting_approval_are_recorded_with_their_state() {
             "desk",
             &digest,
             "operator",
-            chrono::Utc::now().timestamp() + 600,
+            journal.database().clock().now().timestamp() + 600,
         )
         .await
         .unwrap();
@@ -1878,7 +1838,7 @@ async fn intents_awaiting_approval_are_recorded_with_their_state() {
 async fn an_intent_reads_as_lapsed_or_revoked() {
     use rustyschwab::execution::IntentState;
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("audit.json"));
+    let journal = common::stopped_journal(dir.path().join("audit.json"));
     let state = |digest: &str| {
         let (journal, digest) = (journal.clone(), digest.to_owned());
         async move {
@@ -1898,7 +1858,7 @@ async fn an_intent_reads_as_lapsed_or_revoked() {
             .await
             .unwrap();
     }
-    let later = chrono::Utc::now().timestamp() + 600;
+    let later = journal.database().clock().now().timestamp() + 600;
     for digest in [&lapsed, &spent] {
         journal
             .approve("desk", digest, "operator", later)
@@ -1932,7 +1892,7 @@ async fn an_intent_reads_as_lapsed_or_revoked() {
 #[tokio::test]
 async fn the_operator_halt_is_set_and_cleared_by_name_and_with_a_reason() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let refused = |result: rustyschwab::Result<()>| {
         matches!(result, Err(rustyschwab::Error::InvalidParameter(_)))
     };
@@ -1971,7 +1931,7 @@ async fn the_operator_halt_is_set_and_cleared_by_name_and_with_a_reason() {
 #[tokio::test]
 async fn option_strategies_reserve_their_defined_risk() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     // Two units of a 2.00 debit vertical, one filled: 200 still at risk.
     let working = json!({"orderId": 8, "status": "WORKING", "orderStrategyType": "SINGLE",
         "orderType": "NET_DEBIT", "session": "NORMAL", "duration": "DAY", "price": 2,
@@ -2053,7 +2013,7 @@ fn changed(mut base: Value, change: Value) -> Value {
 /// on no buy capacity, so only a working order it cannot bound stops it.
 async fn sell_beside(working: Value, limits: PortfolioLimits) -> rustyschwab::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     baseline(
         &journal,
         json!({
@@ -2389,7 +2349,7 @@ async fn assert_answers(store: &dyn ExecutionStore, s: &Standings) {
 #[tokio::test]
 async fn the_journal_answers_what_reconciliation_asks() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let standings = standings(&journal, &journal).await;
     assert_answers(&journal, &standings).await;
     assert_eq!(journal.pending_count_for(&["A".into()]).await.unwrap(), 1);
@@ -2402,7 +2362,7 @@ async fn the_journal_answers_what_reconciliation_asks() {
 #[tokio::test]
 async fn the_store_defaults_answer_as_the_journal_does() {
     let dir = tempfile::tempdir().unwrap();
-    let store = RequiredOnly(OrderJournal::new(dir.path().join("orders.json")));
+    let store = RequiredOnly(common::stopped_journal(dir.path().join("orders.json")));
     let standings = standings(&store, &store.0).await;
     assert_answers(&store, &standings).await;
     assert_eq!(store.pending_count_for(&["A".into()]).await.unwrap(), 2);
@@ -2414,7 +2374,7 @@ async fn the_store_defaults_answer_as_the_journal_does() {
 #[tokio::test]
 async fn records_since_lists_an_accounts_submissions_from_a_time() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let earlier = journal.begin("A", "place_order", json!({})).await.unwrap();
     journal
         .finish(&earlier, SubmissionOutcome::Rejected)
@@ -2447,7 +2407,7 @@ async fn records_since_lists_an_accounts_submissions_from_a_time() {
 #[tokio::test(start_paused = true)]
 async fn a_state_file_that_cannot_take_a_write_is_unhealthy() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     journal.healthcheck().await.unwrap();
     // Another process in the middle of a write.
     let held = std::fs::OpenOptions::new()

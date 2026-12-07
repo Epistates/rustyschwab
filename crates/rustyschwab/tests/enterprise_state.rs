@@ -142,9 +142,9 @@ async fn shared_quota_and_fencing_survive_reopening() {
 #[tokio::test]
 async fn approvals_expire_revoke_and_cannot_be_self_issued() {
     let dir = tempfile::tempdir().unwrap();
-    let j = OrderJournal::new(dir.path().join("audit.json"));
+    let j = common::stopped_journal(dir.path().join("audit.json"));
     let digest = "a".repeat(64);
-    let expires = chrono::Utc::now().timestamp() + 60;
+    let expires = j.database().clock().now().timestamp() + 60;
     assert!(j.approve("desk", &digest, "desk", expires).await.is_err());
     j.approve("desk", &digest, "operator", expires)
         .await
@@ -272,9 +272,9 @@ fn at_ms(ms: i64) -> chrono::DateTime<chrono::Utc> {
 #[tokio::test]
 async fn approvals_refund_only_for_resolved_unsent_submissions() {
     let dir = tempfile::tempdir().unwrap();
-    let j = OrderJournal::new(dir.path().join("audit.json"));
+    let j = common::stopped_journal(dir.path().join("audit.json"));
     let digest = "b".repeat(64);
-    let expires = chrono::Utc::now().timestamp() + 60;
+    let expires = j.database().clock().now().timestamp() + 60;
     j.approve("desk", &digest, "operator", expires)
         .await
         .unwrap();
@@ -318,9 +318,9 @@ async fn approvals_refund_only_for_resolved_unsent_submissions() {
 #[tokio::test]
 async fn risk_reserves_pending_exposure_and_releases_only_after_terminal_evidence() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let db = journal.database().clone();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = common::now_ms(&db);
     db.invalidate_account("A", 1).await.unwrap();
     db.reconcile_snapshot(
         "A",
@@ -335,7 +335,7 @@ async fn risk_reserves_pending_exposure_and_releases_only_after_terminal_evidenc
         max_open_quantity: "2".parse().unwrap(),
         max_open_notional: "100".parse().unwrap(),
         max_position_quantity: "2".parse().unwrap(),
-        max_snapshot_age_ms: common::MAX_SNAPSHOT_AGE_MS,
+        max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
         max_daily_loss: None,
         option_multipliers: Default::default(),
     };
@@ -351,7 +351,7 @@ async fn risk_reserves_pending_exposure_and_releases_only_after_terminal_evidenc
 #[tokio::test]
 async fn daily_loss_past_the_cap_halts_at_reservation_and_on_reconciliation() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let db = journal.database().clone();
     let baseline = |start: &str, current: &str| {
         json!({"securitiesAccount":{
@@ -360,7 +360,7 @@ async fn daily_loss_past_the_cap_halts_at_reservation_and_on_reconciliation() {
             "positions":[]},
             "_dayNetTransfers":"0"})
     };
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = common::now_ms(&db);
     db.invalidate_account("A", 1).await.unwrap();
     db.reconcile_snapshot("A", 1, now, baseline("10000", "9990"), vec![])
         .await
@@ -374,7 +374,7 @@ async fn daily_loss_past_the_cap_halts_at_reservation_and_on_reconciliation() {
                 max_open_quantity: 2.into(),
                 max_open_notional: 100.into(),
                 max_position_quantity: 2.into(),
-                max_snapshot_age_ms: common::MAX_SNAPSHOT_AGE_MS,
+                max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
                 max_daily_loss: Some(50.into()),
                 option_multipliers: Default::default(),
             },
@@ -711,14 +711,14 @@ async fn backup_destination_is_exclusive_and_restore_preserves_source() {
 #[tokio::test]
 async fn external_partial_orders_count_toward_risk_and_dispatch_rechecks_freshness() {
     let dir = tempfile::tempdir().unwrap();
-    let db = StateDatabase::new(dir.path().join("risk.json"));
+    let db = StateDatabase::with_clock(dir.path().join("risk.json"), common::stopped_clock());
     let baseline =
         json!({"securitiesAccount":{"currentBalances":{"availableFunds":1000},"positions":[]}});
     let external = json!({"orderId":55,"status":"WORKING","orderStrategyType":"SINGLE","orderType":"LIMIT","quantity":2,"filledQuantity":1,"remainingQuantity":1,"price":10,"orderLegCollection":[{"instruction":"BUY","quantity":2,"instrument":{"assetType":"EQUITY","symbol":"AAPL"}}]});
     db.reconcile_snapshot(
         "A",
         1,
-        chrono::Utc::now().timestamp_millis(),
+        common::now_ms(&db),
         baseline.clone(),
         vec![external.clone()],
     )
@@ -733,7 +733,7 @@ async fn external_partial_orders_count_toward_risk_and_dispatch_rechecks_freshne
                 max_open_quantity: 2.into(),
                 max_open_notional: 100.into(),
                 max_position_quantity: 10.into(),
-                max_snapshot_age_ms: common::MAX_SNAPSHOT_AGE_MS,
+                max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
                 max_daily_loss: None,
                 option_multipliers: Default::default(),
             },
@@ -748,15 +748,9 @@ async fn external_partial_orders_count_toward_risk_and_dispatch_rechecks_freshne
     assert!(risk.revalidate("A", "held", &order).await.is_err());
     let mut terminal = external;
     terminal["status"] = json!("FILLED");
-    db.reconcile_snapshot(
-        "A",
-        2,
-        chrono::Utc::now().timestamp_millis(),
-        baseline,
-        vec![terminal],
-    )
-    .await
-    .unwrap();
+    db.reconcile_snapshot("A", 2, common::now_ms(&db), baseline, vec![terminal])
+        .await
+        .unwrap();
     risk.revalidate("A", "held", &order).await.unwrap();
     risk.reserve("A", "another", &order).await.unwrap();
 }
@@ -765,12 +759,12 @@ async fn external_partial_orders_count_toward_risk_and_dispatch_rechecks_freshne
 async fn fenced_risk_revalidation_rejects_released_ownership_and_operator_halt() {
     use rustyschwab::execution::ExecutionStore;
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("fenced.json"));
+    let journal = common::stopped_journal(dir.path().join("fenced.json"));
     let db = journal.database().clone();
     db.reconcile_snapshot(
         "A",
         0,
-        chrono::Utc::now().timestamp_millis(),
+        common::now_ms(&db),
         json!({"securitiesAccount":{"positions":[],"currentBalances":{"availableFunds":100}}}),
         vec![],
     )
@@ -785,7 +779,7 @@ async fn fenced_risk_revalidation_rejects_released_ownership_and_operator_halt()
                 max_open_quantity: 2.into(),
                 max_open_notional: 100.into(),
                 max_position_quantity: 10.into(),
-                max_snapshot_age_ms: common::MAX_SNAPSHOT_AGE_MS,
+                max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
                 max_daily_loss: None,
                 option_multipliers: Default::default(),
             },
@@ -1080,11 +1074,11 @@ async fn concurrent_first_use_initializes_once() {
 #[tokio::test]
 async fn partial_fills_shrink_held_reservations() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("partial.json"));
+    let journal = common::stopped_journal(dir.path().join("partial.json"));
     let db = journal.database().clone();
     let baseline =
         json!({"securitiesAccount":{"currentBalances":{"availableFunds":1000},"positions":[]}});
-    let now = || chrono::Utc::now().timestamp_millis();
+    let now = || common::now_ms(&db);
     db.reconcile_snapshot("A", 1, now(), baseline.clone(), vec![])
         .await
         .unwrap();
@@ -1097,7 +1091,7 @@ async fn partial_fills_shrink_held_reservations() {
                 max_open_quantity: 10.into(),
                 max_open_notional: 100.into(),
                 max_position_quantity: 100.into(),
-                max_snapshot_age_ms: common::MAX_SNAPSHOT_AGE_MS,
+                max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
                 max_daily_loss: None,
                 option_multipliers: Default::default(),
             },

@@ -1293,9 +1293,9 @@ async fn pending_submissions_are_counted_per_account() {
 /// millisecond past it or when the clock reads before the pass.
 #[tokio::test]
 async fn readiness_counts_a_baseline_past_its_age_to_the_millisecond() {
-    use rustyschwab::clock::{Clock, ManualClock};
+    use rustyschwab::clock::Clock;
     let server = MockServer::start().await;
-    let clock = std::sync::Arc::new(ManualClock::new(chrono::Utc::now()));
+    let clock = common::stopped_clock();
     let (client, _dir, _) =
         common::mock_client_with(&server, false, |config| config.client.clock = clock.clone());
     let reconciled_at = clock.now();
@@ -1432,7 +1432,9 @@ async fn the_daily_loss_limit_refuses_orders_until_transfers_can_be_read() {
     use std::sync::Arc;
     use wiremock::matchers::query_param;
     let server = MockServer::start().await;
-    let (base, _dir, _) = client(&server, false);
+    let (base, _dir, _) = common::mock_client_with(&server, false, |config| {
+        config.client.clock = common::stopped_clock()
+    });
     let risk = Arc::new(PortfolioRisk::new(
         base.order_journal().database().clone(),
         HashMap::from([(
@@ -1441,7 +1443,7 @@ async fn the_daily_loss_limit_refuses_orders_until_transfers_can_be_read() {
                 max_open_quantity: 10.into(),
                 max_open_notional: 1000.into(),
                 max_position_quantity: 10.into(),
-                max_snapshot_age_ms: 60_000,
+                max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
                 max_daily_loss: Some(500.into()),
                 option_multipliers: Default::default(),
             },
@@ -1512,13 +1514,15 @@ async fn replacing_an_unreconciled_order_reads_it_before_the_risk_check() {
     use std::collections::HashMap;
     use std::sync::Arc;
     let server = MockServer::start().await;
-    let (base, _dir, _) = client(&server, false);
+    let (base, _dir, _) = common::mock_client_with(&server, false, |config| {
+        config.client.clock = common::stopped_clock()
+    });
     let db = base.order_journal().database().clone();
     db.invalidate_account("hash", 1).await.unwrap();
     db.reconcile_snapshot(
         "hash",
         1,
-        chrono::Utc::now().timestamp_millis(),
+        common::now_ms(&db),
         serde_json::json!({"securitiesAccount":{"currentBalances":{"availableFunds":"1000"},"positions":[]}}),
         vec![],
     )
@@ -1528,7 +1532,7 @@ async fn replacing_an_unreconciled_order_reads_it_before_the_risk_check() {
         max_open_quantity: 10.into(),
         max_open_notional: 1000.into(),
         max_position_quantity: 10.into(),
-        max_snapshot_age_ms: 60_000,
+        max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
         max_daily_loss: None,
         option_multipliers: Default::default(),
     };
