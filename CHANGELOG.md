@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-07
+
+A release of `rustyschwab-mcp` alone. The `rustyschwab` and
+`rustyschwab-types` libraries stay at 0.3.0.
+
+### Security
+
+- serde_json 1.0.157, for RUSTSEC-2026-0650. With earlier versions, one
+  client message that nests `$serde_json::private::RawValue` strings
+  deeply could overflow the server's stack and abort it. The server now
+  refuses such a message and closes the session with an error, as it does
+  for any message it cannot parse. Affected: installs of
+  `rustyschwab-mcp` 0.3.0 made before 2026-12-07, and any
+  `cargo install --locked` of 0.3.0. Reinstalling 0.3.1 fixes it:
+  `cargo install rustyschwab-mcp --locked`.
+
 ## [0.3.0] - 2026-10-24
 
 Upgrading from 0.2.0: the commands are renamed (below);

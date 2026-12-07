@@ -1,6 +1,8 @@
 [package]
 name = "rustyschwab-mcp"
-version = { workspace = true }
+# Ahead of the workspace for the 0.3.1 security release of the server alone;
+# back to `{ workspace = true }` when the workspace next moves past it.
+version = "0.3.1"
 edition = { workspace = true }
 rust-version = { workspace = true }
 authors = { workspace = true }
