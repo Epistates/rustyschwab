@@ -499,19 +499,21 @@ mod tests {
         token: &str,
         tools: &[&str],
     ) -> AuthorizedServer {
-        let client = rustyschwab::SchwabClient::new(rustyschwab::SchwabConfig {
-            oauth: rustyschwab::OAuthConfig {
-                app_key: "k".repeat(32),
-                app_secret: "s".repeat(16),
-                token_store_kind: rustyschwab::auth::TokenStoreKind::File,
-                tokens_file: dir
-                    .path()
-                    .join(format!("{name}-{}.json", uuid::Uuid::new_v4())),
-                ..Default::default()
-            },
-            streaming: None,
-            ..Default::default()
-        })
+        let client = rustyschwab::SchwabClient::new(
+            rustyschwab::SchwabConfig::builder()
+                .oauth(rustyschwab::OAuthConfig {
+                    app_key: "k".repeat(32),
+                    app_secret: "s".repeat(16),
+                    token_store_kind: rustyschwab::auth::TokenStoreKind::File,
+                    tokens_file: dir
+                        .path()
+                        .join(format!("{name}-{}.json", uuid::Uuid::new_v4())),
+                    ..Default::default()
+                })
+                .streaming(None)
+                .build()
+                .unwrap(),
+        )
         .unwrap();
         let policy: PrincipalPolicy = serde_json::from_value(
             serde_json::json!({"name":name,"token_sha256":digest(token.as_bytes()),"token_expires_at":chrono::Utc::now().timestamp()+3600,"tools":tools}),

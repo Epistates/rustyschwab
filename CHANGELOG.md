@@ -35,6 +35,29 @@ each migration.
   - The order builders return `rustyschwab_types::ValidationError` instead
     of `String`.
   - Eight modules of `rustyschwab-mcp` are private.
+  - `SchwabConfig` and `ClientConfig` are `#[non_exhaustive]`: build a
+    `SchwabConfig` with `SchwabConfig::builder()`, or start from `default()`
+    and set its fields.
+
+### Changed — the clock is part of the configuration
+
+A client and its state store judge every stored time by one clock:
+`ClientConfig::clock`, the system's by default. A test can set a
+`clock::ManualClock`, which moves only when told to, and so decide exactly
+how old a baseline, an approval or a lease is, where it used to depend on
+how fast the machine ran.
+
+- **Breaking (Rust):** `SchwabConfig` and `ClientConfig` are
+  `#[non_exhaustive]`, so they can no longer be written as struct
+  literals, with or without `..Default::default()`. Their fields stay
+  public. Migration: replace `SchwabConfig { oauth, client, streaming }`
+  with `SchwabConfig::builder().oauth(oauth).client(client).streaming(streaming).build()?`,
+  and a `ClientConfig { .. }` literal with `ClientConfig::default()` and
+  the fields you change set on it.
+- **Added (Rust):** the `clock` module, with the `Clock` trait,
+  `SystemClock` and `ManualClock`; the `ClientConfig::clock` field, which
+  is not saved with the configuration; `SchwabConfig::builder()`; and
+  `ConfigBuilder::oauth`, `client`, `streaming` and `clock`.
 
 ### Changed — a timeout names the failure behind it
 

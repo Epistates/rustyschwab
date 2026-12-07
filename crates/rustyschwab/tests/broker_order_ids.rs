@@ -354,11 +354,14 @@ fn rows(state: &rusqlite::Connection, query: &str) -> Vec<String> {
 /// The client again, on the same state file, as a process started after an
 /// upgrade opens it.
 fn reopened(client: &SchwabClient) -> SchwabClient {
-    SchwabClient::new(SchwabConfig {
-        oauth: client.auth_manager().config().clone(),
-        client: client.client_config().clone(),
-        streaming: None,
-    })
+    SchwabClient::new(
+        SchwabConfig::builder()
+            .oauth(client.auth_manager().config().clone())
+            .client(client.client_config().clone())
+            .streaming(None)
+            .build()
+            .unwrap(),
+    )
     .unwrap()
 }
 

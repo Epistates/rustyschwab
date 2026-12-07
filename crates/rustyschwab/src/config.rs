@@ -3,10 +3,12 @@
 //! Provides strongly-typed configuration for OAuth, HTTP client, streaming, and retry policies.
 
 use crate::auth::{OAuthConfig, TokenStoreKind};
+use crate::clock::Clock;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
@@ -22,14 +24,22 @@ const ALLOWED_API_DOMAINS: &[&str] = &[
 /// `*.localhost` name inherits their trust (or their plain `http`/`ws`).
 const LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost"];
 
+/// Everything a client needs. Build one with [`SchwabConfig::builder`],
+/// [`SchwabConfig::from_env`] or [`SchwabConfig::from_file`], or start from
+/// [`SchwabConfig::default`] and set its fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SchwabConfig {
     pub oauth: OAuthConfig,
     pub client: ClientConfig,
     pub streaming: Option<StreamConfig>,
 }
 
+/// How the client calls Schwab, and the clock it judges by. Start from
+/// [`ClientConfig::default`] and set its fields, or set them through
+/// [`ConfigBuilder`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ClientConfig {
     pub base_url: String,
     /// Bounds one call (default 30 s): its retries, the wait for request
@@ -44,6 +54,12 @@ pub struct ClientConfig {
     pub rate_limit: RateLimitConfig,
     pub circuit_breaker: CircuitBreakerConfig,
     pub user_agent: String,
+    /// The clock the client and its state store judge every stored time
+    /// by (see [`clock`](crate::clock)): the system's, unless a test sets a
+    /// [`ManualClock`](crate::clock::ManualClock). It is not saved with the
+    /// configuration.
+    #[serde(skip, default = "crate::clock::system")]
+    pub clock: Arc<dyn Clock>,
 }
 
 /// Channel type for streaming message passing
@@ -170,6 +186,7 @@ impl Default for ClientConfig {
             rate_limit: RateLimitConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
             user_agent: format!("rustyschwab/{}", env!("CARGO_PKG_VERSION")),
+            clock: crate::clock::system(),
         }
     }
 }
@@ -238,6 +255,11 @@ impl Default for RateLimitConfig {
 }
 
 impl SchwabConfig {
+    /// A builder that starts from [`SchwabConfig::default`].
+    pub fn builder() -> ConfigBuilder {
+        ConfigBuilder::new()
+    }
+
     /// Validates that all configured URLs are from allowed domains (SSRF prevention).
     ///
     /// This security check prevents configuration injection attacks where an attacker
@@ -532,6 +554,31 @@ impl ConfigBuilder {
         Self {
             config: SchwabConfig::default(),
         }
+    }
+
+    pub fn oauth(mut self, oauth: OAuthConfig) -> Self {
+        self.config.oauth = oauth;
+        self
+    }
+
+    /// The client's settings, its clock included: set
+    /// [`clock`](Self::clock) after this, not before.
+    pub fn client(mut self, client: ClientConfig) -> Self {
+        self.config.client = client;
+        self
+    }
+
+    /// Stream with `streaming`, or not at all when it is `None`.
+    pub fn streaming(mut self, streaming: Option<StreamConfig>) -> Self {
+        self.config.streaming = streaming;
+        self
+    }
+
+    /// The clock the client and its state store judge by
+    /// ([`ClientConfig::clock`]).
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.config.client.clock = clock;
+        self
     }
 
     pub fn app_key(mut self, key: impl Into<String>) -> Self {

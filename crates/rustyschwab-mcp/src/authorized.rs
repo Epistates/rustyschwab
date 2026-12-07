@@ -1627,17 +1627,19 @@ mod tests {
         policy: PrincipalPolicy,
     ) -> (tempfile::TempDir, AuthorizedServer) {
         let dir = tempfile::tempdir().unwrap();
-        let client = rustyschwab::SchwabClient::new(rustyschwab::SchwabConfig {
-            oauth: rustyschwab::OAuthConfig {
-                app_key: "k".repeat(32),
-                app_secret: "s".repeat(16),
-                token_store_kind: rustyschwab::auth::TokenStoreKind::File,
-                tokens_file: dir.path().join("tokens.json"),
-                ..Default::default()
-            },
-            streaming: None,
-            ..Default::default()
-        })
+        let client = rustyschwab::SchwabClient::new(
+            rustyschwab::SchwabConfig::builder()
+                .oauth(rustyschwab::OAuthConfig {
+                    app_key: "k".repeat(32),
+                    app_secret: "s".repeat(16),
+                    token_store_kind: rustyschwab::auth::TokenStoreKind::File,
+                    tokens_file: dir.path().join("tokens.json"),
+                    ..Default::default()
+                })
+                .streaming(None)
+                .build()
+                .unwrap(),
+        )
         .unwrap();
         let server = AuthorizedServer::new(Backend::Live(Arc::new(client)), switches, policy);
         (dir, server)

@@ -944,11 +944,12 @@ async fn dispatch_revalidation_runs_after_quota_and_before_wire() {
     }
     let server = MockServer::start().await;
     let (base, _dir, _) = client(&server, false);
-    let mut config = SchwabConfig {
-        oauth: base.auth_manager().config().clone(),
-        client: base.client_config().clone(),
-        streaming: None,
-    };
+    let mut config = SchwabConfig::builder()
+        .oauth(base.auth_manager().config().clone())
+        .client(base.client_config().clone())
+        .streaming(None)
+        .build()
+        .unwrap();
     config.client.rate_limit.enabled = true;
     let waited = Arc::new(AtomicBool::new(false));
     let checked = Arc::new(AtomicBool::new(false));
