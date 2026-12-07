@@ -16,6 +16,7 @@ pub mod auth;
 pub mod broker;
 pub mod circuit_breaker;
 pub mod client;
+pub mod clock;
 pub mod config;
 pub mod coordination;
 pub mod error;

@@ -66,16 +66,18 @@ const EXPECTED_TOOLS: &[&str] = &[
 /// keeps its state in a directory of its own, which must outlive the server.
 fn server() -> (SchwabMcp, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let dummy = rustyschwab::SchwabClient::new(rustyschwab::SchwabConfig {
-        oauth: rustyschwab::OAuthConfig {
-            app_key: "x".repeat(32),
-            app_secret: "y".repeat(16),
-            tokens_file: dir.path().join("tokens.json"),
-            ..rustyschwab::OAuthConfig::default()
-        },
-        client: rustyschwab::ClientConfig::default(),
-        streaming: None,
-    })
+    let dummy = rustyschwab::SchwabClient::new(
+        rustyschwab::config::ConfigBuilder::new()
+            .oauth(rustyschwab::OAuthConfig {
+                app_key: "x".repeat(32),
+                app_secret: "y".repeat(16),
+                tokens_file: dir.path().join("tokens.json"),
+                ..rustyschwab::OAuthConfig::default()
+            })
+            .streaming(None)
+            .build()
+            .expect("dummy config"),
+    )
     .expect("dummy client");
     (
         SchwabMcp::new(Backend::Live(Arc::new(dummy)), Switches::default()),

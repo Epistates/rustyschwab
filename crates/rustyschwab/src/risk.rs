@@ -398,7 +398,7 @@ impl PortfolioRisk {
     async fn instrument_type(&self, symbol: &str, market: &SchwabClient) -> Result<InstrumentType> {
         // The cache's one reading of the clock: it judges what is kept and
         // dates what is read.
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = self.database.clock().now().timestamp_millis();
         let key = symbol.to_owned();
         let kept = self
             .database
@@ -472,6 +472,7 @@ impl PortfolioRisk {
         let side = if sell { "SELL" } else { "BUY" };
         let account = account.to_owned();
         let id = attempt_id.to_owned();
+        let clock = self.database.clock().clone();
         self.database
             .write(move |c| {
                 use rusqlite::OptionalExtension;
@@ -490,13 +491,13 @@ impl PortfolioRisk {
                 };
                 let (at, valid, body) =
                     state.ok_or_else(|| stale("Account requires reconciliation before trading"))?;
-                let now = chrono::Utc::now().timestamp_millis();
+                let now = clock.now().timestamp_millis();
                 let revalidate = matches!(check, Check::Revalidate { .. });
                 let dry_run = matches!(check, Check::DryRun { .. });
                 if revalidate {
                     ensure_not_halted(&tx)?;
                     if let Check::Revalidate { fence: Some(lease) } = &check
-                        && !lease_held(&tx, lease)?
+                        && !lease_held(&tx, lease, now)?
                     {
                         return Err(Error::OwnershipLost);
                     }

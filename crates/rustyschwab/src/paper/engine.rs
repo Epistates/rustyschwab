@@ -577,13 +577,15 @@ fn end_order(
         ),
     )
 }
-fn check_admission(c: &Connection, fence: Option<&Lease>, draining: bool) -> Result<()> {
+/// Whether a submission may go: the broker is not draining or halted, and
+/// `fence`, if any, is held at `now` by the store's clock.
+fn check_admission(c: &Connection, fence: Option<&Lease>, draining: bool, now: i64) -> Result<()> {
     if draining {
         return Err(Error::Suspended("Paper broker is draining".into()));
     }
     ensure_not_halted(c)?;
     if let Some(fence) = fence
-        && !lease_held(c, fence)?
+        && !lease_held(c, fence, now)?
     {
         return Err(Error::OwnershipLost);
     }
@@ -693,7 +695,8 @@ impl PaperBroker {
                 let tx = c
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(sql)?;
-                check_admission(&tx, fence.as_ref(), this.is_draining())?;
+                let now = this.journal.database().clock().now().timestamp_millis();
+                check_admission(&tx, fence.as_ref(), this.is_draining(), now)?;
                 let mut clock = effective_clock(get(&tx, "paper_clock")?, &this.config)?;
                 let tag = request
                     .tag

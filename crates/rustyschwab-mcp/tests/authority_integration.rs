@@ -1,6 +1,7 @@
 use rustyschwab::{
     Error, SchwabClient, SchwabConfig,
     auth::{FileTokenStore, TokenSet, TokenStore, TokenStoreKind},
+    clock::{Clock, ManualClock},
     coordination::Coordinator,
     execution::{ExecutionStore, SubmissionOutcome},
     remote::RemoteBackend,
@@ -41,6 +42,8 @@ struct Setup {
     _dir: tempfile::TempDir,
     broker: MockServer,
     client: Arc<SchwabClient>,
+    /// The client's clock, stopped at setup.
+    clock: Arc<ManualClock>,
     url: String,
     policy: std::path::PathBuf,
     task: tokio::task::JoinHandle<()>,
@@ -70,21 +73,24 @@ fn grants() -> Value {
         }
     ])
 }
-/// The longest baseline age the risk policy accepts (1 to 60,000 ms). The
-/// tests that share `setup` are about the gateway, not freshness, so a runner
-/// that stalls for seconds between setup and an order mustn't make their
-/// baseline stale. `gateway_refuses_an_order_on_a_stale_baseline` covers the
-/// stale refusal with a baseline dated past this limit.
-const MAX_SNAPSHOT_AGE_MS: i64 = 60_000;
+/// The baseline age a risk policy trusts when it leaves `max_snapshot_age_ms`
+/// out. The client's state is on a clock stopped at setup, so a runner that
+/// stalls between setup and an order does not age the baseline;
+/// `gateway_refuses_an_order_on_a_stale_baseline` dates its baseline a
+/// millisecond past this limit.
+const MAX_SNAPSHOT_AGE_MS: i64 = 5_000;
 async fn setup() -> Setup {
-    setup_with_baseline(chrono::Utc::now().timestamp_millis()).await
+    setup_with_baseline_age(0).await
 }
-/// `setup`, with account A's baseline reconciled as of `baseline_at` (Unix
-/// milliseconds).
-async fn setup_with_baseline(baseline_at: i64) -> Setup {
+/// `setup`, with account A's baseline reconciled `age_ms` milliseconds
+/// before the client's clock reads.
+async fn setup_with_baseline_age(age_ms: i64) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let broker = MockServer::start().await;
+    let clock = Arc::new(ManualClock::new(chrono::Utc::now()));
+    let baseline_at = clock.now().timestamp_millis() - age_ms;
     let mut config = SchwabConfig::default();
+    config.client.clock = clock.clone();
     config.oauth.app_key = "k".repeat(32);
     config.oauth.app_secret = "s".repeat(16);
     config.oauth.tokens_file = dir.path().join("tokens.json");
@@ -167,6 +173,7 @@ async fn setup_with_baseline(baseline_at: i64) -> Setup {
         _dir: dir,
         broker,
         client,
+        clock,
         url,
         policy,
         task,
@@ -189,7 +196,18 @@ async fn approve(s: &Setup, order: &Value) {
         "place_order",
         &json!({"account_hash":"A","order":order}),
     );
-    assert_eq!(post(s,"/v1/operator",'o',json!({"action":"approve","principal":"desk","digest":digest,"expires_at":chrono::Utc::now().timestamp()+60})).await.status(),200);
+    let expires_at = s.client.client_config().clock.now().timestamp() + 60;
+    assert_eq!(
+        post(
+            s,
+            "/v1/operator",
+            'o',
+            json!({"action":"approve","principal":"desk","digest":digest,"expires_at":expires_at})
+        )
+        .await
+        .status(),
+        200
+    );
 }
 /// A caller without a valid token cannot hold the general lane: before its
 /// body arrives it is refused, so sixteen connections that send headers and
@@ -481,12 +499,11 @@ async fn gateway_reports_broker_rejections_with_a_typed_envelope() {
 
 /// The gateway won't trade on a baseline older than the policy allows: the
 /// order is refused with a typed envelope and never reaches the broker. The
-/// baseline is dated past the limit, so the refusal doesn't depend on how
-/// fast the runner is.
+/// baseline is a millisecond past the limit by the client's stopped clock,
+/// so the refusal doesn't depend on how fast the runner is.
 #[tokio::test]
 async fn gateway_refuses_an_order_on_a_stale_baseline() {
-    let stale_at = chrono::Utc::now().timestamp_millis() - MAX_SNAPSHOT_AGE_MS - 1_000;
-    let s = setup_with_baseline(stale_at).await;
+    let s = setup_with_baseline_age(MAX_SNAPSHOT_AGE_MS + 1).await;
     Mock::given(method("POST"))
         .and(path("/trader/v1/accounts/A/orders"))
         .respond_with(ResponseTemplate::new(201))
@@ -508,6 +525,55 @@ async fn gateway_refuses_an_order_on_a_stale_baseline() {
     assert_eq!(result["error"]["kind"], "baseline_stale", "{result}");
     assert_eq!(result["error"]["account"], "A", "{result}");
     s.broker.verify().await;
+}
+
+/// An operator's list of intents awaiting approval covers the hours asked
+/// for by the client's clock, at most thirty days: one last asked for
+/// exactly that long ago is listed, one a millisecond older is not.
+#[tokio::test]
+async fn pending_intents_cover_exactly_the_hours_asked_by_the_clients_clock() {
+    use rustyschwab::broker::TradingBackend;
+    use rustyschwab::execution::OrderJournal;
+    let s = setup().await;
+    let asked_at = s.clock.now();
+    let journal = OrderJournal::with_clock(
+        s.client
+            .principal_journal_path(&rustyschwab_mcp::policy::digest(b"desk")),
+        s.clock.clone(),
+    );
+    let args = json!({"account_hash": "A", "order": order("pending")});
+    let digest = rustyschwab_mcp::policy::intent_digest("place_order", &args);
+    journal
+        .record_intent("desk", &digest, "place_order", &args)
+        .await
+        .unwrap();
+    const THIRTY_DAYS_MS: i64 = 30 * 24 * 3_600_000;
+    for (hours, after_ms, listed) in [
+        (1, 3_600_000, true),
+        (1, 3_600_001, false),
+        (100_000, THIRTY_DAYS_MS, true),
+        (100_000, THIRTY_DAYS_MS + 1, false),
+    ] {
+        s.clock
+            .set(asked_at + chrono::Duration::milliseconds(after_ms));
+        let pending: Value = post(
+            &s,
+            "/v1/operator",
+            'o',
+            json!({"action": "pending", "principal": "desk", "hours": hours}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        let digests: Vec<&str> = pending["intents"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{pending}"))
+            .iter()
+            .filter_map(|i| i["digest"].as_str())
+            .collect();
+        assert_eq!(digests.contains(&digest.as_str()), listed, "{after_ms} ms");
+    }
 }
 
 #[tokio::test]

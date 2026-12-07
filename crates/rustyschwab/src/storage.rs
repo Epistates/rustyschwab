@@ -67,6 +67,7 @@
 //! process holds. An opener that finds another on its own handle already
 //! building the file waits for that work to finish, as it would for any work
 //! under way.
+use crate::clock::Clock;
 use crate::error::{Error, Result};
 use rusqlite::{Connection, backup::Progress};
 use std::{
@@ -260,6 +261,8 @@ pub struct StateDatabase {
 struct Inner {
     path: PathBuf,
     legacy: Option<PathBuf>,
+    /// What the store dates its records by and judges their age against.
+    clock: Arc<dyn Clock>,
     initialized: tokio::sync::OnceCell<()>,
     /// Openers on this handle take turns at creating or opening the file, so
     /// that the ones behind the first find it ready instead of each building
@@ -419,7 +422,13 @@ pub(crate) fn sql(error: rusqlite::Error) -> Error {
     Error::Storage(error.to_string())
 }
 impl StateDatabase {
+    /// The store at `path`, on the system's clock.
     pub fn new(path: PathBuf) -> Self {
+        Self::with_clock(path, crate::clock::system())
+    }
+    /// The store at `path`, dating its records by `clock` and judging their
+    /// age against it (see [`clock`](crate::clock)).
+    pub fn with_clock(path: PathBuf, clock: Arc<dyn Clock>) -> Self {
         let (path, legacy) = if path.extension().is_some_and(|e| e == "sqlite3") {
             (path, None)
         } else {
@@ -433,6 +442,7 @@ impl StateDatabase {
             inner: Arc::new(Inner {
                 path,
                 legacy,
+                clock,
                 initialized: tokio::sync::OnceCell::new(),
                 opening: tokio::sync::Mutex::new(()),
                 slots: Arc::new(tokio::sync::Semaphore::new(POOL_SIZE)),
@@ -448,6 +458,11 @@ impl StateDatabase {
     }
     pub fn path(&self) -> &Path {
         &self.inner.path
+    }
+    /// The clock the store dates its records by and judges their age
+    /// against.
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.inner.clock
     }
     /// Validate and migrate the file on the first call; a failed
     /// initialization is retried by the next call rather than poisoning the

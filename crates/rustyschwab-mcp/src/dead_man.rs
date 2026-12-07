@@ -42,7 +42,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use chrono::Utc;
 use parking_lot::Mutex;
 use rustyschwab::execution::{OrderJournal, SubmissionOutcome, SubmissionRecord};
 use rustyschwab_types::trading::{Order, OrderStatus, OrdersParams};
@@ -525,7 +524,7 @@ impl Reaper {
             .audit
             .records_since(
                 &self.principal.name,
-                (Utc::now() - lookback).timestamp_millis(),
+                (self.audit.database().clock().now() - lookback).timestamp_millis(),
             )
             .await?;
         let accounts = placed(&records, &self.principal);
@@ -590,6 +589,101 @@ mod tests {
 
     fn order(value: Value) -> Order {
         serde_json::from_value(value).unwrap()
+    }
+
+    /// The switch looks for the principal's orders among the submissions of
+    /// the last [`ORDER_LOOKBACK_DAYS`] by the audit journal's clock: one
+    /// placed exactly that long ago is looked for at the venue, one a
+    /// millisecond older is not.
+    #[tokio::test]
+    async fn the_switch_reads_placements_of_exactly_the_lookback_by_the_journals_clock() {
+        use rustyschwab::auth::{FileTokenStore, TokenSet, TokenStore, TokenStoreKind};
+        use rustyschwab::clock::ManualClock;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let venue = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/trader/v1/accounts/A/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&venue)
+            .await;
+        let placed_at = chrono::DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        let clock = Arc::new(ManualClock::new(placed_at));
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens.json");
+        FileTokenStore::new(tokens.clone())
+            .save(&TokenSet::new(
+                "synthetic".into(),
+                "synthetic".into(),
+                "".into(),
+                "Bearer".into(),
+                1800,
+                "".into(),
+                chrono::Utc::now(),
+            ))
+            .unwrap();
+        let mut client = rustyschwab::ClientConfig::default();
+        client.base_url = venue.uri();
+        client.rate_limit.enabled = false;
+        client.clock = clock.clone();
+        let client = rustyschwab::SchwabClient::new(
+            rustyschwab::config::ConfigBuilder::new()
+                .oauth(rustyschwab::OAuthConfig {
+                    app_key: "k".repeat(32),
+                    app_secret: "s".repeat(16),
+                    token_store_kind: TokenStoreKind::File,
+                    tokens_file: tokens,
+                    auto_refresh: false,
+                    ..Default::default()
+                })
+                .client(client)
+                .streaming(None)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        let audit = OrderJournal::with_clock(dir.path().join("desk.json"), clock.clone());
+        let id = audit
+            .begin_once(
+                "desk",
+                "place_order",
+                json!({"arguments": {"account_hash": "A", "order": {"tag": "t1"}}}),
+                None,
+            )
+            .await
+            .unwrap();
+        audit
+            .finish(
+                &id,
+                SubmissionOutcome::Accepted {
+                    order_id: Some("7".into()),
+                },
+            )
+            .await
+            .unwrap();
+        let reaper = Reaper {
+            principal: Arc::new(policy(&["A"])),
+            audit,
+            backend: Backend::Live(Arc::new(client)),
+        };
+        let lookback = chrono::Duration::days(ORDER_LOOKBACK_DAYS);
+        for (at, reads) in [
+            (placed_at + lookback, 1),
+            (placed_at + lookback + chrono::Duration::milliseconds(1), 1),
+        ] {
+            clock.set(at);
+            let mut unread = Vec::new();
+            assert!(reaper.working_orders(&mut unread).await.unwrap().is_empty());
+            assert!(unread.is_empty(), "{unread:?}");
+            let listed = venue
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path() == "/trader/v1/accounts/A/orders")
+                .count();
+            assert_eq!(listed, reads, "at {at}");
+        }
     }
 
     /// An order is the principal's by the id its dispatch recorded, or, when

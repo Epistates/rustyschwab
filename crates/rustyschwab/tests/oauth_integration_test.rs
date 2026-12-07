@@ -9,17 +9,19 @@
 use rustyschwab::auth::AuthManager;
 use rustyschwab::auth::OAuthConfig;
 use rustyschwab::auth::TokenStoreKind;
-use rustyschwab::config::{
-    CircuitBreakerConfig, ClientConfig, RateLimitConfig, RetryConfig, SchwabConfig,
-};
+use rustyschwab::config::{ClientConfig, ConfigBuilder, SchwabConfig};
 use std::time::Duration;
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Helper to create test OAuth config pointing to mock server
 fn create_test_config(mock_server_uri: &str) -> SchwabConfig {
-    SchwabConfig {
-        oauth: OAuthConfig {
+    let mut client = ClientConfig::default();
+    client.base_url = mock_server_uri.to_string();
+    client.timeout = Duration::from_secs(10);
+    client.user_agent = "rustyschwab-test/0.1.0".to_string();
+    ConfigBuilder::new()
+        .oauth(OAuthConfig {
             app_key: "12345678901234567890123456789012".to_string(), // 32 chars (valid length)
             app_secret: "1234567890123456".to_string(),              // 16 chars (valid length)
             callback_url: "https://127.0.0.1:8080/callback".to_string(),
@@ -37,17 +39,11 @@ fn create_test_config(mock_server_uri: &str) -> SchwabConfig {
             callback_cert_file: None,
             callback_key_file: None,
             on_token_notification: None,
-        },
-        client: ClientConfig {
-            base_url: mock_server_uri.to_string(),
-            timeout: Duration::from_secs(10),
-            retry: RetryConfig::default(),
-            rate_limit: RateLimitConfig::default(),
-            circuit_breaker: CircuitBreakerConfig::default(),
-            user_agent: "rustyschwab-test/0.1.0".to_string(),
-        },
-        streaming: None,
-    }
+        })
+        .client(client)
+        .streaming(None)
+        .build()
+        .unwrap()
 }
 
 #[tokio::test]
@@ -354,12 +350,12 @@ async fn the_callback_server_serves_a_configured_trusted_certificate() {
         .1
         .into_owned();
 
-    // A client that trusts the local CA and nothing else (rustls on ring,
-    // as the workspace pins it).
+    // A client that trusts the local CA and nothing else (rustls on
+    // aws-lc-rs, as the workspace configures it).
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.der().clone()).unwrap();
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

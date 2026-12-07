@@ -119,7 +119,7 @@ pub async fn grant(
         "{} may be granted at most {ceiling:?} (the policy's max_delegation)",
         principal.name
     );
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = journal.database().clock().now().timestamp_millis();
     anyhow::ensure!(
         until.is_none_or(|until| until > now),
         "`until` is in the past"
@@ -169,7 +169,7 @@ pub async fn apply(
     let mode = effective(
         principal,
         grant.as_ref(),
-        chrono::Utc::now().timestamp_millis(),
+        journal.database().clock().now().timestamp_millis(),
     );
     principal.set_approval_mode(&mode);
     Ok(())
@@ -247,6 +247,44 @@ mod tests {
         let open = policy(serde_json::json!({"max_delegation": {"mode": "autonomous"}})).unwrap();
         assert_eq!(open.approval_mode(), Mode::Supervised);
         assert_eq!(open.delegation_ceiling(), Mode::Autonomous);
+    }
+
+    /// A grant's end is judged by the journal's clock: one ending now is
+    /// refused, one ending a millisecond later is granted, and it is in
+    /// force until the millisecond before it ends.
+    #[tokio::test]
+    async fn a_grant_is_in_force_until_exactly_its_end_by_the_journals_clock() {
+        use rustyschwab::clock::{Clock, ManualClock};
+        let start = chrono::DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        let clock = std::sync::Arc::new(ManualClock::new(start));
+        let dir = tempfile::tempdir().unwrap();
+        let journal = OrderJournal::with_clock(dir.path().join("desk.json"), clock.clone());
+        let desk: PrincipalPolicy = serde_json::from_value(serde_json::json!({
+            "name": "desk", "token_sha256": "a".repeat(64), "tools": ["place_order"],
+            "accounts": ["A"], "max_quantity": "1", "max_notional": "100",
+            "price_collar_bps": 500, "require_approval": true,
+            "max_delegation": {"mode": "autonomous"}}))
+        .unwrap();
+        let now = clock.now().timestamp_millis();
+        assert!(
+            grant(&journal, &desk, Mode::Autonomous, Some(now), "ops")
+                .await
+                .is_err()
+        );
+        let until = now + 1;
+        grant(&journal, &desk, Mode::Autonomous, Some(until), "ops")
+            .await
+            .unwrap();
+        for (at, mode) in [
+            (until - 1, Mode::Autonomous),
+            (until, Mode::Supervised),
+            (until + 1, Mode::Supervised),
+        ] {
+            clock.set(chrono::DateTime::from_timestamp_millis(at).unwrap());
+            let mut applied = desk.clone();
+            apply(&mut applied, &journal).await.unwrap();
+            assert_eq!(applied.approval_mode(), mode, "at {at}");
+        }
     }
 
     #[test]

@@ -176,10 +176,11 @@ impl AuthorizedServer {
         policy: PrincipalPolicy,
         hub: crate::server::StreamHub,
     ) -> Self {
-        let audit = OrderJournal::new(
+        let audit = OrderJournal::with_clock(
             backend
                 .trading()
                 .principal_journal_path(&digest(policy.name.as_bytes())),
+            backend.clock().clone(),
         );
         let calls = policy.max_calls_per_minute.map(|per_minute| {
             let burst = std::num::NonZeroU32::new(per_minute.get().div_ceil(10))
@@ -1071,7 +1072,7 @@ impl AuthorizedServer {
             );
         }
         let approver = format!("{CLIENT_APPROVER_PREFIX}{}", self.principal.name);
-        let expires_at = chrono::Utc::now().timestamp() + CLIENT_APPROVAL_SECS;
+        let expires_at = self.client_approval_expires_at();
         if let Err(e) = self
             .audit
             .approve(&self.principal.name, digest, &approver, expires_at)
@@ -1089,6 +1090,11 @@ impl AuthorizedServer {
             }
         }
         Ok(true)
+    }
+
+    /// When an approval the client's user gives now lapses (Unix seconds).
+    fn client_approval_expires_at(&self) -> i64 {
+        self.audit.database().clock().now().timestamp() + CLIENT_APPROVAL_SECS
     }
 
     /// Hold for the operator's approval of `digest` and answer with the
@@ -1195,7 +1201,7 @@ impl AuthorizedServer {
             }
             if let Some(principal) = status.principal.as_mut() {
                 let grant = crate::delegation::stored(&self.audit).await?;
-                let now = chrono::Utc::now().timestamp_millis();
+                let now = self.audit.database().clock().now().timestamp_millis();
                 let mode = crate::delegation::effective(&self.principal, grant.as_ref(), now);
                 let delegated = grant.as_ref().filter(|g| g.active(now) && g.mode == mode);
                 principal.require_approval = mode != crate::delegation::Mode::Autonomous;
@@ -1626,18 +1632,95 @@ mod tests {
         switches: Switches,
         policy: PrincipalPolicy,
     ) -> (tempfile::TempDir, AuthorizedServer) {
+        authorized_on(switches, policy, Arc::new(rustyschwab::clock::SystemClock))
+    }
+    /// A live server dates what it keeps by its client's clock: the
+    /// backend's now, the principal's audit records, and the end of an
+    /// approval the client's user gives.
+    #[tokio::test]
+    async fn a_live_server_dates_what_it_keeps_by_its_clients_clock() {
+        use rustyschwab::clock::ManualClock;
+        let start = chrono::DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        let (_dir, server) = authorized_on(
+            Switches::default(),
+            policy(),
+            Arc::new(ManualClock::new(start)),
+        );
+        assert_eq!(server.inner.backend().now().await.unwrap(), start);
+        assert_eq!(
+            server.client_approval_expires_at(),
+            start.timestamp() + CLIENT_APPROVAL_SECS
+        );
+        let id = server
+            .audit
+            .begin_once("desk", "get_quotes", serde_json::json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            server.audit.record(&id).await.unwrap().unwrap().created_at,
+            start.timestamp_millis()
+        );
+    }
+    /// `get_server_status` reports the client's clock as the server's time,
+    /// and a delegation in force until the millisecond before it ends.
+    #[tokio::test]
+    async fn the_status_judges_a_delegation_by_the_clients_clock() {
+        use rustyschwab::clock::ManualClock;
+        let start = chrono::DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        let clock = Arc::new(ManualClock::new(start));
+        let desk: PrincipalPolicy = serde_json::from_value(serde_json::json!({
+            "name": "desk", "token_sha256": "a".repeat(64),
+            "tools": ["get_server_status", "place_order"], "accounts": ["A"],
+            "max_quantity": "2", "max_notional": "100", "price_collar_bps": 500,
+            "require_approval": true, "max_delegation": {"mode": "autonomous"}}))
+        .unwrap();
+        let (_dir, server) = authorized_on(Switches::default(), desk.clone(), clock.clone());
+        let until = start.timestamp_millis() + 1;
+        crate::delegation::grant(
+            &server.audit,
+            &desk,
+            crate::delegation::Mode::Autonomous,
+            Some(until),
+            "ops",
+        )
+        .await
+        .unwrap();
+        for (at, needs_approval) in [(until - 1, false), (until, true), (until + 1, true)] {
+            clock.set(chrono::DateTime::from_timestamp_millis(at).unwrap());
+            let result =
+                crate::testing::call_tool(&server, "get_server_status", serde_json::json!({}))
+                    .await
+                    .unwrap();
+            let status: Value =
+                serde_json::from_str(crate::contract::first_text(&result).unwrap()).unwrap();
+            assert_eq!(status["serverTime"]["epochMs"], at, "at {at}");
+            assert_eq!(
+                status["principal"]["requireApproval"], needs_approval,
+                "at {at}"
+            );
+        }
+    }
+    /// [`authorized_as`], its client and state on `clock`.
+    fn authorized_on(
+        switches: Switches,
+        policy: PrincipalPolicy,
+        clock: Arc<dyn rustyschwab::clock::Clock>,
+    ) -> (tempfile::TempDir, AuthorizedServer) {
         let dir = tempfile::tempdir().unwrap();
-        let client = rustyschwab::SchwabClient::new(rustyschwab::SchwabConfig {
-            oauth: rustyschwab::OAuthConfig {
-                app_key: "k".repeat(32),
-                app_secret: "s".repeat(16),
-                token_store_kind: rustyschwab::auth::TokenStoreKind::File,
-                tokens_file: dir.path().join("tokens.json"),
-                ..Default::default()
-            },
-            streaming: None,
-            ..Default::default()
-        })
+        let client = rustyschwab::SchwabClient::new(
+            rustyschwab::config::ConfigBuilder::new()
+                .oauth(rustyschwab::OAuthConfig {
+                    app_key: "k".repeat(32),
+                    app_secret: "s".repeat(16),
+                    token_store_kind: rustyschwab::auth::TokenStoreKind::File,
+                    tokens_file: dir.path().join("tokens.json"),
+                    ..Default::default()
+                })
+                .streaming(None)
+                .clock(clock)
+                .build()
+                .unwrap(),
+        )
         .unwrap();
         let server = AuthorizedServer::new(Backend::Live(Arc::new(client)), switches, policy);
         (dir, server)

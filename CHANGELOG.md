@@ -35,6 +35,44 @@ each migration.
   - The order builders return `rustyschwab_types::ValidationError` instead
     of `String`.
   - Eight modules of `rustyschwab-mcp` are private.
+  - `SchwabConfig` and `ClientConfig` are `#[non_exhaustive]`: build a
+    `SchwabConfig` with `config::ConfigBuilder`, or start from `default()`
+    and set its fields.
+
+### Changed — the clock is part of the configuration
+
+A client and its state store judge every stored time by one clock:
+`ClientConfig::clock`, the system's by default. A test can set a
+`clock::ManualClock`, which moves only when told to, and so decide exactly
+how old a baseline, an approval or a lease is, where it used to depend on
+how fast the machine ran.
+
+- **Breaking (Rust):** `SchwabConfig` and `ClientConfig` are
+  `#[non_exhaustive]`, so they can no longer be written as struct
+  literals, with or without `..Default::default()`. Their fields stay
+  public. Migration: replace `SchwabConfig { oauth, client, streaming }`
+  with `ConfigBuilder::new().oauth(oauth).client(client).streaming(streaming).build()?`,
+  and a `ClientConfig { .. }` literal with `ClientConfig::default()` and
+  the fields you change set on it.
+- **Added (Rust):** the `clock` module, with the `Clock` trait,
+  `SystemClock` and `ManualClock`; the `ClientConfig::clock` field, which
+  is not saved with the configuration; `ConfigBuilder::oauth`, `client`,
+  `streaming` and `clock`; and
+  `StateDatabase::with_clock`, `StateDatabase::clock` and
+  `OrderJournal::with_clock` for a store or journal built on its own.
+- Readings compared only with times Schwab sets (token lifetimes,
+  `Retry-After`), the audit trail's and activity log's times, and the
+  paper venue keep the system's clock. Durations are still measured with
+  `Instant`.
+- **MCP server and authority:** each principal's journal is kept on the
+  client's clock, and so are the decisions read from it: an approval the
+  client's user gives, a delegation's end, the daily budget's trading day,
+  when an interrupted dispatch counts as stranded, the dead-man switch's
+  lookback, an operator's list of pending intents, and the server time
+  `get_server_status` reports. Identity and credential expiries and the
+  stream cache's freshness, which are judged against times others set,
+  keep the system's clock. `Backend::clock` returns the clock a backend
+  keeps its state by.
 
 ### Changed — a timeout names the failure behind it
 
@@ -691,9 +729,14 @@ understated, so ETF support is left to a later release on purpose.
   These are notices, not vulnerabilities. The crates stay on chrono for now
   because its types are part of their public API and replacing them is a
   breaking change.
+- rustls 0.23.48 in the lockfiles. The streamer's WebSocket and the OAuth
+  callback server now use rustls's aws-lc-rs crypto provider, which offers
+  post-quantum key exchange (X25519MLKEM768) by default. They used the ring
+  provider, which 0.23.48 deprecates because it has no post-quantum
+  algorithms. Both providers were already built into the SDK.
 - Every other compatible update in the lockfiles (rustix 1.1.6, openssl
   0.10.82, uuid 1.29.3, rustls-webpki 0.103.17, keyring-core 1.1.0,
-  serde_with 3.25.0, clap 4.6.9 and others).
+  serde_with 3.25.0, clap 4.6.10 and others).
 - The minimum dependency versions the manifests declare are raised to ones
   the crates build with. `serde_json = "1.0"` allowed 1.0.0, which has no
   `float_roundtrip` feature; metrics 0.24.0 to 0.24.2 and anyhow 1.0.1 do
