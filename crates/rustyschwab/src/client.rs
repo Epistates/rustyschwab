@@ -211,8 +211,9 @@ impl SchwabClient {
     pub fn new(config: SchwabConfig) -> Result<Self> {
         config.validate()?;
 
-        let journal = crate::execution::OrderJournal::new(
+        let journal = crate::execution::OrderJournal::with_clock(
             config.oauth.tokens_file.with_extension("orders.json"),
+            config.client.clock.clone(),
         );
         let origin = Url::parse(&config.client.base_url)
             .map_err(|e| Error::Config(format!("Invalid base URL: {e}")))?
@@ -372,6 +373,11 @@ impl SchwabClient {
     }
     pub(crate) fn risk_provider(&self) -> Option<Arc<dyn crate::risk::RiskProvider>> {
         self.inner.risk.clone()
+    }
+    /// The clock this client and its state store judge by
+    /// ([`ClientConfig::clock`]).
+    pub(crate) fn clock(&self) -> &dyn crate::clock::Clock {
+        &*self.inner.config.clock
     }
     pub fn circuit_state(&self) -> crate::circuit_breaker::CircuitState {
         self.inner.circuit_breaker.state()

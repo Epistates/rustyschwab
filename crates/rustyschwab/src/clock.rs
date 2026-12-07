@@ -1,20 +1,23 @@
 //! The time a client and its state store judge by.
 //!
-//! Every decision that compares a time with a stored one reads the store's
-//! [`Clock`]: a baseline's age, an approval's or a lease's expiry, the
-//! request quota's window, the trading day of the cash transfers, and the
-//! times recorded for them (a submission's creation, a reconciliation
-//! pass's start). A client's clock is [`ClientConfig::clock`], and the state
-//! store it opens takes the same one. It is the system's clock unless a
-//! test sets a [`ManualClock`], which moves only when told to.
+//! Every reading that is compared with a time the library keeps, or is kept
+//! to be compared later, comes from the store's [`Clock`]: a baseline's age,
+//! an approval's or a lease's expiry, the request quota's windows, an
+//! instrument type's lifetime, the trading day of the cash transfers, a
+//! submission's creation and a reconciliation pass's start. A client's
+//! clock is [`ClientConfig::clock`], and the state store it opens takes the
+//! same one. It is the system's clock unless a test sets a
+//! [`ManualClock`], which moves only when told to.
 //!
-//! Three kinds of reading stay on the system's clock: what auth and the
-//! transport compare with times Schwab sets (token lifetimes, a
-//! `Retry-After` date), the audit trail's and activity log's record of when
-//! something happened, and the paper venue, whose own clock mode decides
-//! its time. Durations (a call's deadline, a wait for a lock, a backoff, a
-//! heartbeat) are measured with an `Instant`, which no wall-clock step can
-//! move; tests control the async ones with `tokio::time::pause`.
+//! Three kinds of reading stay on the system's clock: those compared only
+//! with times Schwab sets (token lifetimes, a `Retry-After` date, the
+//! window of an order or price-history request), records kept for people
+//! to read (the audit trail, the activity log, a migration's date, the
+//! recovery worker's last success), and the paper venue's, whose clock mode
+//! decides its time. Durations (a call's deadline, a wait for a lock, a
+//! backoff, a heartbeat) are measured with an `Instant`, which no
+//! wall-clock step can move; tests control the async ones with
+//! `tokio::time::pause`.
 //!
 //! [`ClientConfig::clock`]: crate::config::ClientConfig::clock
 
@@ -43,7 +46,9 @@ pub(crate) fn system() -> Arc<dyn Clock> {
 }
 
 /// A clock that stands still until it is set or advanced, so that a test
-/// decides exactly how old every reading is.
+/// decides exactly how old every reading is. Nothing ages on it by itself:
+/// a lease, an approval or a request quota's window ends only when the
+/// clock is moved past it.
 #[derive(Debug)]
 pub struct ManualClock {
     now: parking_lot::Mutex<DateTime<Utc>>,

@@ -1,13 +1,14 @@
 mod common;
 
 use rustyschwab::{
+    clock::{Clock, ManualClock},
     coordination::Coordinator,
     execution::{ExecutionStore, OrderJournal, SubmissionOutcome},
     risk::{PortfolioLimits, PortfolioRisk, RiskProvider},
     storage::StateDatabase,
 };
 use serde_json::json;
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 #[tokio::test]
 async fn legacy_migration_backup_restore_and_retention_preserve_safety() {
@@ -157,6 +158,113 @@ async fn approvals_expire_revoke_and_cannot_be_self_issued() {
             .await
             .is_err()
     );
+}
+
+/// An approval is live until exactly the second it expires, by the store's
+/// clock, and is granted for an hour at most. A submission spends it, and
+/// is dated, by the same clock.
+#[tokio::test]
+async fn an_approval_lasts_until_exactly_its_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(at_ms(1_800_000_000_000)));
+    let j = OrderJournal::with_clock(dir.path().join("audit.json"), clock.clone());
+    let now = clock.now().timestamp();
+    let digest = "c".repeat(64);
+    assert!(j.approve("desk", &digest, "operator", now).await.is_err());
+    assert!(
+        j.approve("desk", &digest, "operator", now + 3601)
+            .await
+            .is_err()
+    );
+    j.approve("desk", &digest, "operator", now + 3600)
+        .await
+        .unwrap();
+    let expiry_ms = (now + 3600) * 1000;
+    for (at, live) in [
+        (expiry_ms - 1, true),
+        (expiry_ms, false),
+        (expiry_ms + 1, false),
+    ] {
+        clock.set(at_ms(at));
+        assert_eq!(
+            j.is_approved("desk", &digest).await.unwrap(),
+            live,
+            "at {at}"
+        );
+    }
+    let request = json!({"tag": "approved"});
+    clock.set(at_ms(expiry_ms));
+    assert!(
+        j.begin_once("desk", "place_order", request.clone(), Some(digest.clone()))
+            .await
+            .is_err()
+    );
+    clock.set(at_ms(expiry_ms - 1));
+    let id = j
+        .begin_once("desk", "place_order", request, Some(digest.clone()))
+        .await
+        .unwrap();
+    assert!(!j.is_approved("desk", &digest).await.unwrap());
+    assert_eq!(
+        j.record(&id).await.unwrap().unwrap().created_at,
+        expiry_ms - 1
+    );
+}
+
+/// A lease is held until exactly its expiry by the store's clock: until
+/// then another owner is refused, and from then the resource is free and
+/// the old lease neither valid nor renewable.
+#[tokio::test]
+async fn a_lease_is_held_until_exactly_its_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(at_ms(1_800_000_000_000)));
+    let db = StateDatabase::with_clock(dir.path().join("state.json"), clock.clone());
+    let ttl = Duration::from_secs(10);
+    let lease = db.acquire("stream", "A", ttl).await.unwrap();
+    assert_eq!(lease.expires_at, 1_800_000_010_000);
+    clock.set(at_ms(lease.expires_at - 1));
+    assert!(db.valid(&lease).await.unwrap());
+    assert!(matches!(
+        db.acquire("stream", "B", ttl).await,
+        Err(rustyschwab::Error::LeaseBusy)
+    ));
+    for at in [lease.expires_at, lease.expires_at + 1] {
+        clock.set(at_ms(at));
+        assert!(!db.valid(&lease).await.unwrap(), "at {at}");
+        assert!(
+            matches!(
+                db.renew(&lease, ttl).await,
+                Err(rustyschwab::Error::OwnershipLost)
+            ),
+            "at {at}"
+        );
+    }
+    let next = db.acquire("stream", "B", ttl).await.unwrap();
+    assert!(next.epoch > lease.epoch);
+    assert_eq!(next.expires_at, lease.expires_at + 1 + 10_000);
+}
+
+/// The request quota's windows are measured by the store's clock: with a
+/// burst of one, the next request waits out the rest of the second, and
+/// may go once exactly a second has passed.
+#[tokio::test]
+async fn a_quota_window_ends_exactly_a_second_after_the_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(at_ms(1_800_000_000_000)));
+    let db = StateDatabase::with_clock(dir.path().join("state.json"), clock.clone());
+    assert_eq!(db.quota("credential", 1, 1).await.unwrap(), Duration::ZERO);
+    clock.advance(chrono::TimeDelta::milliseconds(999));
+    assert_eq!(
+        db.quota("credential", 1, 1).await.unwrap(),
+        Duration::from_millis(1)
+    );
+    clock.advance(chrono::TimeDelta::milliseconds(1));
+    assert_eq!(db.quota("credential", 1, 1).await.unwrap(), Duration::ZERO);
+}
+
+/// The instant `ms` milliseconds after the epoch.
+fn at_ms(ms: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp_millis(ms).unwrap()
 }
 
 /// An approval spent on a submission the broker never saw can be given back

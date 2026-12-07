@@ -4,7 +4,9 @@
 //! they can actually do.
 mod common;
 
+use chrono::TimeDelta;
 use rustyschwab::{
+    clock::{Clock, ManualClock},
     coordination::Coordinator,
     execution::{ExecutionStore, OrderJournal, SubmissionOutcome, SubmissionRecord},
     risk::{PortfolioLimits, PortfolioRisk, RiskProvider},
@@ -13,6 +15,7 @@ use rustyschwab::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
+    sync::Arc,
     time::Duration,
 };
 
@@ -805,6 +808,87 @@ async fn a_policy_without_a_baseline_age_trusts_a_baseline_for_five_seconds() {
     ));
     reconciled_ago(2_500).await;
     risk.reserve("A", "fresh", &buy).await.unwrap();
+}
+
+/// A baseline is trusted for exactly the policy's age limit by the store's
+/// clock: an order is judged against it up to and at that age, and refused
+/// as stale a millisecond past it, or when the clock reads a millisecond
+/// before the pass that wrote it.
+#[tokio::test]
+async fn a_baseline_is_trusted_for_exactly_its_age_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(chrono::Utc::now()));
+    let journal = OrderJournal::with_clock(dir.path().join("orders.json"), clock.clone());
+    let reconciled_at = clock.now();
+    journal
+        .database()
+        .reconcile_snapshot("A", 1, reconciled_at.timestamp_millis(), funded(), vec![])
+        .await
+        .unwrap();
+    common::common_stock(journal.database(), &["AAPL"]);
+    let risk = risk(
+        &journal,
+        PortfolioLimits {
+            max_snapshot_age_ms: 5_000,
+            ..limits()
+        },
+    );
+    let buy = order("BUY", "AAPL", 1, "10");
+    for (age_ms, trusted) in [
+        (-1, false),
+        (0, true),
+        (4_999, true),
+        (5_000, true),
+        (5_001, false),
+    ] {
+        clock.set(reconciled_at + TimeDelta::milliseconds(age_ms));
+        let judged = risk.check("A", &buy, None).await;
+        if trusted {
+            assert!(judged.is_ok(), "{age_ms} ms: {judged:?}");
+        } else {
+            assert!(
+                matches!(judged, Err(rustyschwab::Error::BaselineStale { .. })),
+                "{age_ms} ms: {judged:?}"
+            );
+        }
+    }
+}
+
+/// What Schwab called a symbol is kept for exactly an hour by the store's
+/// clock: a buy checked an hour after the screen is judged by it, and one a
+/// millisecond later is refused as unscreened.
+#[tokio::test]
+async fn a_screened_instrument_type_is_kept_for_exactly_an_hour() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(chrono::Utc::now()));
+    let journal = OrderJournal::with_clock(dir.path().join("orders.json"), clock.clone());
+    let screened_at = clock.now();
+    journal
+        .database()
+        .reconcile_snapshot("A", 1, screened_at.timestamp_millis(), funded(), vec![])
+        .await
+        .unwrap();
+    common::common_stock(journal.database(), &["AAPL"]);
+    let risk = risk(&journal, limits());
+    let buy = order("BUY", "AAPL", 1, "10");
+    for (after_ms, kept) in [(3_599_999, true), (3_600_000, true), (3_600_001, false)] {
+        clock.set(screened_at + TimeDelta::milliseconds(after_ms));
+        journal
+            .database()
+            .reconcile_snapshot("A", 1, clock.now().timestamp_millis(), funded(), vec![])
+            .await
+            .unwrap();
+        let judged = risk.check("A", &buy, None).await;
+        if kept {
+            assert!(judged.is_ok(), "{after_ms} ms: {judged:?}");
+        } else {
+            assert!(
+                matches!(&judged, Err(rustyschwab::Error::RiskDenied(reason))
+                    if reason.contains("no current instrument type")),
+                "{after_ms} ms: {judged:?}"
+            );
+        }
+    }
 }
 
 /// A policy whose caps are not positive, whose baseline age is outside 1

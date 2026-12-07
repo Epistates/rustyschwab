@@ -56,8 +56,14 @@ how fast the machine ran.
   the fields you change set on it.
 - **Added (Rust):** the `clock` module, with the `Clock` trait,
   `SystemClock` and `ManualClock`; the `ClientConfig::clock` field, which
-  is not saved with the configuration; `SchwabConfig::builder()`; and
-  `ConfigBuilder::oauth`, `client`, `streaming` and `clock`.
+  is not saved with the configuration; `SchwabConfig::builder()`;
+  `ConfigBuilder::oauth`, `client`, `streaming` and `clock`; and
+  `StateDatabase::with_clock`, `StateDatabase::clock` and
+  `OrderJournal::with_clock` for a store or journal built on its own.
+- Readings compared only with times Schwab sets (token lifetimes,
+  `Retry-After`), the audit trail's and activity log's times, and the
+  paper venue keep the system's clock. Durations are still measured with
+  `Instant`.
 
 ### Changed — a timeout names the failure behind it
 

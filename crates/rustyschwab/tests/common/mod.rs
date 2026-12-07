@@ -68,15 +68,17 @@ pub fn mock_client_with(
 pub const MAX_SNAPSHOT_AGE_MS: i64 = 60_000;
 
 /// Record in `database` that Schwab calls each of `symbols` plain common
-/// stock, as the built-in risk provider's screen of a buy of it would have,
-/// for tests that reserve or check through the provider directly.
+/// stock, as the built-in risk provider's screen of a buy of it would have
+/// now, by the store's clock, for tests that reserve or check through the
+/// provider directly.
 pub fn common_stock(database: &rustyschwab::storage::StateDatabase, symbols: &[&str]) {
     let connection = rusqlite::Connection::open(database.path()).unwrap();
+    let screened_at = database.clock().now().timestamp_millis();
     for symbol in symbols {
         connection
             .execute(
                 "INSERT OR REPLACE INTO instrument_types VALUES(?1,'EQUITY','COE',?2)",
-                rusqlite::params![symbol, Utc::now().timestamp_millis()],
+                rusqlite::params![symbol, screened_at],
             )
             .unwrap();
     }
