@@ -35,6 +35,44 @@ each migration.
   - The order builders return `rustyschwab_types::ValidationError` instead
     of `String`.
   - Eight modules of `rustyschwab-mcp` are private.
+  - `SchwabConfig` and `ClientConfig` are `#[non_exhaustive]`: build a
+    `SchwabConfig` with `config::ConfigBuilder`, or start from `default()`
+    and set its fields.
+
+### Changed — the clock is part of the configuration
+
+A client and its state store judge every stored time by one clock:
+`ClientConfig::clock`, the system's by default. A test can set a
+`clock::ManualClock`, which moves only when told to, and so decide exactly
+how old a baseline, an approval or a lease is, where it used to depend on
+how fast the machine ran.
+
+- **Breaking (Rust):** `SchwabConfig` and `ClientConfig` are
+  `#[non_exhaustive]`, so they can no longer be written as struct
+  literals, with or without `..Default::default()`. Their fields stay
+  public. Migration: replace `SchwabConfig { oauth, client, streaming }`
+  with `ConfigBuilder::new().oauth(oauth).client(client).streaming(streaming).build()?`,
+  and a `ClientConfig { .. }` literal with `ClientConfig::default()` and
+  the fields you change set on it.
+- **Added (Rust):** the `clock` module, with the `Clock` trait,
+  `SystemClock` and `ManualClock`; the `ClientConfig::clock` field, which
+  is not saved with the configuration; `ConfigBuilder::oauth`, `client`,
+  `streaming` and `clock`; and
+  `StateDatabase::with_clock`, `StateDatabase::clock` and
+  `OrderJournal::with_clock` for a store or journal built on its own.
+- Readings compared only with times Schwab sets (token lifetimes,
+  `Retry-After`), the audit trail's and activity log's times, and the
+  paper venue keep the system's clock. Durations are still measured with
+  `Instant`.
+- **MCP server and authority:** each principal's journal is kept on the
+  client's clock, and so are the decisions read from it: an approval the
+  client's user gives, a delegation's end, the daily budget's trading day,
+  when an interrupted dispatch counts as stranded, the dead-man switch's
+  lookback, an operator's list of pending intents, and the server time
+  `get_server_status` reports. Identity and credential expiries and the
+  stream cache's freshness, which are judged against times others set,
+  keep the system's clock. `Backend::clock` returns the clock a backend
+  keeps its state by.
 
 ### Changed — a timeout names the failure behind it
 

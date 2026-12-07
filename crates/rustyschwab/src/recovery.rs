@@ -67,7 +67,8 @@ impl RecoveryWorker {
                         .flatten()
                         .map_or(generation, |s| s.generation.max(generation));
                     let rescan = full.get(account).is_none_or(|at| {
-                        (Utc::now() - *at).to_std().unwrap_or_default() >= FULL_RESCAN_EVERY
+                        (client.clock().now() - *at).to_std().unwrap_or_default()
+                            >= FULL_RESCAN_EVERY
                     });
                     let options = ReconciliationOptions {
                         since: if rescan {
@@ -99,7 +100,7 @@ impl RecoveryWorker {
                         // if intents remain unresolved: they widen it anyway.
                         Ok(report) => {
                             let started = DateTime::from_timestamp_millis(report.started_at)
-                                .unwrap_or_else(Utc::now);
+                                .unwrap_or_else(|| client.clock().now());
                             since.insert(account.clone(), started);
                             if rescan {
                                 full.insert(account.clone(), started);

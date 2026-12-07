@@ -10,7 +10,8 @@ mod common;
 
 use common::mock_client as client;
 use rustyschwab::{
-    Error, SchwabClient, SchwabConfig,
+    Error, SchwabClient,
+    config::ConfigBuilder,
     execution::{ExecutionStore, OrderJournal, SubmissionOutcome, is_broker_order_id},
     reconciliation::OrderIdRepair,
     risk::{PortfolioRisk, RiskProvider},
@@ -354,11 +355,14 @@ fn rows(state: &rusqlite::Connection, query: &str) -> Vec<String> {
 /// The client again, on the same state file, as a process started after an
 /// upgrade opens it.
 fn reopened(client: &SchwabClient) -> SchwabClient {
-    SchwabClient::new(SchwabConfig {
-        oauth: client.auth_manager().config().clone(),
-        client: client.client_config().clone(),
-        streaming: None,
-    })
+    SchwabClient::new(
+        ConfigBuilder::new()
+            .oauth(client.auth_manager().config().clone())
+            .client(client.client_config().clone())
+            .streaming(None)
+            .build()
+            .unwrap(),
+    )
     .unwrap()
 }
 

@@ -11,7 +11,6 @@
 //! bounded by their legs, and their underlying is not looked up either.
 mod common;
 
-use common::mock_client;
 use rustyschwab::{
     Error, ErrorKind, SchwabClient,
     broker::TradingBackend,
@@ -43,17 +42,26 @@ fn not_common_stock(kind: &str) -> String {
     )
 }
 
+/// A client over `server` whose state is on a stopped clock, so a baseline
+/// it reconciles stays exactly as old as it was.
+fn stopped_client(server: &MockServer) -> (SchwabClient, tempfile::TempDir) {
+    let (client, dir, _) = common::mock_client_with(server, false, |config| {
+        config.client.clock = common::stopped_clock()
+    });
+    (client, dir)
+}
+
 /// A client whose built-in provider judges [`ACCOUNT`] against a fresh,
 /// funded baseline holding `positions`, and the mock Schwab it talks to.
 async fn trader(positions: Value) -> (MockServer, SchwabClient, tempfile::TempDir) {
     let server = MockServer::start().await;
-    let (base, dir, _) = mock_client(&server, false);
+    let (base, dir) = stopped_client(&server);
     let database = base.order_journal().database().clone();
     database
         .reconcile_snapshot(
             ACCOUNT,
             1,
-            chrono::Utc::now().timestamp_millis(),
+            common::now_ms(&database),
             json!({"securitiesAccount": {
                 "currentBalances": {"availableFunds": "100000"},
                 "positions": positions,
@@ -66,7 +74,7 @@ async fn trader(positions: Value) -> (MockServer, SchwabClient, tempfile::TempDi
         max_open_quantity: 1000.into(),
         max_open_notional: 100_000.into(),
         max_position_quantity: 1000.into(),
-        max_snapshot_age_ms: 60_000,
+        max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
         max_daily_loss: None,
         option_multipliers: HashMap::from([
             (C100.to_owned(), 100.into()),
@@ -518,13 +526,13 @@ async fn an_option_strategy_is_judged_without_a_lookup() {
 #[tokio::test]
 async fn a_buy_is_reserved_only_once_its_type_is_read() {
     let server = MockServer::start().await;
-    let (client, _dir, _) = mock_client(&server, false);
+    let (client, _dir) = stopped_client(&server);
     let database = client.order_journal().database().clone();
     database
         .reconcile_snapshot(
             ACCOUNT,
             1,
-            chrono::Utc::now().timestamp_millis(),
+            common::now_ms(&database),
             json!({"securitiesAccount": {"currentBalances": {"availableFunds": "1000"},
                 "positions": []}}),
             vec![],
@@ -535,7 +543,7 @@ async fn a_buy_is_reserved_only_once_its_type_is_read() {
         max_open_quantity: 10.into(),
         max_open_notional: 1000.into(),
         max_position_quantity: 10.into(),
-        max_snapshot_age_ms: 60_000,
+        max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
         max_daily_loss: None,
         option_multipliers: Default::default(),
     };

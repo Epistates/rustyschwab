@@ -263,6 +263,13 @@ impl OrderJournal {
             database: crate::storage::StateDatabase::new(path),
         }
     }
+    /// The journal at `path`, its state store on `clock` (see
+    /// [`StateDatabase::with_clock`](crate::storage::StateDatabase::with_clock)).
+    pub fn with_clock(path: PathBuf, clock: std::sync::Arc<dyn crate::clock::Clock>) -> Self {
+        Self {
+            database: crate::storage::StateDatabase::with_clock(path, clock),
+        }
+    }
     pub fn database(&self) -> &crate::storage::StateDatabase {
         &self.database
     }
@@ -286,12 +293,14 @@ impl OrderJournal {
     ) -> Result<String> {
         let account = account.to_owned();
         let operation = operation.to_owned();
+        let clock = self.database.clock().clone();
         self.database
             .write(move |conn| {
                 use rusqlite::{OptionalExtension, params};
                 let tx = conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(sql)?;
+                let now = clock.now();
                 if let Some(key) = &dedup_key {
                     let used: bool = tx
                         .query_row(SELECT_APPROVAL_CONSUMED, [key], |r| r.get(0))
@@ -313,10 +322,7 @@ impl OrderJournal {
                         .map_err(sql)?;
                     if configured
                         && tx
-                            .execute(
-                                CONSUME_APPROVAL,
-                                params![key, account, chrono::Utc::now().timestamp()],
-                            )
+                            .execute(CONSUME_APPROVAL, params![key, account, now.timestamp()])
                             .map_err(sql)?
                             != 1
                     {
@@ -349,7 +355,7 @@ impl OrderJournal {
                     account,
                     operation,
                     request,
-                    created_at: chrono::Utc::now().timestamp_millis(),
+                    created_at: now.timestamp_millis(),
                     outcome: None,
                     dedup_key,
                     armed: false,
@@ -865,7 +871,8 @@ impl OrderJournal {
                 "Approval requires a distinct operator and a SHA-256 intent digest".into(),
             ));
         }
-        if approval_expiry_out_of_range(expires_at, chrono::Utc::now().timestamp()) {
+        let clock = self.database.clock().clone();
+        if approval_expiry_out_of_range(expires_at, clock.now().timestamp()) {
             return Err(Error::InvalidParameter(
                 "Approval must expire within one hour".into(),
             ));
@@ -878,7 +885,7 @@ impl OrderJournal {
                 let tx = c
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(sql)?;
-                let now = chrono::Utc::now().timestamp();
+                let now = clock.now().timestamp();
                 if tx
                     .execute(
                         INSERT_APPROVAL,
@@ -925,6 +932,7 @@ impl OrderJournal {
             tool.to_owned(),
             serde_json::to_string(arguments)?,
         );
+        let clock = self.database.clock().clone();
         self.database
             .write(move |c| {
                 c.query_row(
@@ -934,7 +942,7 @@ impl OrderJournal {
                         values.1,
                         values.2,
                         values.3,
-                        chrono::Utc::now().timestamp_millis()
+                        clock.now().timestamp_millis()
                     ],
                     |r| r.get(0),
                 )
@@ -951,9 +959,10 @@ impl OrderJournal {
         limit: u32,
     ) -> Result<Vec<IntentRecord>> {
         let digest = digest.map(str::to_owned);
+        let clock = self.database.clock().clone();
         self.database
             .run(move |c| {
-                let now = chrono::Utc::now().timestamp();
+                let now = clock.now().timestamp();
                 let mut stmt = c.prepare(SELECT_INTENTS).map_err(sql)?;
                 let rows = stmt
                     .query_map(rusqlite::params![digest, since, limit], |r| {
@@ -1020,11 +1029,12 @@ impl OrderJournal {
     pub async fn is_approved(&self, principal: &str, digest: &str) -> Result<bool> {
         let principal = principal.to_owned();
         let digest = digest.to_owned();
+        let clock = self.database.clock().clone();
         self.database
             .run(move |c| {
                 c.query_row(
                     SELECT_APPROVAL_LIVE,
-                    rusqlite::params![digest, principal, chrono::Utc::now().timestamp()],
+                    rusqlite::params![digest, principal, clock.now().timestamp()],
                     |r| r.get(0),
                 )
                 .map_err(sql)
@@ -1308,6 +1318,7 @@ impl ExecutionStore for OrderJournal {
             ));
         }
         let account = account.to_owned();
+        let clock = self.database.clock().clone();
         self.database
             .write(move |c| {
                 let tx = c
@@ -1318,7 +1329,7 @@ impl ExecutionStore for OrderJournal {
                     &tx,
                     &account,
                     &order,
-                    chrono::Utc::now().timestamp_millis(),
+                    clock.now().timestamp_millis(),
                     &mut activities,
                 )?;
                 tx.commit().map_err(sql)

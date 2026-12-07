@@ -390,7 +390,8 @@ pub async fn collect(
     stream: Stream,
     calendar: &SessionCalendar,
 ) -> ServerStatus {
-    let now = Utc::now();
+    // The backend's clock: the calendar cache's age is judged by it.
+    let now = backend.clock().now();
     let mut warnings = Vec::new();
     let (operator_halt, halt_known) = match backend.trading().operator_halt().await {
         Ok(halt) => (halt, true),

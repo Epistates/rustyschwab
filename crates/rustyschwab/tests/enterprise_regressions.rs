@@ -944,11 +944,12 @@ async fn dispatch_revalidation_runs_after_quota_and_before_wire() {
     }
     let server = MockServer::start().await;
     let (base, _dir, _) = client(&server, false);
-    let mut config = SchwabConfig {
-        oauth: base.auth_manager().config().clone(),
-        client: base.client_config().clone(),
-        streaming: None,
-    };
+    let mut config = rustyschwab::config::ConfigBuilder::new()
+        .oauth(base.auth_manager().config().clone())
+        .client(base.client_config().clone())
+        .streaming(None)
+        .build()
+        .unwrap();
     config.client.rate_limit.enabled = true;
     let waited = Arc::new(AtomicBool::new(false));
     let checked = Arc::new(AtomicBool::new(false));
@@ -1287,6 +1288,70 @@ async fn pending_submissions_are_counted_per_account() {
     assert_eq!(readiness.pending_submissions, 0);
 }
 
+/// Readiness judges a baseline's age by the client's clock: an account is
+/// reconciled up to and at the age asked about, and unreconciled a
+/// millisecond past it or when the clock reads before the pass.
+#[tokio::test]
+async fn readiness_counts_a_baseline_past_its_age_to_the_millisecond() {
+    use rustyschwab::clock::Clock;
+    let server = MockServer::start().await;
+    let clock = common::stopped_clock();
+    let (client, _dir, _) =
+        common::mock_client_with(&server, false, |config| config.client.clock = clock.clone());
+    let reconciled_at = clock.now();
+    client
+        .order_journal()
+        .database()
+        .reconcile_snapshot(
+            "A",
+            1,
+            reconciled_at.timestamp_millis(),
+            serde_json::json!({"securitiesAccount": {"positions": []}}),
+            vec![],
+        )
+        .await
+        .unwrap();
+    for (age_ms, unreconciled) in [(-1, 1), (0, 0), (5_000, 0), (5_001, 1)] {
+        clock.set(reconciled_at + chrono::TimeDelta::milliseconds(age_ms));
+        let readiness = client.readiness(&["A".into()], 5_000).await.unwrap();
+        assert_eq!(readiness.unreconciled_accounts, unreconciled, "{age_ms} ms");
+        assert_eq!(readiness.oldest_baseline_age_ms, Some(age_ms.max(0)));
+    }
+}
+
+/// A reconciliation pass starts by the client's clock: its report and the
+/// baseline it records carry that instant.
+#[tokio::test]
+async fn a_reconciliation_pass_starts_at_the_clients_clock() {
+    use rustyschwab::clock::{Clock, ManualClock};
+    let server = MockServer::start().await;
+    let clock = std::sync::Arc::new(ManualClock::new(
+        chrono::DateTime::from_timestamp_millis(1_767_628_800_123).unwrap(),
+    ));
+    let (client, _dir, _) =
+        common::mock_client_with(&server, false, |config| config.client.clock = clock.clone());
+    Mock::given(path("/trader/v1/accounts/hash/orders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(path("/trader/v1/accounts/hash"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "securitiesAccount": {"positions": [], "currentBalances": {"availableFunds": 100}}
+        })))
+        .mount(&server)
+        .await;
+    let report = client.reconcile_account("hash", 1).await.unwrap();
+    assert!(report.reconciled);
+    assert_eq!(report.started_at, clock.now().timestamp_millis());
+    let state = client
+        .execution_store()
+        .account_state("hash")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.observed_at, clock.now().timestamp_millis());
+}
+
 /// After a complete pass, the order list covers only the time since it (less
 /// the overlap), and a working order the list returned is not fetched again.
 #[tokio::test]
@@ -1367,7 +1432,9 @@ async fn the_daily_loss_limit_refuses_orders_until_transfers_can_be_read() {
     use std::sync::Arc;
     use wiremock::matchers::query_param;
     let server = MockServer::start().await;
-    let (base, _dir, _) = client(&server, false);
+    let (base, _dir, _) = common::mock_client_with(&server, false, |config| {
+        config.client.clock = common::stopped_clock()
+    });
     let risk = Arc::new(PortfolioRisk::new(
         base.order_journal().database().clone(),
         HashMap::from([(
@@ -1376,7 +1443,7 @@ async fn the_daily_loss_limit_refuses_orders_until_transfers_can_be_read() {
                 max_open_quantity: 10.into(),
                 max_open_notional: 1000.into(),
                 max_position_quantity: 10.into(),
-                max_snapshot_age_ms: 60_000,
+                max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
                 max_daily_loss: Some(500.into()),
                 option_multipliers: Default::default(),
             },
@@ -1447,13 +1514,15 @@ async fn replacing_an_unreconciled_order_reads_it_before_the_risk_check() {
     use std::collections::HashMap;
     use std::sync::Arc;
     let server = MockServer::start().await;
-    let (base, _dir, _) = client(&server, false);
+    let (base, _dir, _) = common::mock_client_with(&server, false, |config| {
+        config.client.clock = common::stopped_clock()
+    });
     let db = base.order_journal().database().clone();
     db.invalidate_account("hash", 1).await.unwrap();
     db.reconcile_snapshot(
         "hash",
         1,
-        chrono::Utc::now().timestamp_millis(),
+        common::now_ms(&db),
         serde_json::json!({"securitiesAccount":{"currentBalances":{"availableFunds":"1000"},"positions":[]}}),
         vec![],
     )
@@ -1463,7 +1532,7 @@ async fn replacing_an_unreconciled_order_reads_it_before_the_risk_check() {
         max_open_quantity: 10.into(),
         max_open_notional: 1000.into(),
         max_position_quantity: 10.into(),
-        max_snapshot_age_ms: 60_000,
+        max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
         max_daily_loss: None,
         option_multipliers: Default::default(),
     };

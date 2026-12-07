@@ -233,13 +233,13 @@ impl StateDatabase {
         orders: Vec<Value>,
     ) -> Result<ReconciliationReport> {
         let account = account.to_owned();
+        let clock = self.clock().clone();
         self.write(move |c| {
             let tx = c
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(sql)?;
             // The pass's start becomes the baseline's age.
-            let started_at =
-                baseline_observed_at(started_at, chrono::Utc::now().timestamp_millis())?;
+            let started_at = baseline_observed_at(started_at, clock.now().timestamp_millis())?;
             let current: Option<(i64, i64, bool)> = tx
                 .query_row(SELECT_ACCOUNT_GENERATION, [&account], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -1021,7 +1021,7 @@ impl SchwabClient {
     /// reading could predate a deposit that hides a loss, so the daily-loss
     /// control treats the baseline as stale instead.
     async fn day_net_transfers(&self, account: &str) -> Option<rust_decimal::Decimal> {
-        let now = chrono::Utc::now();
+        let now = self.clock().now();
         let today = crate::paper::feed::trading_date(now);
         let cached = self.day_transfers().lock().get(account).copied();
         if let Some(net) = cached.and_then(|reading| reading.current(today)) {
@@ -1085,7 +1085,7 @@ impl SchwabClient {
         {
             database.invalidate_account(account, generation).await?;
         }
-        let started = chrono::Utc::now();
+        let started = self.clock().now();
         let run = async {
             let lookback = started - chrono::Duration::days(i64::from(options.lookback_days));
             let mut from = options

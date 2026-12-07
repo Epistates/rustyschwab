@@ -79,7 +79,7 @@ struct Account {
 impl Account {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let journal = OrderJournal::new(dir.path().join("orders.json"));
+        let journal = common::stopped_journal(dir.path().join("orders.json"));
         let risk = PortfolioRisk::new(
             journal.database().clone(),
             HashMap::from([(
@@ -88,7 +88,7 @@ impl Account {
                     max_open_quantity: 100.into(),
                     max_open_notional: 10_000.into(),
                     max_position_quantity: 200.into(),
-                    max_snapshot_age_ms: common::MAX_SNAPSHOT_AGE_MS,
+                    max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
                     max_daily_loss: None,
                     option_multipliers: Default::default(),
                 },
@@ -114,7 +114,7 @@ impl Account {
             .reconcile_snapshot(
                 "A",
                 1,
-                chrono::Utc::now().timestamp_millis(),
+                common::now_ms(self.journal.database()),
                 funded(),
                 orders,
             )
@@ -174,30 +174,26 @@ impl Account {
 
 /// A pass dated more than five seconds ahead of this store's clock (a
 /// remote worker whose clock runs fast) would make its baseline look
-/// fresher than it is: it is refused and writes nothing. A pass dated less
-/// far ahead is dated by this store's clock instead.
+/// fresher than it is: it is refused and writes nothing. A pass dated
+/// that far ahead or less is dated by this store's clock instead.
 #[tokio::test]
 async fn a_pass_dated_ahead_of_the_store_is_refused_or_dated_now() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let database = journal.database();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = common::now_ms(database);
     let refused = database
-        .reconcile_snapshot("A", 1, now + 60_000, funded(), vec![])
+        .reconcile_snapshot("A", 1, now + 5_001, funded(), vec![])
         .await
         .unwrap_err();
     assert!(matches!(refused, Error::Storage(_)), "{refused:?}");
     assert!(database.account_state("A").await.unwrap().is_none());
 
     let report = database
-        .reconcile_snapshot("A", 1, now + 1000, funded(), vec![])
+        .reconcile_snapshot("A", 1, now + 5_000, funded(), vec![])
         .await
         .unwrap();
-    let after = chrono::Utc::now().timestamp_millis();
-    assert!(
-        report.started_at <= after,
-        "dated ahead of the store's clock"
-    );
+    assert_eq!(report.started_at, now, "dated by the store's clock");
     let state = database.account_state("A").await.unwrap().unwrap();
     assert!(state.reconciled);
     assert_eq!(state.observed_at, report.started_at);
