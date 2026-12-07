@@ -528,8 +528,8 @@ async fn gateway_refuses_an_order_on_a_stale_baseline() {
 }
 
 /// An operator's list of intents awaiting approval covers the hours asked
-/// for by the client's clock: one last asked for exactly an hour ago is
-/// listed, one a millisecond older is not.
+/// for by the client's clock, at most thirty days: one last asked for
+/// exactly that long ago is listed, one a millisecond older is not.
 #[tokio::test]
 async fn pending_intents_cover_exactly_the_hours_asked_by_the_clients_clock() {
     use rustyschwab::broker::TradingBackend;
@@ -547,14 +547,20 @@ async fn pending_intents_cover_exactly_the_hours_asked_by_the_clients_clock() {
         .record_intent("desk", &digest, "place_order", &args)
         .await
         .unwrap();
-    for (after_ms, listed) in [(3_600_000, true), (3_600_001, false)] {
+    const THIRTY_DAYS_MS: i64 = 30 * 24 * 3_600_000;
+    for (hours, after_ms, listed) in [
+        (1, 3_600_000, true),
+        (1, 3_600_001, false),
+        (100_000, THIRTY_DAYS_MS, true),
+        (100_000, THIRTY_DAYS_MS + 1, false),
+    ] {
         s.clock
             .set(asked_at + chrono::Duration::milliseconds(after_ms));
         let pending: Value = post(
             &s,
             "/v1/operator",
             'o',
-            json!({"action": "pending", "principal": "desk", "hours": 1}),
+            json!({"action": "pending", "principal": "desk", "hours": hours}),
         )
         .await
         .json()
