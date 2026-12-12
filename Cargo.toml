@@ -75,7 +75,7 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter", "json"] }
 # installed); the MCP binary pulls in the Prometheus exporter and
 # spawns its own scrape listener when `SCHWAB_METRICS_BIND` is set.
 metrics = "0.24.3"
-metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
+metrics-exporter-prometheus = { version = "0.19", default-features = false, features = ["http-listener"] }
 # Lets the Prometheus recorder and the OTLP bridge share the one global slot.
 metrics-util = { version = "0.20", default-features = false, features = ["layers"] }
 
