@@ -77,7 +77,7 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter", "json"] }
 metrics = "0.24.3"
 metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
 # Lets the Prometheus recorder and the OTLP bridge share the one global slot.
-metrics-util = { version = "0.20", default-features = false, features = ["layers"] }
+metrics-util = { version = "0.21", default-features = false, features = ["layers"] }
 
 # OpenTelemetry (opt-in `otel` feature). These move in lockstep: the 0.33
 # API/SDK/OTLP trio, the tracing bridge that targets it (0.34), and the
