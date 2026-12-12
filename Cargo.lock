@@ -2534,6 +2534,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "metrics-exporter-prometheus"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2546,7 +2556,7 @@ dependencies = [
  "hyper-util",
  "indexmap 2.14.2",
  "ipnet",
- "metrics",
+ "metrics 0.24.6",
  "metrics-util",
  "quanta",
  "thiserror 2.0.21",
@@ -2556,11 +2566,11 @@ dependencies = [
 
 [[package]]
 name = "metrics-opentelemetry"
-version = "0.24033.1"
+version = "0.25033.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59b2d7d5b426258e1823259c27cfb69a1163ce2596f3a5aa38e17eee66ca2f15"
+checksum = "5c9c18668f78ff9bfc0dff7fbbb4e1729e1eca7035e94f75fc3ebe7709472017"
 dependencies = [
- "metrics",
+ "metrics 0.25.1",
  "opentelemetry",
  "parking_lot 0.12.5",
  "portable-atomic",
@@ -2576,7 +2586,7 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "hashbrown 0.16.1",
- "metrics",
+ "metrics 0.24.6",
  "quanta",
  "radix_trie",
  "rand 0.9.5",
@@ -4056,7 +4066,7 @@ dependencies = [
  "humantime-serde",
  "keyring-core",
  "linux-keyutils-keyring-store",
- "metrics",
+ "metrics 0.24.6",
  "metrics-opentelemetry",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -4138,7 +4148,7 @@ dependencies = [
  "futures-util",
  "governor",
  "jsonwebtoken",
- "metrics",
+ "metrics 0.24.6",
  "metrics-exporter-prometheus",
  "metrics-util",
  "parking_lot 0.13.0",

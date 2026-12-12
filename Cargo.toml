@@ -95,7 +95,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = [
     "metrics",
 ] }
 tracing-opentelemetry = { version = "0.34", default-features = false }
-metrics-opentelemetry = "0.24033"
+metrics-opentelemetry = "0.25033"
 
 # Time and date
 chrono = { version = "0.4.39", features = ["serde"] }
