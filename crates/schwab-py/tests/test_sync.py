@@ -881,7 +881,9 @@ def test_json_round_trips_through_the_loop(blocking: sync.Client, server: MockSc
     assert json.dumps(blocking.get_json("/marketdata/v1/anything")) == '{"ok": [1, 2, {"a": null}]}'
 
 
-def test_schedule_stop_raises_timeout_if_unfinished() -> None:
+def test_schedule_stop_waits_at_most_its_timeout() -> None:
+    """`stop` waits up to `timeout` for the schedule to unwind and returns
+    without raising; `running` tells whether it has finished."""
     import threading
 
     from rustyschwab.sync import Schedule, _runner
@@ -905,8 +907,10 @@ def test_schedule_stop_raises_timeout_if_unfinished() -> None:
         task = runner.spawn(slow_cleanup(), lambda _t: None)
         schedule = Schedule(runner, task)
         assert started.wait(2)
+        schedule.stop(0.02)
+        assert schedule.running
         with pytest.raises(TimeoutError):
-            schedule.stop(0.02)
+            schedule.join(0.02)
     finally:
         release.set()
         if schedule is not None:

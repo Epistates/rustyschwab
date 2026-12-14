@@ -3,8 +3,9 @@ keep its orders, fills and account in step with the venue."""
 
 from __future__ import annotations
 
+import time
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Iterable, Mapping, Protocol
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Protocol
 
 from ..errors import PendingSubmissionError, SchwabError
 from ._context import OPEN_STATUSES, Context, Event, Fill, Strategy, TrackedOrder, call_hook, call_strategy, log
@@ -227,7 +228,10 @@ class PaperVenue:
 class LiveVenue:
     """A Schwab account, through the SDK's journaled order path."""
 
-    _MAX_FILL_GRACE_POLLS = 2
+    # How long an order Schwab reports FILLED is polled for execution legs it
+    # has not published yet before it is settled without them. Timed, not
+    # counted, so a burst of account-activity syncs cannot use it up at once.
+    _FILL_GRACE_SECONDS = 10.0
 
     def __init__(
         self,
@@ -241,7 +245,7 @@ class LiveVenue:
         self._sync_existing_orders = sync_existing_orders
         self._initialized = False
         self._seen: set[str] = set()
-        self._fill_grace: dict[str, int] = {}
+        self._fill_grace: dict[str, float] = {}
 
     async def submit(self, order: Mapping[str, Any]) -> str | None:
         submitted = await self.client.place_order(self.account_hash, order)
@@ -293,6 +297,9 @@ class LiveVenue:
                 filled_quantity=dec(order.get("filledQuantity") or 0),
                 updated_at=_epoch_ms(order.get("enteredTime")),
             )
+            # Its fills so far are in `filled_quantity`: they happened before
+            # this session and are not new to it.
+            self._seen.update(key for key, _ in self._execution_legs(order_id, order))
             tc.orders[tag] = tracked
             runner.bind(tracked, order_id)
 
@@ -300,9 +307,11 @@ class LiveVenue:
         account = await self.client.account(self.account_hash, include_positions=True)
         apply_account(tc, account)
         if not self._initialized:
-            self._initialized = True
+            # Marked done only once discovery succeeds, so a failed read of
+            # the account's orders is tried again on the next sync.
             if self._sync_existing_orders:
                 await self._discover_open_orders(tc, runner)
+            self._initialized = True
         for tracked in list(tc.orders.values()):
             if not tracked.is_open or tracked.status == "PENDING":
                 continue
@@ -320,17 +329,14 @@ class LiveVenue:
                 if order.get("filledQuantity") is not None
                 else Decimal(0)
             )
-            # Schwab occasionally reports status == FILLED briefly before populating
-            # orderActivityCollection; give execution legs up to _MAX_FILL_GRACE_POLLS
-            # before settling the order without them.
-            if (
-                status == "FILLED"
-                and not fills
-                and reported_filled > tracked.filled_quantity
-                and self._fill_grace.get(tracked.order_id, 0) < self._MAX_FILL_GRACE_POLLS
-            ):
-                self._fill_grace[tracked.order_id] = self._fill_grace.get(tracked.order_id, 0) + 1
-                continue
+            # Schwab can report FILLED before orderActivityCollection carries
+            # every execution leg. While the legs read so far fall short of
+            # the filled quantity, keep polling for up to _FILL_GRACE_SECONDS
+            # before settling the order without the rest.
+            if status == "FILLED" and reported_filled > tracked.filled_quantity:
+                first = self._fill_grace.setdefault(tracked.order_id, time.monotonic())
+                if time.monotonic() - first < self._FILL_GRACE_SECONDS:
+                    continue
             self._fill_grace.pop(tracked.order_id, None)
             tracked.reason = order.get("statusDescription") or tracked.reason
             runner.settle(tracked, status, tc.now)
@@ -353,8 +359,11 @@ class LiveVenue:
                 tracked.status = str(order.get("status") or "WORKING")
                 return
 
-    def _new_fills(self, runner: Runner, order_id: str, order: Mapping[str, Any]) -> list[Fill]:
-        out = []
+    @staticmethod
+    def _execution_legs(
+        order_id: str, order: Mapping[str, Any]
+    ) -> Iterator[tuple[str, Mapping[str, Any]]]:
+        """Each fill leg of `order` with quantity and price, and its key."""
         for index, activity in enumerate(order.get("orderActivityCollection") or ()):
             if activity.get("activityType") != "EXECUTION":
                 continue
@@ -362,15 +371,21 @@ class LiveVenue:
                 continue
             base = activity.get("activityId", index)
             for leg_index, leg in enumerate(activity.get("executionLegs") or ()):
-                key = f"{order_id}:{base}:{leg_index}"
-                if key in self._seen or leg.get("quantity") is None or leg.get("price") is None:
+                if leg.get("quantity") is None or leg.get("price") is None:
                     continue
-                self._seen.add(key)
-                fill = runner.fill_for(
-                    order_id, _epoch_ms(leg.get("time")), leg["quantity"], leg["price"]
-                )
-                if fill is not None:
-                    out.append(fill)
+                yield f"{order_id}:{base}:{leg_index}", leg
+
+    def _new_fills(self, runner: Runner, order_id: str, order: Mapping[str, Any]) -> list[Fill]:
+        out = []
+        for key, leg in self._execution_legs(order_id, order):
+            if key in self._seen:
+                continue
+            self._seen.add(key)
+            fill = runner.fill_for(
+                order_id, _epoch_ms(leg.get("time")), leg["quantity"], leg["price"]
+            )
+            if fill is not None:
+                out.append(fill)
         return out
 
 
@@ -412,6 +427,13 @@ def apply_account(tc: Context, account: Mapping[str, Any]) -> None:
         quantity = dec(position.get("longQuantity") or 0) - dec(position.get("shortQuantity") or 0)
         if quantity:
             positions[str(symbol)] = positions.get(str(symbol), Decimal(0)) + quantity
-        if position.get("marketValue") is not None and quantity:
+        # The account's valuation marks a position the strategy gets no
+        # market data for, and is refreshed on every sync; a symbol marked by
+        # a candle or trade keeps that fresher price.
+        if (
+            position.get("marketValue") is not None
+            and quantity
+            and str(symbol) not in tc._market_marked
+        ):
             tc._marks[str(symbol)] = abs(dec(position["marketValue"]) / quantity)
     tc.positions = positions

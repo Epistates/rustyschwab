@@ -86,3 +86,7 @@ docs/audit/
 
 # Local project-index metadata, not part of the repo.
 /.claude/state.json
+
+# Patch and merge leftovers
+*.orig
+*.rej

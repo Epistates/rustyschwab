@@ -208,6 +208,9 @@ class Context:
         self.log = log
         self._ledger_cash = starting_cash
         self._marks: dict[str, Decimal] = {}
+        # Symbols marked by market data (a candle or a trade). The account's
+        # own valuation marks only the others: it lags the stream.
+        self._market_marked: set[str] = set()
         self._actions: list[_Action] = []
         self._max_candles = max_candles
 
@@ -302,12 +305,14 @@ class Context:
                 if self._max_candles is not None and len(candles) > self._max_candles:
                     del candles[: len(candles) - self._max_candles]
                 self._marks[symbol] = Decimal(str(event["close"]))
+                self._market_marked.add(symbol)
             elif event["type"] == "quote":
                 merged = self.quotes.setdefault(symbol, {"symbol": symbol})
                 merged.update({k: v for k, v in event.items() if k != "type"})
                 last = event.get("last")
                 if last is not None:
                     self._marks[symbol] = Decimal(str(last))
+                    self._market_marked.add(symbol)
             elif event["type"] == "book":
                 self.books[symbol] = event
 

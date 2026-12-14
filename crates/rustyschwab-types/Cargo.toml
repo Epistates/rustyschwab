@@ -34,4 +34,4 @@ schemars = ["dep:schemars"]
 
 [dev-dependencies]
 serde_json = { workspace = true }
-proptest = "1.11"
+proptest = "1.12"

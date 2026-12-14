@@ -1038,8 +1038,11 @@ class Schedule:
             self._finished.set()
         elif not self._finished.is_set():
             self._runner.cancel(self._task)
-        # The task closes its stream as it unwinds, and reports last.
-        self.join(timeout)
+        # The task closes its stream as it unwinds, and reports last. A
+        # schedule still unwinding after `timeout` is left to finish:
+        # `stop` waits at most that long and does not raise for it.
+        if self._finished.wait(timeout):
+            self.join(0)
 
     def _shutdown(self, timeout: float | None) -> None:
         self.stop(timeout)

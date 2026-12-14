@@ -824,7 +824,9 @@ async def run_periodic_during_market_hours(
             await _sleep_step(sleep_fn, checked_now, active_start)
         next_tick = max(checked_now(), active_start)
         while checked_now() < active_end and (max_runs is None or runs < max_runs):
-            await _sleep_step(sleep_fn, checked_now, next_tick)
+            # A tick past the window's end is not waited for: the window is
+            # over by then, and the next one may already have begun.
+            await _sleep_step(sleep_fn, checked_now, min(next_tick, active_end))
             if checked_now() >= active_end:
                 break
             try:
@@ -838,7 +840,11 @@ async def run_periodic_during_market_hours(
             while next_tick <= checked_now() and next_tick < active_end:
                 next_tick += step
         if checked_now() >= active_end:
+            # Count the window once and wait out its tail (`before_close`),
+            # so the next lookup finds the following window, not this one.
             sessions_done += 1
+            if max_sessions is None or sessions_done < max_sessions:
+                await _sleep_step(sleep_fn, checked_now, window.end)
     return runs
 
 

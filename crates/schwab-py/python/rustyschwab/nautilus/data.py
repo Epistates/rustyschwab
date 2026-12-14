@@ -403,8 +403,12 @@ class SchwabDataClient(LiveMarketDataClient):
             try:
                 await self._reopen()
                 return
-            except RuntimeError:
-                return
+            except RuntimeError as error:
+                # `_ensure_stream` refuses once the client is disconnecting;
+                # any other RuntimeError is a failure to reopen.
+                if self._closing:
+                    return
+                self._log.error(f"Reopening the Schwab stream failed: {error}")
             except SchwabError as error:
                 self._log.error(f"Reopening the Schwab stream failed: {error}")
         self._log.error("The Schwab stream could not be reopened; market data has stopped")

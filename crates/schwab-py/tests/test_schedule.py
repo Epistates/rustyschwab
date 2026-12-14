@@ -639,3 +639,34 @@ async def test_periodic_and_session_edge_tasks_honor_calendar() -> None:
         ("open", ny("2026-11-27 09:35")),
         ("close", ny("2026-11-27 12:50")),
     ]
+
+
+async def test_periodic_ticks_count_each_session_once_with_a_close_margin() -> None:
+    """With `before_close`, a session ends before the bell; the next one
+    counted is the next trading day, not the same session again."""
+    from rustyschwab.schedule import run_periodic_during_market_hours
+
+    now = [datetime(2026, 12, 14, 14, 0, tzinfo=timezone.utc)]
+
+    async def sleep(seconds: float) -> None:
+        now[0] += timedelta(seconds=seconds)
+
+    class Hours:
+        async def market_hours(self, _market: str, date: Any = None) -> dict[str, Any]:
+            return open_day(date.isoformat(), offset="-05:00")
+
+    days: set[Any] = set()
+
+    async def task(_client: Any, window: Any) -> None:
+        days.add(window.start.date())
+
+    await run_periodic_during_market_hours(
+        Hours(),
+        task,
+        interval=timedelta(minutes=1),
+        before_close=timedelta(minutes=10),
+        clock=lambda: now[0],
+        sleep=sleep,
+        max_sessions=2,
+    )
+    assert len(days) == 2
