@@ -39,10 +39,11 @@ const MAX_BARS_PER_SYMBOL: usize = 25_000;
 const MAX_TOTAL_BARS: usize = 100_000;
 /// Explicit `signals` orders in one run.
 const MAX_SIGNALS: usize = 10_000;
-/// Wall-clock time the replay may take before the run is refused. A bar time
-/// costs 2-3 ms (two durable SQLite commits), so this admits roughly 20,000
-/// bar times; it keeps one call from holding the server for minutes and returns
-/// a clear refusal before a typical client gives up on the call.
+/// Wall-clock time the replay may take before the run is refused. A release
+/// build replays a bar time in about 0.15 ms, so [`MAX_TOTAL_BARS`] binds
+/// long before this does; it is a backstop against a slow or contended disk
+/// (each bar time is two durable SQLite commits) holding the server for
+/// minutes, and returns a clear refusal before a typical client gives up.
 const REPLAY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_REJECTIONS_RECORDED: usize = 20;
 const MAX_BATCH: usize = 10_000;
