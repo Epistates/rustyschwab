@@ -19,7 +19,8 @@
 //!   higher of its stop and its limit.
 //! - **Daily budget.** `max_daily_orders` and `max_daily_notional` bound the
 //!   submissions (`place_order` and `replace_order`) a principal starts in
-//!   a New York trading day, by the wall clock, with each order's bounded
+//!   a New York trading day, by the audit journal's clock (the client's),
+//!   with each order's bounded
 //!   notional as the policy computes it. A submission that produced no
 //!   order (refused here or by the venue) does not count. The budget is judged after the
 //!   submission's audit record opens: a principal has one submission in
@@ -219,7 +220,7 @@ pub async fn day_usage(
     policy: &PrincipalPolicy,
     except: Option<&str>,
 ) -> Result<DayUsage> {
-    let since = rustyschwab::paper::feed::trading_day_start(chrono::Utc::now());
+    let since = rustyschwab::paper::feed::trading_day_start(audit.database().clock().now());
     let records = audit
         .records_since(&policy.name, since.timestamp_millis())
         .await?;
@@ -310,6 +311,43 @@ mod tests {
             "orderLegCollection": [{"quantity": "1", "instruction": instruction,
                 "instrument": {"symbol": symbol, "assetType": asset}}]}))
         .unwrap()
+    }
+
+    /// The day's budget counts what was submitted from New York midnight,
+    /// by the audit journal's clock: a submission at midnight counts, one a
+    /// millisecond before does not.
+    #[tokio::test]
+    async fn the_budget_counts_from_new_york_midnight_by_the_journals_clock() {
+        use rustyschwab::clock::ManualClock;
+        // Midnight in New York on 2027-01-15 (EST, five hours behind).
+        let midnight = chrono::DateTime::parse_from_rfc3339("2027-01-15T05:00:00Z")
+            .unwrap()
+            .to_utc();
+        let clock = std::sync::Arc::new(ManualClock::new(midnight));
+        let dir = tempfile::tempdir().unwrap();
+        let audit = OrderJournal::with_clock(dir.path().join("desk.json"), clock.clone());
+        let desk = policy(json!({}));
+        for at in [midnight - chrono::Duration::milliseconds(1), midnight] {
+            clock.set(at);
+            let id = audit
+                .begin_once(
+                    "desk",
+                    "place_order",
+                    json!({"arguments": {"account_hash": "A",
+                        "order": order("AAPL", "EQUITY", "BUY", "10")}}),
+                    None,
+                )
+                .await
+                .unwrap();
+            audit
+                .finish(&id, SubmissionOutcome::Accepted { order_id: None })
+                .await
+                .unwrap();
+        }
+        clock.set(midnight + chrono::Duration::hours(12));
+        let used = day_usage(&audit, &desk, None).await.unwrap();
+        assert_eq!(used.orders, 1);
+        assert_eq!(used.notional, Decimal::from(10));
     }
 
     #[test]

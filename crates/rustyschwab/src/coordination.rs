@@ -37,16 +37,16 @@ pub struct Lease {
     pub epoch: u64,
     pub expires_at: i64,
 }
-/// Whether `lease` is still the live owner of its resource in this state file.
-/// Dispatch fences call this inside the same transaction as the write they
-/// guard so ownership cannot lapse between the check and the commit.
-pub(crate) fn lease_held(c: &rusqlite::Connection, lease: &Lease) -> Result<bool> {
+/// Whether `lease` is still the live owner of its resource in this state file
+/// when its clock reads `now` (ms since the epoch). Dispatch fences call this
+/// inside the same transaction as the write they guard so ownership cannot
+/// lapse between the check and the commit.
+pub(crate) fn lease_held(c: &rusqlite::Connection, lease: &Lease, now: i64) -> Result<bool> {
     // Epochs are allocated from an SQLite integer, so one that does not fit
     // was never issued by this store.
     let Ok(epoch) = i64::try_from(lease.epoch) else {
         return Ok(false);
     };
-    let now = chrono::Utc::now().timestamp_millis();
     c.query_row(
         SELECT_LEASE_HELD,
         params![
@@ -84,6 +84,7 @@ impl Coordinator for StateDatabase {
             return Err(Error::Config("Quota must be positive".into()));
         }
         let key = key.to_owned();
+        let clock = self.clock().clone();
         self.write(move |c| {
             let tx = c
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -132,7 +133,7 @@ impl Coordinator for StateDatabase {
             // rate can only be overstated, and the waits below stay within a
             // window instead of growing with the step. Refusing instead would
             // stop every request, cancels included, until the clock caught up.
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = clock.now().timestamp_millis();
             let ahead = tx
                 .execute(
                     "UPDATE quota SET at=?2 WHERE key=?1 AND at>?2",
@@ -191,11 +192,12 @@ impl Coordinator for StateDatabase {
     async fn acquire(&self, resource: &str, owner: &str, ttl: Duration) -> Result<Lease> {
         let resource = resource.to_owned();
         let owner = owner.to_owned();
+        let clock = self.clock().clone();
         self.write(move |c| {
             let tx = c
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(sql)?;
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = clock.now().timestamp_millis();
             let expires_at = expiry(now, ttl)?;
             let old: Option<(String, i64, i64)> = tx
                 .query_row(SELECT_LEASE, [&resource], |r| {
@@ -243,8 +245,9 @@ impl Coordinator for StateDatabase {
     }
     async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<Lease> {
         let mut lease = lease.clone();
+        let clock = self.clock().clone();
         self.write(move |c| {
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = clock.now().timestamp_millis();
             let expires_at = expiry(now, ttl)?;
             let renewed = c
                 .execute(
@@ -281,7 +284,9 @@ impl Coordinator for StateDatabase {
     }
     async fn valid(&self, lease: &Lease) -> Result<bool> {
         let lease = lease.clone();
-        self.run(move |c| lease_held(c, &lease)).await
+        let clock = self.clock().clone();
+        self.run(move |c| lease_held(c, &lease, clock.now().timestamp_millis()))
+            .await
     }
 }
 

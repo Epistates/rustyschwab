@@ -110,6 +110,28 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         sql: "CREATE TABLE IF NOT EXISTS activity(sequence INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, subject TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL);",
         backfill: None,
     },
+    // Every order ID is a broker order ID, one text form per order (see
+    // `execution::is_broker_order_id`). An earlier release could store one
+    // written another way ("007"), which names a real order and is
+    // rewritten, merging with any records for the same number, or one that
+    // names no order at all, which is set aside. The audit trail keeps what
+    // it recorded. Opening the store checks the result every time
+    // (`reconciliation::check_stored_order_ids`).
+    Migration {
+        version: 7,
+        name: "canonical_order_ids",
+        sql: "",
+        backfill: Some(crate::reconciliation::canonicalize_stored_order_ids),
+    },
+    // What Schwab's quote calls each symbol the built-in risk provider has
+    // been asked to buy, and when it was read, so a symbol is looked up
+    // once an hour rather than once an order (see `risk::PortfolioRisk`).
+    Migration {
+        version: 8,
+        name: "instrument_types",
+        sql: "CREATE TABLE IF NOT EXISTS instrument_types(symbol TEXT PRIMARY KEY, asset_main_type TEXT NOT NULL, asset_sub_type TEXT NOT NULL, observed_at INTEGER NOT NULL);",
+        backfill: None,
+    },
 ];
 pub(super) const SCHEMA_VERSION: u32 = MIGRATIONS[MIGRATIONS.len() - 1].version;
 
@@ -337,7 +359,9 @@ pub(super) fn table_exists(connection: &Connection, name: &str) -> Result<bool> 
         .map_err(sql)
 }
 /// One-time import of the pre-SQLite JSON journal, recorded in `meta` so a
-/// retained legacy file is never replayed.
+/// retained legacy file is never replayed. It runs after the migrations, so
+/// the order IDs it brings in are made canonical here, as the migration
+/// does for those already stored.
 pub(super) fn import_legacy(connection: &mut Connection, legacy: &Path) -> Result<()> {
     if meta::exists(connection, "legacy_imported")? {
         return Ok(());
@@ -383,6 +407,7 @@ pub(super) fn import_legacy(connection: &mut Connection, legacy: &Path) -> Resul
                 .map_err(sql)?;
         }
     }
+    crate::reconciliation::canonicalize_stored_order_ids(&tx)?;
     meta::put(&tx, "legacy_imported", "1")?;
     tx.commit().map_err(sql)?;
     Ok(())

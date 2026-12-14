@@ -40,6 +40,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and candle batching, and `Console`/`rustyschwab-dash` startup, PnL summation,
   countdown, and multi-account rendering.
 
+## [0.4.0] - 2026-11-29
+
+### Upgrading from 0.3
+
+What to change when you upgrade. The entries below give the details and
+each migration.
+
+- **Rust 1.95** is the minimum, for the five crates and for building the
+  Python bindings from source.
+- **Policy files:** each principal that holds `place_order` or
+  `replace_order` must set `price_collar_bps`, or the file is refused at
+  startup and on reload.
+- **WebSocket clients** connect to `ws://host:port/`, and a missing or bad
+  credential is an HTTP `401` before the upgrade, where it was a close with
+  `1008` after it.
+- **Windows:** the MCP policy, grants, identity and risk files are refused
+  when another account can change them or their directory (see Security).
+- **Rust API:**
+  - `Error::Timeout` has a `source` field and is `#[non_exhaustive]`: match
+    it as `Error::Timeout { duration, .. }` and build one with
+    `Error::timeout(duration)`.
+  - A state file whose lock is not granted in time fails with
+    `Error::StateBusy`, where it failed with `Error::Storage`.
+  - `contract::FailureCode` has a `Cancelled` variant and is
+    `#[non_exhaustive]`.
+  - The order builders return `rustyschwab_types::ValidationError` instead
+    of `String`.
+  - Eight modules of `rustyschwab-mcp` are private.
+  - `SchwabConfig` and `ClientConfig` are `#[non_exhaustive]`: build a
+    `SchwabConfig` with `config::ConfigBuilder`, or start from `default()`
+    and set its fields.
+
+### Changed — the clock is part of the configuration
+
+A client and its state store judge every stored time by one clock:
+`ClientConfig::clock`, the system's by default. A test can set a
+`clock::ManualClock`, which moves only when told to, and so decide exactly
+how old a baseline, an approval or a lease is, where it used to depend on
+how fast the machine ran.
+
+- **Breaking (Rust):** `SchwabConfig` and `ClientConfig` are
+  `#[non_exhaustive]`, so they can no longer be written as struct
+  literals, with or without `..Default::default()`. Their fields stay
+  public. Migration: replace `SchwabConfig { oauth, client, streaming }`
+  with `ConfigBuilder::new().oauth(oauth).client(client).streaming(streaming).build()?`,
+  and a `ClientConfig { .. }` literal with `ClientConfig::default()` and
+  the fields you change set on it.
+- **Added (Rust):** the `clock` module, with the `Clock` trait,
+  `SystemClock` and `ManualClock`; the `ClientConfig::clock` field, which
+  is not saved with the configuration; `ConfigBuilder::oauth`, `client`,
+  `streaming` and `clock`; and
+  `StateDatabase::with_clock`, `StateDatabase::clock` and
+  `OrderJournal::with_clock` for a store or journal built on its own.
+- Readings compared only with times Schwab sets (token lifetimes,
+  `Retry-After`), the audit trail's and activity log's times, and the
+  paper venue keep the system's clock. Durations are still measured with
+  `Instant`.
+- **MCP server and authority:** each principal's journal is kept on the
+  client's clock, and so are the decisions read from it: an approval the
+  client's user gives, a delegation's end, the daily budget's trading day,
+  when an interrupted dispatch counts as stranded, the dead-man switch's
+  lookback, an operator's list of pending intents, and the server time
+  `get_server_status` reports. Identity and credential expiries and the
+  stream cache's freshness, which are judged against times others set,
+  keep the system's clock. `Backend::clock` returns the clock a backend
+  keeps its state by.
+
 ### Changed — a timeout names the failure behind it
 
 A call's deadline covers all of its retries. When it fell while an attempt
@@ -269,7 +336,152 @@ build the client where blocking for a moment is acceptable; creating a new
 state file takes tens of milliseconds on most disks and longer on a slow
 one. Signatures are unchanged.
 
+### Changed — order IDs are checked before anything is sent
+
+An order ID is now a whole number from 0 to 18446744073709551615, written
+in plain digits with no sign, space or leading zero
+(`rustyschwab::execution::is_broker_order_id`). Schwab's order IDs, and the
+paper venue's, all are. Anything else is refused locally, before any
+request is sent:
+
+- `get_order`, `cancel_order` and `replace_order` return `InvalidParameter`
+  for a non-numeric or out-of-range order ID. Schwab used to answer such a
+  request with a 4xx.
+- `finish` refuses, as `InvalidParameter`, an `Accepted` outcome whose order
+  ID isn't one.
+- `PortfolioRisk` refuses, as `InvalidParameter`, a replacement (or a check
+  of one) that names the order it replaces by anything else.
+- `record_order` and `track_order` refuse such an ID, as a JSON string or a
+  JSON number, and a reconciliation pass doesn't keep an order listed under
+  one.
+- An accepted order whose `Location` header doesn't end in such an ID is
+  recorded as accepted without an order ID, and `OrderSubmitResponse`'s
+  `order_id` is `None`. Reconciliation places the order by its tag, as it
+  does an accepted order with no `Location`.
+
+### Changed — the built-in risk provider buys only common stock and depositary receipts
+
+`PortfolioRisk` covers buys of common stock and depositary receipts,
+sells of what the account holds, and defined-risk option strategies. ETFs are not covered:
+judged as a stock, a leveraged or inverse fund's risk would be
+understated, so ETF support is left to a later release on purpose.
+
+- A buy is judged by what Schwab says the symbol is. Before a buy of an
+  `EQUITY` leg is journaled, the provider reads the symbol's quote and
+  takes only an `assetMainType` of `EQUITY` with an `assetSubType` of
+  `COE` (common stock), `ADR` or `GDR` (depositary receipts). Anything
+  else is refused as `RiskDenied`, naming what it is: ETFs (`Built-in
+  portfolio risk covers long equity only; ETFs need a deployment's own
+  risk provider`), exchange-traded notes, closed-end funds, unit
+  investment trusts, preferred shares, warrants, rights, mutual funds and
+  money market funds, and any symbol Schwab classifies as neither.
+- ETFs are refused because the limits would understate their leverage. A
+  depositary receipt carries no leverage, and its ratio is already in its
+  price, so the notional, quantity and funds limits bound it exactly as
+  they bound a stock.
+- A buy of a leg labelled `COLLECTIVE_INVESTMENT`, as Schwab lists an ETF
+  position, was already refused as another asset; it is now refused as
+  an ETF, without a lookup.
+- A refused buy leaves no trace: through a client or the authority's
+  gateway it is refused before it is journaled, and nothing reaches
+  Schwab. `check_risk` (MCP `check_order`) screens the order first, so it
+  gives the same reason. A remote worker has journaled its intent before
+  the authority judges it, so a refusal there is recorded as a rejection,
+  as any risk refusal is.
+- When the lookup fails the buy is refused with the lookup's own error,
+  retryable when the failure is (a timeout or a 5xx). No symbol is
+  assumed to be stock.
+- The lookup is one request, on the first buy of a symbol in an hour,
+  drawn from the share of the request budget reconciliation uses. What it
+  read is kept for an hour in a new `instrument_types` table in the state
+  file, shared by every process using it.
+- Nothing is looked up for a sell (see Fixed) or for an option strategy's
+  underlying: a sell can only reduce what the account holds, and a
+  strategy's legs bound what it can lose.
+- **Breaking (Rust):** `PortfolioRisk`'s fields are private. Migration:
+  build it with `PortfolioRisk::new(database, accounts)` where you wrote
+  `PortfolioRisk { database, accounts }`.
+- `RiskProvider` has a new method, `screen`, which does nothing by
+  default. The client calls it with itself, outside every transaction,
+  before it journals or checks an order, so a provider can read the
+  market through the client's own auth, request budget and timeouts. Code
+  that calls a provider's `reserve` or `check` itself should call `screen`
+  first: the built-in provider refuses a buy whose instrument type it has
+  not read in the last hour. `BackendRequest::screen` does this for a
+  request an authority serves, and `rustyschwab-authority` calls it for
+  its workers' requests.
+- `OrderRequest::validate` still accepts `COLLECTIVE_INVESTMENT` legs,
+  for providers that take ETFs and for clients without a risk provider.
+- To see what the provider will read for a symbol, run the `auth_test`
+  example's `test-api` with the symbols to check (SPY when none are
+  given). It prints each one's `assetMainType` and `assetSubType`, then
+  the whole quote response.
+
 ### Fixed
+
+- A call that timed out or was cancelled during the client's first-use setup
+  threw the setup away. The setup checks that the state file belongs to a
+  live client, which writes to the file, and a slow disk can hold that write
+  for seconds. The next call started the setup again, queued behind the
+  write still in progress, and could time out in turn; if the first call had
+  been cut off before its write began, the write never happened. The setup
+  now runs to its end once a call starts it, and later calls wait for it or
+  find it done. This applies to any deadline around a call: Rust's
+  `tokio::time::timeout`, Python's `asyncio.wait_for` and
+  `sync.Client(timeout=...)`.
+- With automatic token refresh on, two `SchwabClient::init()` (or
+  `AuthManager::start()`) calls at the same moment could each start a
+  refresh task. One of the two was never stopped: it kept refreshing the
+  tokens, and sending token notifications, until the runtime shut down,
+  even after the client was dropped. Racing calls now leave one refresh
+  task, which stops when the last handle to the client is dropped.
+- The built-in risk provider (`PortfolioRisk`) refused every sell of a leg
+  labelled `COLLECTIVE_INVESTMENT`, as Schwab lists an ETF position, so a
+  fund bought elsewhere or transferred in could not be sold through it. A
+  sell can only reduce what the account holds, so the sell rule alone now
+  judges it, whatever the instrument: up to the symbol's long position
+  less its other working sells, and no further.
+- An order ID that isn't a whole number could leave an account unable to
+  trade until its state file was edited by hand. `record_order` (used by
+  `replace_order` and by the authority's `RecordOrder` request) and a
+  reconciliation pass stored an order under any string ID, such as `"abc"`,
+  `"-5"` or `""`. Every later pass then failed with "Invalid stored broker
+  order ID", so the account stayed unreconciled and refused orders.
+  - Order IDs are now checked wherever they come in (see "Changed — order
+    IDs are checked before anything is sent").
+  - A state file that already holds such an ID needs no edit. The first
+    time this release opens it, a one-time migration repairs every order ID
+    it holds outside the audit trail, finished history included.
+  - An ID that is a whole number written another way, such as `"007"` or
+    `"+8"`, names a real order and is rewritten in its own digits. If the
+    order is also stored as `"7"`, the two records merge: the later
+    observation of the order is kept, each observed activity is kept once,
+    and every submission accepted under either text, and any reservation for
+    a replacement of it, names `"7"`. Each rewrite is audited as
+    `order_id_canonicalized` with the old text.
+  - Any other ID, such as `"abc"`, `"-5"`, `""` or one past
+    18446744073709551615, is set aside. The order stored under it is
+    dropped, a submission accepted under it returns to placement by its tag,
+    and the ID is logged as an error and audited as `order_id_set_aside` with
+    what was stored. No broker order has such an ID, so nothing real is
+    given up, but such a submission keeps its account unreconciled until a
+    pass finds its order by tag or an operator resolves it.
+  - The audit trail is not rewritten: its entries record what was true when
+    each was written, and the migration's entries record the mapping.
+  - Every open now checks that the store holds only broker order IDs outside
+    its audit trail. A file that doesn't, which only a hand edit or damage
+    after the migration can cause, fails to open with the new
+    `Error::NonCanonicalOrderId` (kind `storage`), naming the table, the row
+    and the text.
+  - `rustyschwab-admin repair-order-ids` repairs such a file with the
+    migration's own audited canonicalization. `--dry-run` lists each change
+    (table, row, the text stored, and the ID it becomes or "set aside") and
+    changes nothing. With `--operator <name>` it takes the store's init lock,
+    makes the changes in one transaction, audits each as the migration does
+    and the repair as `order_ids_repaired` under that name, and the file
+    opens again. In the SDK these are `StateDatabase::order_id_repairs` and
+    `StateDatabase::repair_order_ids`, which give each change as a
+    `reconciliation::OrderIdRepair`. docs/OPERATIONS.md gives the recovery.
 
 - Installing `rustyschwab-mcp`, `rustyschwab-console` or `rustyschwab-dash`
   0.3.0 with `cargo install` and no `--locked` fails to compile. 0.3.0
@@ -279,6 +491,14 @@ one. Signatures are unchanged.
   require each other at exact versions, and installs cleanly. The install
   instructions now use `cargo install --locked`, which builds with the
   dependency versions the release was tested with.
+
+- Python: a blocking call (`rustyschwab.sync`) that ended in the SDK's own
+  `Timeout` raised a bare `TimeoutError("no result within None seconds")`
+  on Python 3.11 and later. The type, the message, `duration` and the
+  failure behind it were lost, and `except rustyschwab.errors.Timeout` never
+  matched. The caller now gets the `Timeout` the SDK raised, as on Python
+  3.10. A call that outlasts the client's own `timeout=` still raises a
+  plain `TimeoutError`.
 
 - Closing a stream could lose its LOGOUT on a busy machine.
   `StreamClient::disconnect` (Python `Stream.close()`, and
@@ -456,6 +676,20 @@ one. Signatures are unchanged.
   trader had read that error as a definite refusal, recorded the order as
   rejected (out of the daily budget and the dead-man switch's reach) and
   could refund its approval while it was live at Schwab.
+- A reconciliation pass that failed could leave an account unready right
+  after a pass of a newer generation had reconciled it: the failed pass
+  invalidated the baseline whenever its stored generation differed from
+  its own, so orders were refused until the next pass. A failed pass now
+  leaves a newer generation's baseline standing. It still invalidates a
+  baseline of its own generation, unless a pass that began after it took
+  that baseline.
+- The built-in risk provider (`PortfolioRisk`) counted a working order
+  at the broker for no shares as no exposure and kept trading, while a
+  working option strategy for no units already stopped every order on
+  the account. An order for nothing is not one the SDK sends
+  (`OrderRequest::validate` refuses it), so its figures cannot be
+  trusted: it now stops every order on the account as well, as
+  `RiskDenied`, until the broker no longer lists it as working.
 
 ### Changed — typed errors from the order builders
 
@@ -528,9 +762,14 @@ one. Signatures are unchanged.
   These are notices, not vulnerabilities. The crates stay on chrono for now
   because its types are part of their public API and replacing them is a
   breaking change.
+- rustls 0.23.48 in the lockfiles. The streamer's WebSocket and the OAuth
+  callback server now use rustls's aws-lc-rs crypto provider, which offers
+  post-quantum key exchange (X25519MLKEM768) by default. They used the ring
+  provider, which 0.23.48 deprecates because it has no post-quantum
+  algorithms. Both providers were already built into the SDK.
 - Every other compatible update in the lockfiles (rustix 1.1.6, openssl
   0.10.82, uuid 1.29.3, rustls-webpki 0.103.17, keyring-core 1.1.0,
-  serde_with 3.25.0, clap 4.6.9 and others).
+  serde_with 3.25.0, clap 4.6.10 and others).
 - The minimum dependency versions the manifests declare are raised to ones
   the crates build with. `serde_json = "1.0"` allowed 1.0.0, which has no
   `float_roundtrip` feature; metrics 0.24.0 to 0.24.2 and anyhow 1.0.1 do

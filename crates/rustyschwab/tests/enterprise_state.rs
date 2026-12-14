@@ -1,11 +1,14 @@
+mod common;
+
 use rustyschwab::{
+    clock::{Clock, ManualClock},
     coordination::Coordinator,
     execution::{ExecutionStore, OrderJournal, SubmissionOutcome},
     risk::{PortfolioLimits, PortfolioRisk, RiskProvider},
     storage::StateDatabase,
 };
 use serde_json::json;
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 #[tokio::test]
 async fn legacy_migration_backup_restore_and_retention_preserve_safety() {
@@ -139,9 +142,9 @@ async fn shared_quota_and_fencing_survive_reopening() {
 #[tokio::test]
 async fn approvals_expire_revoke_and_cannot_be_self_issued() {
     let dir = tempfile::tempdir().unwrap();
-    let j = OrderJournal::new(dir.path().join("audit.json"));
+    let j = common::stopped_journal(dir.path().join("audit.json"));
     let digest = "a".repeat(64);
-    let expires = chrono::Utc::now().timestamp() + 60;
+    let expires = j.database().clock().now().timestamp() + 60;
     assert!(j.approve("desk", &digest, "desk", expires).await.is_err());
     j.approve("desk", &digest, "operator", expires)
         .await
@@ -157,14 +160,121 @@ async fn approvals_expire_revoke_and_cannot_be_self_issued() {
     );
 }
 
+/// An approval is live until exactly the second it expires, by the store's
+/// clock, and is granted for an hour at most. A submission spends it, and
+/// is dated, by the same clock.
+#[tokio::test]
+async fn an_approval_lasts_until_exactly_its_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(at_ms(1_800_000_000_000)));
+    let j = OrderJournal::with_clock(dir.path().join("audit.json"), clock.clone());
+    let now = clock.now().timestamp();
+    let digest = "c".repeat(64);
+    assert!(j.approve("desk", &digest, "operator", now).await.is_err());
+    assert!(
+        j.approve("desk", &digest, "operator", now + 3601)
+            .await
+            .is_err()
+    );
+    j.approve("desk", &digest, "operator", now + 3600)
+        .await
+        .unwrap();
+    let expiry_ms = (now + 3600) * 1000;
+    for (at, live) in [
+        (expiry_ms - 1, true),
+        (expiry_ms, false),
+        (expiry_ms + 1, false),
+    ] {
+        clock.set(at_ms(at));
+        assert_eq!(
+            j.is_approved("desk", &digest).await.unwrap(),
+            live,
+            "at {at}"
+        );
+    }
+    let request = json!({"tag": "approved"});
+    clock.set(at_ms(expiry_ms));
+    assert!(
+        j.begin_once("desk", "place_order", request.clone(), Some(digest.clone()))
+            .await
+            .is_err()
+    );
+    clock.set(at_ms(expiry_ms - 1));
+    let id = j
+        .begin_once("desk", "place_order", request, Some(digest.clone()))
+        .await
+        .unwrap();
+    assert!(!j.is_approved("desk", &digest).await.unwrap());
+    assert_eq!(
+        j.record(&id).await.unwrap().unwrap().created_at,
+        expiry_ms - 1
+    );
+}
+
+/// A lease is held until exactly its expiry by the store's clock: until
+/// then another owner is refused, and from then the resource is free and
+/// the old lease neither valid nor renewable.
+#[tokio::test]
+async fn a_lease_is_held_until_exactly_its_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(at_ms(1_800_000_000_000)));
+    let db = StateDatabase::with_clock(dir.path().join("state.json"), clock.clone());
+    let ttl = Duration::from_secs(10);
+    let lease = db.acquire("stream", "A", ttl).await.unwrap();
+    assert_eq!(lease.expires_at, 1_800_000_010_000);
+    clock.set(at_ms(lease.expires_at - 1));
+    assert!(db.valid(&lease).await.unwrap());
+    assert!(matches!(
+        db.acquire("stream", "B", ttl).await,
+        Err(rustyschwab::Error::LeaseBusy)
+    ));
+    for at in [lease.expires_at, lease.expires_at + 1] {
+        clock.set(at_ms(at));
+        assert!(!db.valid(&lease).await.unwrap(), "at {at}");
+        assert!(
+            matches!(
+                db.renew(&lease, ttl).await,
+                Err(rustyschwab::Error::OwnershipLost)
+            ),
+            "at {at}"
+        );
+    }
+    let next = db.acquire("stream", "B", ttl).await.unwrap();
+    assert!(next.epoch > lease.epoch);
+    assert_eq!(next.expires_at, lease.expires_at + 1 + 10_000);
+}
+
+/// The request quota's windows are measured by the store's clock: with a
+/// burst of one, the next request waits out the rest of the second, and
+/// may go once exactly a second has passed.
+#[tokio::test]
+async fn a_quota_window_ends_exactly_a_second_after_the_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(at_ms(1_800_000_000_000)));
+    let db = StateDatabase::with_clock(dir.path().join("state.json"), clock.clone());
+    assert_eq!(db.quota("credential", 1, 1).await.unwrap(), Duration::ZERO);
+    clock.advance(chrono::TimeDelta::milliseconds(999));
+    assert_eq!(
+        db.quota("credential", 1, 1).await.unwrap(),
+        Duration::from_millis(1)
+    );
+    clock.advance(chrono::TimeDelta::milliseconds(1));
+    assert_eq!(db.quota("credential", 1, 1).await.unwrap(), Duration::ZERO);
+}
+
+/// The instant `ms` milliseconds after the epoch.
+fn at_ms(ms: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp_millis(ms).unwrap()
+}
+
 /// An approval spent on a submission the broker never saw can be given back
 /// once the submission is resolved; a revoked one cannot.
 #[tokio::test]
 async fn approvals_refund_only_for_resolved_unsent_submissions() {
     let dir = tempfile::tempdir().unwrap();
-    let j = OrderJournal::new(dir.path().join("audit.json"));
+    let j = common::stopped_journal(dir.path().join("audit.json"));
     let digest = "b".repeat(64);
-    let expires = chrono::Utc::now().timestamp() + 60;
+    let expires = j.database().clock().now().timestamp() + 60;
     j.approve("desk", &digest, "operator", expires)
         .await
         .unwrap();
@@ -208,9 +318,9 @@ async fn approvals_refund_only_for_resolved_unsent_submissions() {
 #[tokio::test]
 async fn risk_reserves_pending_exposure_and_releases_only_after_terminal_evidence() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let db = journal.database().clone();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = common::now_ms(&db);
     db.invalidate_account("A", 1).await.unwrap();
     db.reconcile_snapshot(
         "A",
@@ -225,14 +335,12 @@ async fn risk_reserves_pending_exposure_and_releases_only_after_terminal_evidenc
         max_open_quantity: "2".parse().unwrap(),
         max_open_notional: "100".parse().unwrap(),
         max_position_quantity: "2".parse().unwrap(),
-        max_snapshot_age_ms: 5000,
+        max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
         max_daily_loss: None,
         option_multipliers: Default::default(),
     };
-    let risk = PortfolioRisk {
-        database: db,
-        accounts: HashMap::from([("A".into(), limits)]),
-    };
+    common::common_stock(&db, &["AAPL"]);
+    let risk = PortfolioRisk::new(db, HashMap::from([("A".into(), limits)]));
     let order=serde_json::from_value(json!({"orderStrategyType":"SINGLE","session":"NORMAL","duration":"DAY","orderType":"LIMIT","price":"60","orderLegCollection":[{"quantity":"1","instruction":"BUY","instrument":{"symbol":"AAPL","assetType":"EQUITY"}}]})).unwrap();
     risk.reserve("A", "first", &order).await.unwrap();
     assert!(risk.reserve("A", "second", &order).await.is_err());
@@ -243,7 +351,7 @@ async fn risk_reserves_pending_exposure_and_releases_only_after_terminal_evidenc
 #[tokio::test]
 async fn daily_loss_past_the_cap_halts_at_reservation_and_on_reconciliation() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
     let db = journal.database().clone();
     let baseline = |start: &str, current: &str| {
         json!({"securitiesAccount":{
@@ -252,25 +360,26 @@ async fn daily_loss_past_the_cap_halts_at_reservation_and_on_reconciliation() {
             "positions":[]},
             "_dayNetTransfers":"0"})
     };
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = common::now_ms(&db);
     db.invalidate_account("A", 1).await.unwrap();
     db.reconcile_snapshot("A", 1, now, baseline("10000", "9990"), vec![])
         .await
         .unwrap();
-    let risk = PortfolioRisk {
-        database: db.clone(),
-        accounts: HashMap::from([(
+    common::common_stock(&db, &["AAPL"]);
+    let risk = PortfolioRisk::new(
+        db.clone(),
+        HashMap::from([(
             "A".into(),
             PortfolioLimits {
                 max_open_quantity: 2.into(),
                 max_open_notional: 100.into(),
                 max_position_quantity: 2.into(),
-                max_snapshot_age_ms: 5000,
+                max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
                 max_daily_loss: Some(50.into()),
                 option_multipliers: Default::default(),
             },
         )]),
-    };
+    );
     let order=serde_json::from_value(json!({"orderStrategyType":"SINGLE","session":"NORMAL","duration":"DAY","orderType":"LIMIT","price":"60","orderLegCollection":[{"quantity":"1","instruction":"BUY","instrument":{"symbol":"AAPL","assetType":"EQUITY"}}]})).unwrap();
     // Ten down against a cap of fifty: reserved, and nothing to observe.
     risk.reserve("A", "first", &order).await.unwrap();
@@ -602,33 +711,34 @@ async fn backup_destination_is_exclusive_and_restore_preserves_source() {
 #[tokio::test]
 async fn external_partial_orders_count_toward_risk_and_dispatch_rechecks_freshness() {
     let dir = tempfile::tempdir().unwrap();
-    let db = StateDatabase::new(dir.path().join("risk.json"));
+    let db = StateDatabase::with_clock(dir.path().join("risk.json"), common::stopped_clock());
     let baseline =
         json!({"securitiesAccount":{"currentBalances":{"availableFunds":1000},"positions":[]}});
     let external = json!({"orderId":55,"status":"WORKING","orderStrategyType":"SINGLE","orderType":"LIMIT","quantity":2,"filledQuantity":1,"remainingQuantity":1,"price":10,"orderLegCollection":[{"instruction":"BUY","quantity":2,"instrument":{"assetType":"EQUITY","symbol":"AAPL"}}]});
     db.reconcile_snapshot(
         "A",
         1,
-        chrono::Utc::now().timestamp_millis(),
+        common::now_ms(&db),
         baseline.clone(),
         vec![external.clone()],
     )
     .await
     .unwrap();
-    let risk = PortfolioRisk {
-        database: db.clone(),
-        accounts: HashMap::from([(
+    common::common_stock(&db, &["AAPL"]);
+    let risk = PortfolioRisk::new(
+        db.clone(),
+        HashMap::from([(
             "A".into(),
             PortfolioLimits {
                 max_open_quantity: 2.into(),
                 max_open_notional: 100.into(),
                 max_position_quantity: 10.into(),
-                max_snapshot_age_ms: 5000,
+                max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
                 max_daily_loss: None,
                 option_multipliers: Default::default(),
             },
         )]),
-    };
+    );
     let mut order:rustyschwab::types::trading::OrderRequest=serde_json::from_value(json!({"orderStrategyType":"SINGLE","orderType":"LIMIT","price":"10","session":"NORMAL","duration":"DAY","orderLegCollection":[{"quantity":"2","instruction":"BUY","instrument":{"symbol":"AAPL","assetType":"EQUITY"}}]})).unwrap();
     assert!(risk.reserve("A", "too-large", &order).await.is_err());
     order.order_leg_collection[0].quantity = 1.into();
@@ -638,15 +748,9 @@ async fn external_partial_orders_count_toward_risk_and_dispatch_rechecks_freshne
     assert!(risk.revalidate("A", "held", &order).await.is_err());
     let mut terminal = external;
     terminal["status"] = json!("FILLED");
-    db.reconcile_snapshot(
-        "A",
-        2,
-        chrono::Utc::now().timestamp_millis(),
-        baseline,
-        vec![terminal],
-    )
-    .await
-    .unwrap();
+    db.reconcile_snapshot("A", 2, common::now_ms(&db), baseline, vec![terminal])
+        .await
+        .unwrap();
     risk.revalidate("A", "held", &order).await.unwrap();
     risk.reserve("A", "another", &order).await.unwrap();
 }
@@ -655,31 +759,32 @@ async fn external_partial_orders_count_toward_risk_and_dispatch_rechecks_freshne
 async fn fenced_risk_revalidation_rejects_released_ownership_and_operator_halt() {
     use rustyschwab::execution::ExecutionStore;
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("fenced.json"));
+    let journal = common::stopped_journal(dir.path().join("fenced.json"));
     let db = journal.database().clone();
     db.reconcile_snapshot(
         "A",
         0,
-        chrono::Utc::now().timestamp_millis(),
+        common::now_ms(&db),
         json!({"securitiesAccount":{"positions":[],"currentBalances":{"availableFunds":100}}}),
         vec![],
     )
     .await
     .unwrap();
-    let risk = PortfolioRisk {
-        database: db.clone(),
-        accounts: HashMap::from([(
+    common::common_stock(&db, &["AAPL"]);
+    let risk = PortfolioRisk::new(
+        db.clone(),
+        HashMap::from([(
             "A".into(),
             PortfolioLimits {
                 max_open_quantity: 2.into(),
                 max_open_notional: 100.into(),
                 max_position_quantity: 10.into(),
-                max_snapshot_age_ms: 5000,
+                max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
                 max_daily_loss: None,
                 option_multipliers: Default::default(),
             },
         )]),
-    };
+    );
     let order=serde_json::from_value(json!({"session":"NORMAL","duration":"DAY","orderStrategyType":"SINGLE","orderType":"LIMIT","price":"10","orderLegCollection":[{"quantity":"1","instruction":"BUY","instrument":{"assetType":"EQUITY","symbol":"AAPL"}}]})).unwrap();
     risk.reserve("A", "held", &order).await.unwrap();
     let old = db
@@ -847,10 +952,12 @@ async fn fresh_state_records_every_migration_and_refuses_newer_files() {
             (3, "armed_intents_reservation_scope".into()),
             (4, "pending_intents".into()),
             (5, "audit_hash_chain".into()),
-            (6, "activity".into())
+            (6, "activity".into()),
+            (7, "canonical_order_ids".into()),
+            (8, "instrument_types".into())
         ]
     );
-    assert_eq!(meta(&connection, "schema").as_deref(), Some("6"));
+    assert_eq!(meta(&connection, "schema").as_deref(), Some("8"));
     assert_eq!(meta(&connection, "tags_imported"), None);
     connection
         .execute("UPDATE meta SET value='99' WHERE key='schema'", [])
@@ -906,7 +1013,7 @@ async fn version_one_state_upgrades_in_place_and_keeps_its_data() {
     // Rows written before the marker existed read as armed.
     assert!(upgraded.records().await.unwrap()[0].armed);
     let connection = rusqlite::Connection::open(&path).unwrap();
-    assert_eq!(meta(&connection, "schema").as_deref(), Some("6"));
+    assert_eq!(meta(&connection, "schema").as_deref(), Some("8"));
     assert_eq!(meta(&connection, "tags_imported"), None);
     let history: Vec<u32> = connection
         .prepare("SELECT version FROM schema_migrations ORDER BY version")
@@ -915,7 +1022,7 @@ async fn version_one_state_upgrades_in_place_and_keeps_its_data() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(history, vec![2, 3, 4, 5, 6]);
+    assert_eq!(history, vec![2, 3, 4, 5, 6, 7, 8]);
 }
 
 #[tokio::test]
@@ -959,7 +1066,7 @@ async fn concurrent_first_use_initializes_once() {
     let migrations: i64 = connection
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(migrations, 6);
+    assert_eq!(migrations, 8);
 }
 
 /// A partial fill shrinks the order's held reservation to what can still
@@ -967,28 +1074,29 @@ async fn concurrent_first_use_initializes_once() {
 #[tokio::test]
 async fn partial_fills_shrink_held_reservations() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = OrderJournal::new(dir.path().join("partial.json"));
+    let journal = common::stopped_journal(dir.path().join("partial.json"));
     let db = journal.database().clone();
     let baseline =
         json!({"securitiesAccount":{"currentBalances":{"availableFunds":1000},"positions":[]}});
-    let now = || chrono::Utc::now().timestamp_millis();
+    let now = || common::now_ms(&db);
     db.reconcile_snapshot("A", 1, now(), baseline.clone(), vec![])
         .await
         .unwrap();
-    let risk = PortfolioRisk {
-        database: db.clone(),
-        accounts: HashMap::from([(
+    common::common_stock(&db, &["AAPL"]);
+    let risk = PortfolioRisk::new(
+        db.clone(),
+        HashMap::from([(
             "A".into(),
             PortfolioLimits {
                 max_open_quantity: 10.into(),
                 max_open_notional: 100.into(),
                 max_position_quantity: 100.into(),
-                max_snapshot_age_ms: 5000,
+                max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
                 max_daily_loss: None,
                 option_multipliers: Default::default(),
             },
         )]),
-    };
+    );
     let order = |quantity: u32| -> rustyschwab::types::trading::OrderRequest {
         serde_json::from_value(json!({"orderStrategyType":"SINGLE","orderType":"LIMIT",
             "price":"10","session":"NORMAL","duration":"DAY","orderLegCollection":[

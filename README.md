@@ -5,7 +5,7 @@ An unofficial Rust SDK, Python package and MCP server for the Charles Schwab Tra
 > [!WARNING]
 > Automated trading can lose money. This software is provided as is, without warranty. Start with the [paper venue](docs/PAPER_TRADING.md), which runs locally and does not connect to thinkorswim paperMoney. Not affiliated with or endorsed by Charles Schwab & Co., Inc.
 
-**Status:** 0.3.0. The Rust crates are on [crates.io](https://crates.io/crates/rustyschwab); the Python package is not on PyPI yet, so build it from this repository. One maintainer. Everything is tested against recorded Schwab responses and local fakes, but no live-account run has been recorded yet, so treat live trading as unproven. See [what is core, what is experimental, and what has run live](docs/SUPPORT.md).
+**Status:** 0.4.0. The Rust crates are on [crates.io](https://crates.io/crates/rustyschwab); the Python package is not on PyPI yet, so build it from this repository. One maintainer. Everything is tested against recorded Schwab responses and local fakes, but no live-account run has been recorded yet, so treat live trading as unproven. See [what is core, what is experimental, and what has run live](docs/SUPPORT.md).
 
 ## What is in it
 
@@ -21,7 +21,7 @@ An unofficial Rust SDK, Python package and MCP server for the Charles Schwab Tra
 The hard part of broker automation is what happens when something goes wrong. rustyschwab is built around that:
 
 - **An order is sent at most once.** Every submission is journaled before it leaves the process. A timeout or dropped connection becomes `SubmissionUnknown`, never a retry, and the account's next submission waits until the journal reconciles the order against Schwab.
-- **Limits hold outside the strategy.** Risk limits, a daily-loss halt, an operator halt and a dead-man switch that cancels a silent agent's orders are enforced by the SDK and the server, not by the code placing the orders.
+- **Limits hold outside the strategy.** Risk limits, a daily-loss halt, an operator halt and a dead-man switch that cancels a silent agent's orders are enforced by the SDK and the server, not by the code placing the orders. The bundled risk provider buys only what Schwab classifies as common stock or a depositary receipt, sells only what the account holds, and covers defined-risk option strategies; ETFs and other assets need a provider of your own ([risk boundary](docs/OPERATIONS.md#risk-boundary)).
 - **Agents get a narrow, checked surface.** MCP write tools are off by default. Each principal is held to its accounts, tools, symbols, price collar and daily budget; orders can require operator or user approval; `check_order` explains every local reason an order would fail before anything reaches Schwab; and every write is recorded, with the model's stated rationale, in a hash-chained audit journal.
 - **Simulation uses the same code path.** The paper venue is deterministic and durable (SQLite), with finite liquidity, latency, fees and settlement in exact decimals. A Python strategy runs unchanged as a backtest, against the paper venue on live data, or live.
 - **Credentials stay out of reach.** Tokens live in the OS keychain or an encrypted file, are zeroized in memory, and never appear in logs, errors or reprs.
@@ -42,7 +42,7 @@ The [setup guide](docs/SETUP_GUIDE.md) covers each step, the token stores, and a
 
 ```toml
 [dependencies]
-rustyschwab = "0.3"
+rustyschwab = "0.4"
 tokio = { version = "1", features = ["full"] }
 ```
 

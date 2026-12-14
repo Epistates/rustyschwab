@@ -83,8 +83,10 @@ pub(crate) enum OpClass {
     /// Changes nothing at Schwab: retried within its deadline, refused by an
     /// open breaker.
     Read,
-    /// A read that keeps the risk baseline fresh: as [`Read`](Self::Read),
-    /// from the share of the budget reads cannot take.
+    /// A read the risk checks depend on (reconciliation, which keeps the
+    /// risk baseline fresh, and the built-in provider's instrument-type
+    /// lookup): as [`Read`](Self::Read), from the share of the budget reads
+    /// cannot take.
     Recovery,
     /// Places or replaces an order: sent once under the execution lease and
     /// never retried; an ambiguous failure is `SubmissionUnknown`.
@@ -209,8 +211,9 @@ impl SchwabClient {
     pub fn new(config: SchwabConfig) -> Result<Self> {
         config.validate()?;
 
-        let journal = crate::execution::OrderJournal::new(
+        let journal = crate::execution::OrderJournal::with_clock(
             config.oauth.tokens_file.with_extension("orders.json"),
+            config.client.clock.clone(),
         );
         let origin = Url::parse(&config.client.base_url)
             .map_err(|e| Error::Config(format!("Invalid base URL: {e}")))?
@@ -371,6 +374,11 @@ impl SchwabClient {
     pub(crate) fn risk_provider(&self) -> Option<Arc<dyn crate::risk::RiskProvider>> {
         self.inner.risk.clone()
     }
+    /// The clock this client and its state store judge by
+    /// ([`ClientConfig::clock`]).
+    pub(crate) fn clock(&self) -> &dyn crate::clock::Clock {
+        &*self.inner.config.clock
+    }
     pub fn circuit_state(&self) -> crate::circuit_breaker::CircuitState {
         self.inner.circuit_breaker.state()
     }
@@ -386,7 +394,23 @@ impl SchwabClient {
         self.inner.coordinator.clone()
     }
 
+    /// Check, once, that the state file belongs to a live client and not to
+    /// a paper venue. The check runs on a task of its own, as a submission
+    /// does: a caller that stops waiting (a deadline, a dropped future)
+    /// abandons only its wait, and the next caller finds the check done, or
+    /// waits for the one under way, instead of starting another behind the
+    /// write the first one left running. A check that fails is made again by
+    /// the next caller.
     async fn ensure_live_state(&self) -> Result<()> {
+        if self.inner.mode_verified.initialized() {
+            return Ok(());
+        }
+        let client = self.clone();
+        tokio::spawn(async move { client.verify_live_state().await })
+            .await
+            .map_err(|e| Error::Storage(format!("Live state check failed: {e}")))?
+    }
+    async fn verify_live_state(&self) -> Result<()> {
         self.inner
             .mode_verified
             .get_or_try_init(|| async {
@@ -582,6 +606,12 @@ impl SchwabClient {
             replaces,
         } = submission;
         let (op, account, replaces) = (*op, account.as_str(), replaces.as_deref());
+        if let Some(risk) = &self.inner.risk {
+            // What the provider reads from the market it reads here, before
+            // the intent is journaled: no account waits behind a pending
+            // intent while it does, and an order it refuses leaves no trace.
+            risk.screen(account, order, self).await?;
+        }
         if let Some(order_id) = replaces {
             // Risk judges a replacement against the order it replaces, and
             // one this client has not reconciled yet has no exposure it can
@@ -926,6 +956,32 @@ impl SchwabClient {
         fields: &[QuoteField],
         indicative: Option<bool>,
     ) -> Result<QuotesResponse> {
+        self.quotes(
+            Op::read("get_quotes_with_options"),
+            symbols,
+            fields,
+            indicative,
+        )
+        .await
+    }
+
+    /// The quote the built-in risk provider reads a symbol's instrument
+    /// type from: as [`get_quotes`](Self::get_quotes) for that one symbol,
+    /// but from the share of the request budget reads cannot take, so other
+    /// reads cannot hold up an order behind it.
+    pub(crate) async fn risk_quote(&self, symbol: &str) -> Result<QuotesResponse> {
+        self.quotes(Op::recovery("risk_instrument_type"), &[symbol], &[], None)
+            .await
+    }
+
+    /// `GET /quotes` for `symbols`, sent as `op`.
+    async fn quotes(
+        &self,
+        op: Op,
+        symbols: &[&str],
+        fields: &[QuoteField],
+        indicative: Option<bool>,
+    ) -> Result<QuotesResponse> {
         if symbols.is_empty() {
             return Err(Error::InvalidParameter("No symbols provided".to_string()));
         }
@@ -941,13 +997,8 @@ impl SchwabClient {
         if let Some(i) = indicative {
             params.push(("indicative", i.to_string()));
         }
-        self.request_with_query(
-            Op::read("get_quotes_with_options"),
-            Method::GET,
-            "/marketdata/v1/quotes",
-            &params,
-        )
-        .await
+        self.request_with_query(op, Method::GET, "/marketdata/v1/quotes", &params)
+            .await
     }
 
     /// Get quote for a single symbol.
@@ -1480,19 +1531,26 @@ pub(crate) fn account_path(account_hash: &str, suffix: &str) -> Result<String> {
 }
 
 /// Build a `/trader/v1/accounts/{account_hash}/orders/{order_id}` path.
+/// `order_id` must be a broker order ID
+/// ([`is_broker_order_id`](crate::execution::is_broker_order_id)).
 pub(crate) fn order_path(account_hash: &str, order_id: &str) -> Result<String> {
-    path_segment("order_id", order_id)?;
+    if !crate::execution::is_broker_order_id(order_id) {
+        return Err(Error::InvalidParameter(
+            "order_id must be a Schwab order ID: a whole number in plain digits".into(),
+        ));
+    }
     account_path(account_hash, &format!("/orders/{order_id}"))
 }
 
-/// Extract the order ID from a `Location` header value — the last
-/// non-empty path segment of the order resource URL.
+/// The order ID a `Location` header value names: the last non-empty path
+/// segment of the order resource URL, when it is a broker order ID
+/// ([`is_broker_order_id`](crate::execution::is_broker_order_id)).
 fn order_id_from_location(location: &str) -> Option<String> {
     location
         .trim_end_matches('/')
         .rsplit('/')
         .next()
-        .filter(|s| !s.is_empty())
+        .filter(|s| crate::execution::is_broker_order_id(s))
         .map(str::to_string)
 }
 
@@ -1598,8 +1656,12 @@ mod tests {
             order_path("hash", "123456").unwrap(),
             "/trader/v1/accounts/hash/orders/123456"
         );
-        assert!(order_path("hash", "").is_err());
-        assert!(order_path("hash", "1/2").is_err());
+        for not_an_order_id in ["", "1/2", "abc", "-5", "7.0"] {
+            assert!(
+                order_path("hash", not_an_order_id).is_err(),
+                "{not_an_order_id:?}"
+            );
+        }
         assert!(order_path("", "1").is_err());
     }
 
@@ -1646,5 +1708,21 @@ mod tests {
             Some("456789".to_string())
         );
         assert_eq!(super::order_id_from_location(""), None);
+        let max = u64::MAX.to_string();
+        for (last, order_id) in [
+            ("abc", None),
+            (max.as_str(), Some(max.as_str())),
+            ("18446744073709551616", None),
+            ("007", None),
+        ] {
+            assert_eq!(
+                super::order_id_from_location(&format!(
+                    "https://api.schwabapi.com/trader/v1/accounts/ABC123/orders/{last}"
+                ))
+                .as_deref(),
+                order_id,
+                "{last:?}"
+            );
+        }
     }
 }

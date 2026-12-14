@@ -21,16 +21,18 @@ fn mk_bar(datetime: i64, open: f64, high: f64, low: f64, close: f64, volume: i64
 
 fn plain_server() -> (SchwabMcp, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let client = rustyschwab::SchwabClient::new(rustyschwab::SchwabConfig {
-        oauth: rustyschwab::OAuthConfig {
-            app_key: "x".repeat(32),
-            app_secret: "y".repeat(16),
-            tokens_file: dir.path().join("tokens.json"),
-            ..rustyschwab::OAuthConfig::default()
-        },
-        client: rustyschwab::ClientConfig::default(),
-        streaming: None,
-    })
+    let client = rustyschwab::SchwabClient::new(
+        rustyschwab::config::ConfigBuilder::new()
+            .oauth(rustyschwab::OAuthConfig {
+                app_key: "x".repeat(32),
+                app_secret: "y".repeat(16),
+                tokens_file: dir.path().join("tokens.json"),
+                ..rustyschwab::OAuthConfig::default()
+            })
+            .streaming(None)
+            .build()
+            .unwrap(),
+    )
     .unwrap();
     (
         SchwabMcp::new(Backend::Live(Arc::new(client)), Switches::default()),

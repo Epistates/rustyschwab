@@ -87,9 +87,13 @@ pub trait ExecutionStore: Send + Sync {
         self.pending_count().await
     }
     async fn reconciliation_targets(&self, account: &str) -> Result<Vec<String>>;
+    /// Keep a reference to broker order `order_id` for reconciliation to
+    /// read; refused unless it is a broker order ID ([`is_broker_order_id`]).
     async fn track_order(&self, account: &str, order_id: &str) -> Result<()>;
     /// Store the broker's current view of one order (its payload as
     /// `GET .../orders/{id}` returns it), as a reconciliation pass would.
+    /// Refused unless its `orderId`, a JSON string or number, is a broker
+    /// order ID ([`is_broker_order_id`]).
     async fn record_order(&self, account: &str, order: serde_json::Value) -> Result<()>;
     async fn operator_halt(&self) -> Result<Option<String>>;
     async fn set_operator_halt(&self, reason: Option<String>, operator: &str) -> Result<()>;
@@ -109,7 +113,7 @@ impl ExecutionStore for OrderJournal {
             .await
     }
     async fn track_order(&self, account: &str, order_id: &str) -> Result<()> {
-        if order_id.is_empty() || !order_id.bytes().all(|b| b.is_ascii_digit()) {
+        if !is_broker_order_id(order_id) {
             return Err(Error::InvalidParameter(
                 "Numeric broker order ID required".into(),
             ));
@@ -138,6 +142,7 @@ impl ExecutionStore for OrderJournal {
             ));
         }
         let account = account.to_owned();
+        let clock = self.database.clock().clone();
         self.database
             .write(move |c| {
                 let tx = c
@@ -148,7 +153,7 @@ impl ExecutionStore for OrderJournal {
                     &tx,
                     &account,
                     &order,
-                    chrono::Utc::now().timestamp_millis(),
+                    clock.now().timestamp_millis(),
                     &mut activities,
                 )?;
                 tx.commit().map_err(sql)

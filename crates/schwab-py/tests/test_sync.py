@@ -6,9 +6,12 @@ import ast
 import asyncio
 import inspect
 import json
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -19,6 +22,8 @@ from conftest import (
     ACCESS_TOKEN,
     ACCOUNT_HASH,
     MockSchwab,
+    Recorded,
+    Reply,
     client_config,
     limit_order,
 )
@@ -173,7 +178,13 @@ def test_a_call_timeout_cancels_and_the_client_stays_usable(
     server: MockSchwab, tokens: Path
 ) -> None:
     server.on("GET", "/marketdata/v1/quotes", {"AAPL": {}}, delay=1.5)
-    client = sync.Client(client_config(server, tokens), timeout=0.2)
+    client = sync.Client(client_config(server, tokens))
+    # The first call sets the client up, which writes to the state file, and
+    # the timeout covers that too: on a slow disk the write can outlast the
+    # first call and hold up the next. Do it first, so that both timeouts run
+    # on the broker's answer alone.
+    client.init()
+    client.timeout = 0.2
     started = time.monotonic()
     with pytest.raises(TimeoutError):
         client.quotes(["AAPL"])
@@ -182,13 +193,114 @@ def test_a_call_timeout_cancels_and_the_client_stays_usable(
     assert client.quotes(["AAPL"])["AAPL"]["symbol"] == "AAPL"
 
 
+#: One connection to the SQLite file named by its argument: each line of input
+#: is a statement, and each line of output the first column of its first row.
+SQL_SHELL = """
+import sqlite3, sys
+connection = sqlite3.connect(sys.argv[1], isolation_level=None)
+for statement in sys.stdin:
+    row = connection.execute(statement).fetchone()
+    print("" if row is None else row[0], flush=True)
+"""
+
+
+@contextmanager
+def other_process(path: Path) -> Iterator[Callable[[str], str]]:
+    """Statements on the SQLite file at ``path``, run by a process of its own.
+
+    Python's ``sqlite3`` is another copy of SQLite than the SDK's, and on POSIX
+    SQLite's file locks belong to the process: a connection in this process
+    would not keep the SDK's out, and closing it could release the SDK's locks.
+    """
+    with subprocess.Popen(
+        [sys.executable, "-c", SQL_SHELL, str(path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as shell:
+        assert shell.stdin is not None and shell.stdout is not None
+        stdin, stdout = shell.stdin, shell.stdout
+
+        def execute(statement: str) -> str:
+            stdin.write(statement + "\n")
+            stdin.flush()
+            answer = stdout.readline()
+            assert answer, f"the SQL shell stopped at {statement!r}"
+            return answer.rstrip("\n")
+
+        try:
+            yield execute
+        finally:
+            # The end of its input ends the shell, which rolls back.
+            stdin.close()
+
+
+def test_a_call_cancelled_during_setup_leaves_the_setup_to_finish(
+    server: MockSchwab, tokens: Path
+) -> None:
+    server.on("GET", "/marketdata/v1/quotes", {"AAPL": {"symbol": "AAPL"}})
+    client = sync.Client(client_config(server, tokens), timeout=0.2)
+    # The first call sets the client up, which writes to the state file,
+    # `tokens.orders.store/state.sqlite3` beside the token file. Another
+    # process holding the file's write lock holds that write up, as a slow
+    # disk holds a commit.
+    with other_process(tokens.with_suffix(".orders.store") / "state.sqlite3") as execute:
+        execute("BEGIN IMMEDIATE")
+        with pytest.raises(TimeoutError):
+            client.quotes(["AAPL"])
+        execute("ROLLBACK")
+        # Nobody is waiting for the setup now, and it finishes all the same.
+        marked = "SELECT COUNT(*) FROM meta WHERE key='execution_mode'"
+        wait_for(lambda: execute(marked) == "1")
+        # It is kept: the next call needs no write, so another writer holding
+        # the file does not hold it up.
+        execute("BEGIN IMMEDIATE")
+        assert client.quotes(["AAPL"])["AAPL"]["symbol"] == "AAPL"
+        execute("ROLLBACK")
+
+
+def test_a_timeout_raised_by_the_sdk_keeps_its_type_and_its_cause(
+    server: MockSchwab, tokens: Path
+) -> None:
+    # The client has no timeout of its own here: the SDK's deadline ends the
+    # call, and the caller gets that error, not a new one that forgets why.
+    # Two attempts fail after 0.4 s each; the third is still in flight when
+    # the two-second deadline falls.
+    path = "/marketdata/v1/quotes"
+
+    def reply(_request: Recorded) -> Reply:
+        if len(server.calls("GET", path)) <= 2:
+            return Reply(503, {"message": "busy"}, delay=0.4)
+        return Reply(200, {}, delay=4.0)
+
+    server.on_call("GET", path, reply)
+    config = client_config(server, tokens)
+    config["client"]["timeout"] = 2.0
+    client = sync.Client(config)
+    # The first call loads the tokens and verifies the state file, and the
+    # deadline covers that too. Do it first, so that the deadline runs from
+    # the first attempt and not from a slow disk.
+    client.init()
+    with pytest.raises(errors.Timeout) as caught:
+        client.quotes(["AAPL"])
+    assert str(caught.value) == "Timeout occurred after 2 seconds"
+    cause = caught.value.__cause__
+    assert isinstance(cause, errors.BrokerError) and cause.status == 503
+
+
 def test_a_submission_past_the_timeout_is_unknown_with_its_tag_not_a_bare_timeout(
     server: MockSchwab, tokens: Path
 ) -> None:
     server.on(
         "POST", f"{ACCOUNT_PATH}/orders", status=201, headers={"Location": "/orders/7"}, delay=1.5
     )
-    client = sync.Client(client_config(server, tokens), timeout=0.3)
+    client = sync.Client(client_config(server, tokens))
+    # The first call loads the tokens and verifies the state file, and the
+    # submission's timeout covers that too: on a slow disk it can run out
+    # before anything is sent, which is a plain Timeout. Do that work first, so
+    # that the timeout can only run out on the broker's answer.
+    client.init()
+    client.timeout = 0.3
     with pytest.raises(errors.SubmissionUnknown) as caught:
         client.place_order(ACCOUNT_HASH, limit_order(tag="slow"))
     assert caught.value.tag == "slow" and caught.value.cause == "timeout"
@@ -451,11 +563,18 @@ def test_recv_timeouts_lose_no_message(
         next_of_type(stream, "state")
         stream.subscribe("LEVELONE_EQUITIES", ["AAPL"])
         frames = 300
+        # A read times out only when nothing is queued, and on a fast machine
+        # the consumer may never find the queue empty. After every ten frames
+        # the producer waits for a read to time out, so reads time out all
+        # through the stream.
+        timed_out = threading.Event()
 
         def produce() -> None:
             for number in range(frames):
                 streamer.push(level_one(**{"1": number}))
-                time.sleep(0.001)
+                if number % 10 == 0:
+                    timed_out.clear()
+                    timed_out.wait(20)
 
         producer = threading.Thread(target=produce)
         producer.start()
@@ -467,6 +586,7 @@ def test_recv_timeouts_lose_no_message(
                 message = stream.recv(0.001)
             except TimeoutError:
                 timeouts += 1
+                timed_out.set()
                 continue
             assert message is not None
             if message["type"] == "data":

@@ -49,23 +49,25 @@
 //! An existing file that is behind (it needs a migration, or the import of a
 //! legacy journal) is prepared under a second lock file, `state.init.lock`, so
 //! that two openers, in this process or another, cannot race the migration. A
-//! file that is already current is opened without it. An opener that finds the
-//! lock taken waits for it like a writer waits for its turn: in the operating
-//! system, on the handle's lock thread, for at most five seconds from when the
-//! wait starts, and the wait ends sooner if its caller drops the future (a
-//! caller's deadline, `tokio::time::timeout` around the call, does that). The
-//! lock thread gives the lock back as soon as it is granted to a request that
-//! was dropped. When the five seconds run out the call fails with
-//! [`Error::StateBusy`] and nothing has been written. The wait for the turn to
-//! write starts only once opening is done, with its own five seconds. The
-//! constructor (`StateDatabase::open`, which `SchwabClient::new` calls) has no
-//! future to drop: it polls for the lock on the calling thread for at most
-//! five seconds.
+//! file that is already current is opened without it. An operator's repair of a
+//! file that does not open (`repair_order_ids`) takes the lock as an opener
+//! does. An opener that finds the lock taken waits for it like a writer waits
+//! for its turn: in the operating system, on the handle's lock thread, for at
+//! most five seconds from when the wait starts, and the wait ends sooner if its
+//! caller drops the future (a caller's deadline, `tokio::time::timeout` around
+//! the call, does that). The lock thread gives the lock back as soon as it is
+//! granted to a request that was dropped. When the five seconds run out the
+//! call fails with [`Error::StateBusy`] and nothing has been written. The wait
+//! for the turn to write starts only once opening is done, with its own five
+//! seconds. The constructor (`StateDatabase::open`, which `SchwabClient::new`
+//! calls) has no future to drop: it polls for the lock on the calling thread
+//! for at most five seconds.
 //!
 //! These waits are for locks that may not be released, such as one another
 //! process holds. An opener that finds another on its own handle already
 //! building the file waits for that work to finish, as it would for any work
 //! under way.
+use crate::clock::Clock;
 use crate::error::{Error, Result};
 use rusqlite::{Connection, backup::Progress};
 use std::{
@@ -128,6 +130,8 @@ pub struct StateDatabase {
 struct Inner {
     path: PathBuf,
     legacy: Option<PathBuf>,
+    /// What the store dates its records by and judges their age against.
+    clock: Arc<dyn Clock>,
     initialized: tokio::sync::OnceCell<()>,
     /// Openers on this handle take turns at creating or opening the file, so
     /// that the ones behind the first find it ready instead of each building
@@ -287,7 +291,13 @@ pub(crate) fn sql(error: rusqlite::Error) -> Error {
     Error::Storage(error.to_string())
 }
 impl StateDatabase {
+    /// The store at `path`, on the system's clock.
     pub fn new(path: PathBuf) -> Self {
+        Self::with_clock(path, crate::clock::system())
+    }
+    /// The store at `path`, dating its records by `clock` and judging their
+    /// age against it (see [`clock`](crate::clock)).
+    pub fn with_clock(path: PathBuf, clock: Arc<dyn Clock>) -> Self {
         let (path, legacy) = if path.extension().is_some_and(|e| e == "sqlite3") {
             (path, None)
         } else {
@@ -301,6 +311,7 @@ impl StateDatabase {
             inner: Arc::new(Inner {
                 path,
                 legacy,
+                clock,
                 initialized: tokio::sync::OnceCell::new(),
                 opening: tokio::sync::Mutex::new(()),
                 slots: Arc::new(tokio::sync::Semaphore::new(POOL_SIZE)),
@@ -316,6 +327,11 @@ impl StateDatabase {
     }
     pub fn path(&self) -> &Path {
         &self.inner.path
+    }
+    /// The clock the store dates its records by and judges their age
+    /// against.
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.inner.clock
     }
     /// Validate and migrate the file on the first call; a failed
     /// initialization is retried by the next call rather than poisoning the
@@ -466,6 +482,45 @@ impl StateDatabase {
         finished
             .await
             .map_err(|_| Error::Storage("State worker failed".into()))?
+    }
+    /// Run `f` on a connection of its own to the file as it stands, under
+    /// the init lock, for an operator's repair of a file that does not open
+    /// (`repair_order_ids`): the file is validated as it is when opened,
+    /// but its invariants are not checked, and it is neither created nor
+    /// migrated. It must exist and be at this release's schema version; one
+    /// that is behind is for opening, which migrates it.
+    pub(crate) async fn repairing<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        // Taking the init lock creates the state directory: check first that
+        // there is a file to repair.
+        let path = self.inner.path.clone();
+        if !tokio::fs::try_exists(&path).await? {
+            return Err(Error::InvalidParameter(format!(
+                "No state file at {}",
+                path.display()
+            )));
+        }
+        let held = self.inner.lock_init().await?;
+        tokio::task::spawn_blocking(move || {
+            let _held = held;
+            crate::security::verify_file_permissions(&path)?;
+            let mut connection = open_connection(&path)?;
+            validate_existing(&connection)?;
+            if !table_exists(&connection, "meta")?
+                || schema_version(&connection)? != Some(SCHEMA_VERSION)
+            {
+                return Err(Error::InvalidParameter(
+                    "The state file is not at this release's schema version; opening it \
+                     migrates it, which makes the same repair"
+                        .into(),
+                ));
+            }
+            f(&mut connection)
+        })
+        .await
+        .map_err(|_| Error::Storage("State worker failed".into()))?
     }
     /// Online SQLite backup. Destination must be a new file in a private directory.
     pub async fn backup(&self, destination: PathBuf) -> Result<()> {
@@ -680,7 +735,9 @@ impl Inner {
     }
     /// Open the state file, building it first if it does not exist, and say
     /// whether it is current. Takes no lock: a new file is moved into place
-    /// whole or not at all (see the module documentation).
+    /// whole or not at all (see the module documentation). A current file
+    /// must meet the store's invariants; one that is behind is checked once
+    /// it is migrated ([`prepare`](Self::prepare)).
     fn open_unlocked(&self) -> Result<Opened> {
         let parent = self
             .path
@@ -694,6 +751,7 @@ impl Inner {
         let connection = open_connection(&self.path)?;
         remove_stale_builds(&self.path, STALE_BUILD_AGE);
         Ok(if self.is_current(&connection) {
+            crate::reconciliation::check_stored_order_ids(&connection)?;
             Opened::Ready(connection)
         } else {
             Opened::Behind(connection)
@@ -768,6 +826,7 @@ impl Inner {
         if let Some(legacy) = self.legacy.as_deref().filter(|p| p.exists()) {
             import_legacy(&mut connection, legacy)?;
         }
+        crate::reconciliation::check_stored_order_ids(&connection)?;
         drop(held);
         Ok(connection)
     }

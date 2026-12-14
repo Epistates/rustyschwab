@@ -241,11 +241,11 @@ fn one_release_behind(dir: &Path, name: &str) -> StateDatabase {
     first.open().unwrap();
     Connection::open(first.path())
         .unwrap()
-        .execute_batch(
-            "DROP TABLE activity;
-                 DELETE FROM schema_migrations WHERE version=6;
-                 UPDATE meta SET value='5' WHERE key='schema'",
-        )
+        .execute_batch(&format!(
+            "DELETE FROM schema_migrations WHERE version={SCHEMA_VERSION};
+                 UPDATE meta SET value='{}' WHERE key='schema'",
+            SCHEMA_VERSION - 1
+        ))
         .unwrap();
     StateDatabase::new(first.path().to_owned())
 }
@@ -334,6 +334,34 @@ async fn a_write_waits_for_a_busy_opener_that_lets_go() {
     assert!(started.elapsed() >= Duration::from_millis(290));
     released.join().unwrap();
     assert!(database.run(|c| meta::exists(c, "patient")).await.unwrap());
+}
+
+/// A repair is one of the openers that take turns at the init lock:
+/// while another holds it, the repair waits and does not run, and once
+/// it lets go, the repair goes ahead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_waits_for_a_busy_opener_that_lets_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = StateDatabase::new(dir.path().join("repair.json"));
+    database.open().unwrap();
+    let held = hold_init_lock(&database);
+    let ran = Arc::new(AtomicBool::new(false));
+    let flag = ran.clone();
+    let waited = tokio::time::timeout(
+        Duration::from_millis(300),
+        database.repairing(move |c| {
+            flag.store(true, Ordering::Relaxed);
+            insert(c, "early")
+        }),
+    )
+    .await;
+    assert!(waited.is_err(), "the lock was held: {waited:?}");
+    held.unlock().unwrap();
+    assert_lock_given_back(&database).await;
+    assert!(!ran.load(Ordering::Relaxed));
+    database.repairing(|c| insert(c, "repaired")).await.unwrap();
+    assert!(database.run(|c| meta::exists(c, "repaired")).await.unwrap());
+    assert!(!database.run(|c| meta::exists(c, "early")).await.unwrap());
 }
 
 /// The turn to write has its own wait, counted from when the file is

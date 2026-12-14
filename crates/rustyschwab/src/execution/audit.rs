@@ -17,8 +17,8 @@ impl OrderJournal {
                 "Approval requires a distinct operator and a SHA-256 intent digest".into(),
             ));
         }
-        let now = chrono::Utc::now().timestamp();
-        if expires_at <= now || expires_at > now + 3600 {
+        let clock = self.database.clock().clone();
+        if approval_expiry_out_of_range(expires_at, clock.now().timestamp()) {
             return Err(Error::InvalidParameter(
                 "Approval must expire within one hour".into(),
             ));
@@ -31,7 +31,7 @@ impl OrderJournal {
                 let tx = c
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(sql)?;
-                let now = chrono::Utc::now().timestamp();
+                let now = clock.now().timestamp();
                 if tx
                     .execute(
                         INSERT_APPROVAL,
@@ -78,6 +78,7 @@ impl OrderJournal {
             tool.to_owned(),
             serde_json::to_string(arguments)?,
         );
+        let clock = self.database.clock().clone();
         self.database
             .write(move |c| {
                 c.query_row(
@@ -87,7 +88,7 @@ impl OrderJournal {
                         values.1,
                         values.2,
                         values.3,
-                        chrono::Utc::now().timestamp_millis()
+                        clock.now().timestamp_millis()
                     ],
                     |r| r.get(0),
                 )
@@ -104,9 +105,10 @@ impl OrderJournal {
         limit: u32,
     ) -> Result<Vec<IntentRecord>> {
         let digest = digest.map(str::to_owned);
+        let clock = self.database.clock().clone();
         self.database
             .run(move |c| {
-                let now = chrono::Utc::now().timestamp();
+                let now = clock.now().timestamp();
                 let mut stmt = c.prepare(SELECT_INTENTS).map_err(sql)?;
                 let rows = stmt
                     .query_map(rusqlite::params![digest, since, limit], |r| {
@@ -139,18 +141,7 @@ impl OrderJournal {
                         consumed,
                         revoked,
                     ) = row.map_err(sql)?;
-                    let state = match (operator, expires_at, consumed) {
-                        _ if revoked => IntentState::Revoked,
-                        (Some(_), Some(_), Some(true)) => IntentState::Spent,
-                        (Some(operator), Some(expires_at), _) if expires_at > now => {
-                            IntentState::Approved {
-                                operator,
-                                expires_at,
-                            }
-                        }
-                        (Some(_), Some(_), _) => IntentState::Lapsed,
-                        _ => IntentState::Awaiting,
-                    };
+                    let state = IntentState::of(operator, expires_at, consumed, revoked, now);
                     Ok(IntentRecord {
                         digest,
                         principal,
@@ -184,11 +175,12 @@ impl OrderJournal {
     pub async fn is_approved(&self, principal: &str, digest: &str) -> Result<bool> {
         let principal = principal.to_owned();
         let digest = digest.to_owned();
+        let clock = self.database.clock().clone();
         self.database
             .run(move |c| {
                 c.query_row(
                     SELECT_APPROVAL_LIVE,
-                    rusqlite::params![digest, principal, chrono::Utc::now().timestamp()],
+                    rusqlite::params![digest, principal, clock.now().timestamp()],
                     |r| r.get(0),
                 )
                 .map_err(sql)

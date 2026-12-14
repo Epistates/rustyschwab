@@ -79,6 +79,12 @@ pub struct Authority {
     probe_capacity: Arc<tokio::sync::Semaphore>,
     pub required_accounts: Vec<String>,
     notifier: Option<crate::approvals::Notifier>,
+    /// The live client, through which a worker's order is screened before
+    /// `risk` judges it; paper has none.
+    market: Option<Arc<SchwabClient>>,
+    /// The client's clock, or the paper venue's state store's: what the
+    /// principals' journals are dated and judged by.
+    clock: Arc<dyn rustyschwab::clock::Clock>,
 }
 impl std::fmt::Debug for Authority {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -98,6 +104,8 @@ impl Authority {
         required_accounts: Vec<String>,
     ) -> Self {
         Self {
+            market: Some(client.clone()),
+            clock: client.client_config().clock.clone(),
             client,
             risk: Some(risk),
             identity,
@@ -117,6 +125,7 @@ impl Authority {
     ) -> Self {
         let required_accounts = client.config().accounts.keys().cloned().collect();
         Self {
+            clock: client.order_journal().database().clock().clone(),
             client,
             risk: None,
             identity,
@@ -126,6 +135,7 @@ impl Authority {
             operator_capacity: Arc::new(tokio::sync::Semaphore::new(4)),
             probe_capacity: Arc::new(tokio::sync::Semaphore::new(4)),
             notifier: None,
+            market: None,
         }
     }
     /// Tell operators through `notifier` when a trader's intent first
@@ -185,9 +195,10 @@ impl Authority {
         Ok((identity, grants))
     }
     fn journal(&self, principal: &str) -> OrderJournal {
-        OrderJournal::new(
+        OrderJournal::with_clock(
             self.client
                 .principal_journal_path(&digest(principal.as_bytes())),
+            self.clock.clone(),
         )
     }
 }
@@ -432,14 +443,21 @@ async fn backend(
                 }
                 *operator = identity.subject.clone();
             }
-            let value = tokio::time::timeout(
-                allowance(&identity),
-                request.execute(
-                    state.client.execution_store().as_ref(),
-                    state.client.coordinator().as_ref(),
-                    state.risk.as_deref().ok_or(StatusCode::FORBIDDEN)?,
-                ),
-            )
+            let risk = state.risk.as_deref().ok_or(StatusCode::FORBIDDEN)?;
+            let value = tokio::time::timeout(allowance(&identity), async {
+                // A worker's order reaches the provider here, not through
+                // the client that owns it, so it is screened here.
+                if let Some(market) = &state.market {
+                    request.screen(risk, market).await?;
+                }
+                request
+                    .execute(
+                        state.client.execution_store().as_ref(),
+                        state.client.coordinator().as_ref(),
+                        risk,
+                    )
+                    .await
+            })
             .await
             .map_err(|_| StatusCode::GATEWAY_TIMEOUT)??;
             if serde_json::to_vec(&value)
@@ -556,9 +574,10 @@ async fn operator(
                         }));
                     }
                     OperatorRequest::Pending { principal, hours } => {
-                        let since = chrono::Utc::now().timestamp_millis()
+                        let journal = journal(&principal)?;
+                        let since = journal.database().clock().now().timestamp_millis()
                             - hours.clamp(1, 24 * 30) * 3_600_000;
-                        let intents: Vec<_> = journal(&principal)?
+                        let intents: Vec<_> = journal
                             .intents(None, since, 500)
                             .await?
                             .into_iter()
@@ -719,7 +738,7 @@ async fn order(
                 ),
             };
             if let Some(id) = args.get("order_id").and_then(Value::as_str)
-                && (id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()))
+                && !rustyschwab::execution::is_broker_order_id(id)
             {
                 return Err(StatusCode::BAD_REQUEST.into());
             }

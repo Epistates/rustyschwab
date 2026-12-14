@@ -26,7 +26,7 @@ impl SchwabClient {
         // Only these accounts' unresolved intents block their trading; one
         // stuck account must not report the others unready.
         let pending = store.pending_count_for(accounts).await?;
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = self.clock().now().timestamp_millis();
         let mut unreconciled = 0;
         let mut oldest = None;
         for account in accounts {

@@ -248,6 +248,25 @@ fn limit_order() -> OrderRequest {
     )
 }
 
+/// An order for no shares is an invalid parameter, refused before anything
+/// is journaled or sent, so no order for nothing can be working at the
+/// broker through this SDK.
+#[tokio::test]
+async fn an_order_for_no_shares_is_refused_before_it_is_sent() {
+    let server = MockServer::start().await;
+    let (client, _dir, _) = client(&server, false);
+    let mut order = limit_order();
+    order.order_leg_collection[0].quantity = Decimal::ZERO;
+    let refused = client.place_order("hash", &order).await.unwrap_err();
+    assert_eq!(refused.kind(), rustyschwab::ErrorKind::InvalidParameter);
+    assert!(
+        refused.to_string().contains("quantity must be positive"),
+        "{refused}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(client.order_journal().records().await.unwrap().is_empty());
+}
+
 /// A caller that stops waiting abandons only the answer: the submission
 /// still runs to its outcome, so the account is not left blocked behind an
 /// intent nobody will finish.
@@ -297,6 +316,68 @@ async fn an_abandoned_submission_still_records_its_outcome() {
     ));
     assert!(journal.records().await.unwrap()[0].armed);
     server.verify().await;
+}
+
+/// A caller that stops waiting during the client's first-use setup abandons
+/// only its wait: the setup runs to its end and is kept, so the next call
+/// does not start it again.
+#[tokio::test]
+async fn an_abandoned_first_call_still_finishes_the_setup() {
+    let server = MockServer::start().await;
+    let (client, _dir, _) = client(&server, false);
+    // Another connection holds the state file's write lock, as a slow disk
+    // holds a commit: the setup's write starts and waits inside SQLite.
+    let blocker = rusqlite::Connection::open(client.order_journal().database().path()).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), client.init())
+            .await
+            .is_err()
+    );
+    blocker.execute_batch("ROLLBACK").unwrap();
+    // Nobody is waiting for the setup now, and it finishes all the same.
+    let marked = || {
+        blocker
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE key='execution_mode'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            == 1
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !marked() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the abandoned setup never finished");
+    // It is kept: the client is ready without writing again, so another
+    // writer holding the file does not hold it up.
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let ready = client.init().await;
+    blocker.execute_batch("ROLLBACK").unwrap();
+    ready.unwrap();
+}
+
+/// A live client refuses a state file that belongs to the paper venue,
+/// whether the file says so by its mode or by holding a paper configuration.
+#[tokio::test]
+async fn a_live_client_refuses_a_paper_state_file() {
+    let server = MockServer::start().await;
+    for (key, value) in [("execution_mode", "paper"), ("paper_config", "{}")] {
+        let (client, _dir, _) = client(&server, false);
+        rusqlite::Connection::open(client.order_journal().database().path())
+            .unwrap()
+            .execute("INSERT INTO meta VALUES(?1,?2)", [key, value])
+            .unwrap();
+        let error = client.init().await.unwrap_err();
+        assert!(
+            matches!(&error, Error::Config(message) if message.contains("paper execution state")),
+            "{key}: {error:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -863,11 +944,12 @@ async fn dispatch_revalidation_runs_after_quota_and_before_wire() {
     }
     let server = MockServer::start().await;
     let (base, _dir, _) = client(&server, false);
-    let mut config = SchwabConfig {
-        oauth: base.auth_manager().config().clone(),
-        client: base.client_config().clone(),
-        streaming: None,
-    };
+    let mut config = rustyschwab::config::ConfigBuilder::new()
+        .oauth(base.auth_manager().config().clone())
+        .client(base.client_config().clone())
+        .streaming(None)
+        .build()
+        .unwrap();
     config.client.rate_limit.enabled = true;
     let waited = Arc::new(AtomicBool::new(false));
     let checked = Arc::new(AtomicBool::new(false));
@@ -893,6 +975,103 @@ async fn dispatch_revalidation_runs_after_quota_and_before_wire() {
         client.order_journal().records().await.unwrap()[0].outcome,
         Some(rustyschwab::execution::SubmissionOutcome::Rejected)
     ));
+}
+
+/// A risk provider that implements only what the trait requires: it keeps
+/// no daily-loss control and cannot recheck an order at dispatch.
+struct ReservesOnly;
+
+#[async_trait::async_trait]
+impl rustyschwab::risk::RiskProvider for ReservesOnly {
+    async fn reserve(&self, _: &str, _: &str, _: &OrderRequest) -> rustyschwab::Result<()> {
+        Ok(())
+    }
+    async fn release(&self, _: &str) -> rustyschwab::Result<()> {
+        Ok(())
+    }
+}
+
+/// A provider that cannot recheck an order just before it is sent fails
+/// closed: the trait's defaults refuse the recheck, plain or inside a
+/// gateway's dispatch fence, so nothing reaches the broker and each intent
+/// resolves as refused, never armed.
+#[tokio::test]
+async fn a_provider_without_dispatch_revalidation_sends_nothing() {
+    use rustyschwab::coordination::Coordinator;
+    use std::sync::Arc;
+    let server = MockServer::start().await;
+    let (base, _dir, _) = client(&server, false);
+    let client = base.with_risk_provider(Arc::new(ReservesOnly)).unwrap();
+    let lease = client
+        .order_journal()
+        .database()
+        .acquire("gateway", "trader", Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(matches!(
+        client
+            .place_order_fenced("hash", &limit_order(), &lease)
+            .await,
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        client.place_order("hash", &limit_order()).await,
+        Err(Error::Config(_))
+    ));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let records = client.order_journal().records().await.unwrap();
+    assert_eq!(records.len(), 2);
+    for record in records {
+        assert!(matches!(
+            record.outcome,
+            Some(rustyschwab::execution::SubmissionOutcome::Rejected)
+        ));
+        assert!(!record.armed);
+    }
+}
+
+/// Reading the day's transfers costs a request per transfer type, and only
+/// a daily-loss control needs them: reconciling for a provider that keeps
+/// none reads the order list and the account, and no transactions.
+#[tokio::test]
+async fn reconciliation_reads_no_transfers_for_a_provider_without_a_daily_loss_control() {
+    use std::sync::Arc;
+    let server = MockServer::start().await;
+    let (base, _dir, _) = client(&server, false);
+    let client = base.with_risk_provider(Arc::new(ReservesOnly)).unwrap();
+    Mock::given(path("/trader/v1/accounts/hash/orders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/trader/v1/accounts/hash"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "securitiesAccount": {"positions": [], "currentBalances": {"availableFunds": 1000}}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/trader/v1/accounts/hash/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(0)
+        .mount(&server)
+        .await;
+    assert!(
+        client
+            .reconcile_account("hash", 1)
+            .await
+            .unwrap()
+            .reconciled
+    );
+    let baseline = client
+        .execution_store()
+        .account_state("hash")
+        .await
+        .unwrap()
+        .unwrap()
+        .snapshot;
+    assert!(baseline.get("_dayNetTransfers").is_none(), "{baseline}");
+    server.verify().await;
 }
 
 #[tokio::test]
@@ -1109,6 +1288,70 @@ async fn pending_submissions_are_counted_per_account() {
     assert_eq!(readiness.pending_submissions, 0);
 }
 
+/// Readiness judges a baseline's age by the client's clock: an account is
+/// reconciled up to and at the age asked about, and unreconciled a
+/// millisecond past it or when the clock reads before the pass.
+#[tokio::test]
+async fn readiness_counts_a_baseline_past_its_age_to_the_millisecond() {
+    use rustyschwab::clock::Clock;
+    let server = MockServer::start().await;
+    let clock = common::stopped_clock();
+    let (client, _dir, _) =
+        common::mock_client_with(&server, false, |config| config.client.clock = clock.clone());
+    let reconciled_at = clock.now();
+    client
+        .order_journal()
+        .database()
+        .reconcile_snapshot(
+            "A",
+            1,
+            reconciled_at.timestamp_millis(),
+            serde_json::json!({"securitiesAccount": {"positions": []}}),
+            vec![],
+        )
+        .await
+        .unwrap();
+    for (age_ms, unreconciled) in [(-1, 1), (0, 0), (5_000, 0), (5_001, 1)] {
+        clock.set(reconciled_at + chrono::TimeDelta::milliseconds(age_ms));
+        let readiness = client.readiness(&["A".into()], 5_000).await.unwrap();
+        assert_eq!(readiness.unreconciled_accounts, unreconciled, "{age_ms} ms");
+        assert_eq!(readiness.oldest_baseline_age_ms, Some(age_ms.max(0)));
+    }
+}
+
+/// A reconciliation pass starts by the client's clock: its report and the
+/// baseline it records carry that instant.
+#[tokio::test]
+async fn a_reconciliation_pass_starts_at_the_clients_clock() {
+    use rustyschwab::clock::{Clock, ManualClock};
+    let server = MockServer::start().await;
+    let clock = std::sync::Arc::new(ManualClock::new(
+        chrono::DateTime::from_timestamp_millis(1_767_628_800_123).unwrap(),
+    ));
+    let (client, _dir, _) =
+        common::mock_client_with(&server, false, |config| config.client.clock = clock.clone());
+    Mock::given(path("/trader/v1/accounts/hash/orders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(path("/trader/v1/accounts/hash"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "securitiesAccount": {"positions": [], "currentBalances": {"availableFunds": 100}}
+        })))
+        .mount(&server)
+        .await;
+    let report = client.reconcile_account("hash", 1).await.unwrap();
+    assert!(report.reconciled);
+    assert_eq!(report.started_at, clock.now().timestamp_millis());
+    let state = client
+        .execution_store()
+        .account_state("hash")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.observed_at, clock.now().timestamp_millis());
+}
+
 /// After a complete pass, the order list covers only the time since it (less
 /// the overlap), and a working order the list returned is not fetched again.
 #[tokio::test]
@@ -1189,21 +1432,23 @@ async fn the_daily_loss_limit_refuses_orders_until_transfers_can_be_read() {
     use std::sync::Arc;
     use wiremock::matchers::query_param;
     let server = MockServer::start().await;
-    let (base, _dir, _) = client(&server, false);
-    let risk = Arc::new(PortfolioRisk {
-        database: base.order_journal().database().clone(),
-        accounts: HashMap::from([(
+    let (base, _dir, _) = common::mock_client_with(&server, false, |config| {
+        config.client.clock = common::stopped_clock()
+    });
+    let risk = Arc::new(PortfolioRisk::new(
+        base.order_journal().database().clone(),
+        HashMap::from([(
             "hash".into(),
             PortfolioLimits {
                 max_open_quantity: 10.into(),
                 max_open_notional: 1000.into(),
                 max_position_quantity: 10.into(),
-                max_snapshot_age_ms: 60_000,
+                max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
                 max_daily_loss: Some(500.into()),
                 option_multipliers: Default::default(),
             },
         )]),
-    });
+    ));
     let client = base.with_risk_provider(risk.clone()).unwrap();
     Mock::given(path("/trader/v1/accounts/hash/orders"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
@@ -1269,13 +1514,15 @@ async fn replacing_an_unreconciled_order_reads_it_before_the_risk_check() {
     use std::collections::HashMap;
     use std::sync::Arc;
     let server = MockServer::start().await;
-    let (base, _dir, _) = client(&server, false);
+    let (base, _dir, _) = common::mock_client_with(&server, false, |config| {
+        config.client.clock = common::stopped_clock()
+    });
     let db = base.order_journal().database().clone();
     db.invalidate_account("hash", 1).await.unwrap();
     db.reconcile_snapshot(
         "hash",
         1,
-        chrono::Utc::now().timestamp_millis(),
+        common::now_ms(&db),
         serde_json::json!({"securitiesAccount":{"currentBalances":{"availableFunds":"1000"},"positions":[]}}),
         vec![],
     )
@@ -1285,16 +1532,24 @@ async fn replacing_an_unreconciled_order_reads_it_before_the_risk_check() {
         max_open_quantity: 10.into(),
         max_open_notional: 1000.into(),
         max_position_quantity: 10.into(),
-        max_snapshot_age_ms: 60_000,
+        max_snapshot_age_ms: common::DEFAULT_SNAPSHOT_AGE_MS,
         max_daily_loss: None,
         option_multipliers: Default::default(),
     };
     let client = base
-        .with_risk_provider(Arc::new(PortfolioRisk {
-            database: db,
-            accounts: HashMap::from([("hash".into(), limits)]),
-        }))
+        .with_risk_provider(Arc::new(PortfolioRisk::new(
+            db,
+            HashMap::from([("hash".into(), limits)]),
+        )))
         .unwrap();
+    // What Schwab calls AAPL, which the provider reads before the buy.
+    Mock::given(method("GET"))
+        .and(path("/marketdata/v1/quotes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "AAPL": {"symbol": "AAPL", "assetMainType": "EQUITY", "assetSubType": "COE"}
+        })))
+        .mount(&server)
+        .await;
     Mock::given(method("GET"))
         .and(path("/trader/v1/accounts/hash/orders/77"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({

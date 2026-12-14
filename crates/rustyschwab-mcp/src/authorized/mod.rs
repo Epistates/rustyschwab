@@ -188,10 +188,11 @@ impl AuthorizedServer {
         hub: crate::server::StreamHub,
         liveness: Liveness,
     ) -> Self {
-        let audit = OrderJournal::new(
+        let audit = OrderJournal::with_clock(
             backend
                 .trading()
                 .principal_journal_path(&digest(policy.name.as_bytes())),
+            backend.clock().clone(),
         );
         let calls = policy.max_calls_per_minute.map(|per_minute| {
             let burst = std::num::NonZeroU32::new(per_minute.get().div_ceil(10))

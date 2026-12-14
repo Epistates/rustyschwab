@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::fmt::{self, Display};
 use std::str::FromStr;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration};
 use rustyschwab::execution::{OrderJournal, SubmissionOutcome, SubmissionRecord};
 use rustyschwab_types::trading::{Order, OrderRequest, OrdersParams};
 use serde::Deserialize;
@@ -155,7 +155,7 @@ pub async fn settle_stranded(
     let Some(record) = audit.record(attempt_id).await? else {
         return Ok(false);
     };
-    let age = Utc::now().timestamp_millis() - record.created_at;
+    let age = audit.database().clock().now().timestamp_millis() - record.created_at;
     if record.outcome.is_some() || age < STRANDED_AFTER.num_milliseconds() {
         return Ok(false);
     }
@@ -492,6 +492,34 @@ mod tests {
         assert_eq!(over.code, FailureCode::InvalidArguments);
         assert!(over.message.contains("2001 characters"), "{}", over.message);
         assert!(check_rationale(Some(&"é".repeat(MAX_RATIONALE_CHARS))).is_ok());
+    }
+
+    /// A record is stranded exactly [`STRANDED_AFTER`] after it was written,
+    /// by the audit journal's clock: a millisecond sooner it is left to its
+    /// dispatcher.
+    #[tokio::test]
+    async fn a_record_is_stranded_exactly_its_age_after_it_was_written() {
+        use rustyschwab::clock::ManualClock;
+        let start = DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        let clock = std::sync::Arc::new(ManualClock::new(start));
+        let dir = tempfile::tempdir().unwrap();
+        let audit = OrderJournal::with_clock(dir.path().join("desk.json"), clock.clone());
+        let venue = OrderJournal::new(dir.path().join("venue.json"));
+        let id = audit
+            .begin_once(
+                "desk",
+                "place_order",
+                json!({"arguments": {"account_hash": "A", "order": {"tag": "lost"}}}),
+                None,
+            )
+            .await
+            .unwrap();
+        clock.set(start + STRANDED_AFTER - Duration::milliseconds(1));
+        assert!(!settle_stranded(&audit, &venue, &id).await.unwrap());
+        assert!(audit.record(&id).await.unwrap().unwrap().outcome.is_none());
+        clock.set(start + STRANDED_AFTER);
+        assert!(settle_stranded(&audit, &venue, &id).await.unwrap());
+        assert!(audit.record(&id).await.unwrap().unwrap().outcome.is_some());
     }
 
     #[test]

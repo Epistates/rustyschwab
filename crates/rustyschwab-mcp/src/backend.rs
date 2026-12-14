@@ -13,6 +13,7 @@ use rust_decimal::{Decimal, prelude::ToPrimitive};
 use rustyschwab::{
     CircuitState, Error, RequestBudgetUsage, SchwabClient,
     broker::TradingBackend,
+    clock::Clock,
     paper::{PaperBroker, PaperFill, PaperOrder, PaperSnapshot},
     readiness::Readiness,
 };
@@ -61,12 +62,22 @@ impl Backend {
         self.trading().mode()
     }
 
-    /// "Now" for this venue: the wall clock live, the venue's clock in
+    /// The clock the backend's state is dated and judged by: the live
+    /// client's ([`ClientConfig::clock`](rustyschwab::ClientConfig)), or the
+    /// paper venue's state store's.
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        match self {
+            Self::Live(client) => &client.client_config().clock,
+            Self::Paper(paper) => paper.broker.order_journal().database().clock(),
+        }
+    }
+
+    /// "Now" for this venue: the client's clock live, the venue's clock in
     /// paper mode, so default windows (recent orders, the journal) cover a
     /// backtest's own past rather than today.
     pub async fn now(&self) -> Result<chrono::DateTime<chrono::Utc>, ToolFailure> {
         match self {
-            Self::Live(_) => Ok(chrono::Utc::now()),
+            Self::Live(_) => Ok(self.clock().now()),
             Self::Paper(paper) => Ok(paper.broker.venue_time().await?),
         }
     }
