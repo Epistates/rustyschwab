@@ -53,7 +53,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   order the broker rejected was only logged; it is returned again.
 - **`HistoryStore::invalidate`** matches the symbol as the cached requests
   named it (it trimmed it, so a series cached under an untrimmed name was
-  missed) and refuses a symbol containing `|`.
+  missed) and refuses a symbol containing `|`. A `load` of the symbol that
+  is fetching when it runs, in this process or another, no longer stores
+  the bars it fetched before the invalidation: it starts over, and after
+  three invalidations in a row fails with `StateBusy`. The history file
+  gains an `invalidations` table; earlier releases open it as before.
 - **Python `rustyschwab.trader`:** an order adopted with
   `sync_existing_orders` no longer has the fills it had before the session
   reported again (a half-filled order came out fully filled, with a
@@ -61,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   execution legs Schwab has not published yet, even when some arrived; a
   failed read of the open orders is retried on the next sync; the
   account's valuation no longer overwrites marks from candles and trades.
+  A live sync reads the open orders concurrently (at most 8 at a time), so
+  it holds the session's lock for about one round trip instead of one per
+  open order; a read that fails no longer stops the orders after it from
+  being applied, and its error is raised once they are.
 - **Python `schedule.run_periodic_during_market_hours`:** with
   `before_close`, one trading session was counted twice toward
   `max_sessions`; a tick due after a window's end no longer sleeps past it.

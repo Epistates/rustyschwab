@@ -103,6 +103,12 @@ pub enum PaperEventKind {
     },
     /// Cancel working orders for the symbol, adjust holdings/cost basis, and pay
     /// fractional entitlements at the supplied cash-in-lieu price and time.
+    ///
+    /// The cash is the fractional share times `cash_in_lieu_price`, rounded
+    /// to the cent half to even (a tie of exactly half a cent goes to the
+    /// even cent). Brokers and transfer agents differ here, so this is the
+    /// model's rule, pinned by [`MODEL_VERSION`] like the rest of its
+    /// arithmetic. The basis taken off with the fraction is kept to 8 places.
     Split {
         action_id: String,
         symbol: String,

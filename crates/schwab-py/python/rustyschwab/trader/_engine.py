@@ -3,6 +3,7 @@ keep its orders, fills and account in step with the venue."""
 
 from __future__ import annotations
 
+import asyncio
 import time
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Protocol
@@ -232,6 +233,8 @@ class LiveVenue:
     # has not published yet before it is settled without them. Timed, not
     # counted, so a burst of account-activity syncs cannot use it up at once.
     _FILL_GRACE_SECONDS = 10.0
+    # The most order reads one sync has in flight at once.
+    _MAX_CONCURRENT_READS = 8
 
     def __init__(
         self,
@@ -312,6 +315,7 @@ class LiveVenue:
             if self._sync_existing_orders:
                 await self._discover_open_orders(tc, runner)
             self._initialized = True
+        polled: list[tuple[TrackedOrder, str]] = []
         for tracked in list(tc.orders.values()):
             if not tracked.is_open or tracked.status == "PENDING":
                 continue
@@ -319,8 +323,26 @@ class LiveVenue:
                 await self._find(tracked, runner)
                 if tracked.order_id is None:
                     continue
-            order = await self.client.order(self.account_hash, tracked.order_id)
-            fills = self._new_fills(runner, tracked.order_id, order)
+            polled.append((tracked, tracked.order_id))
+        # The reads go out together, so a sync costs about one round trip
+        # however many orders are open, and the caller's lock is held that
+        # long. They are applied one at a time, in order; one that failed is
+        # skipped and its error raised once the others are applied.
+        limit = asyncio.Semaphore(self._MAX_CONCURRENT_READS)
+
+        async def read(order_id: str) -> Mapping[str, Any]:
+            async with limit:
+                return await self.client.order(self.account_hash, order_id)
+
+        reads = await asyncio.gather(
+            *(read(order_id) for _, order_id in polled), return_exceptions=True
+        )
+        failure: BaseException | None = None
+        for (tracked, order_id), order in zip(polled, reads, strict=True):
+            if isinstance(order, BaseException):
+                failure = failure or order
+                continue
+            fills = self._new_fills(runner, order_id, order)
             fills.sort(key=lambda fill: fill["time"])
             await runner.record_fills(fills)
             status = str(order.get("status") or tracked.status)
@@ -334,12 +356,14 @@ class LiveVenue:
             # the filled quantity, keep polling for up to _FILL_GRACE_SECONDS
             # before settling the order without the rest.
             if status == "FILLED" and reported_filled > tracked.filled_quantity:
-                first = self._fill_grace.setdefault(tracked.order_id, time.monotonic())
+                first = self._fill_grace.setdefault(order_id, time.monotonic())
                 if time.monotonic() - first < self._FILL_GRACE_SECONDS:
                     continue
-            self._fill_grace.pop(tracked.order_id, None)
+            self._fill_grace.pop(order_id, None)
             tracked.reason = order.get("statusDescription") or tracked.reason
             runner.settle(tracked, status, tc.now)
+        if failure is not None:
+            raise failure
 
     async def _find(self, tracked: TrackedOrder, runner: Runner) -> None:
         """Look an order whose ID never came back up by its tag."""
