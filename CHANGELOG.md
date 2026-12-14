@@ -53,7 +53,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   order the broker rejected was only logged; it is returned again.
 - **`HistoryStore::invalidate`** matches the symbol as the cached requests
   named it (it trimmed it, so a series cached under an untrimmed name was
-  missed) and refuses a symbol containing `|`.
+  missed) and refuses a symbol containing `|`. A `load` of the symbol that
+  is fetching when it runs, in this process or another, no longer stores
+  the bars it fetched before the invalidation: it starts over, and after
+  three invalidations in a row fails with `StateBusy`. The history file
+  gains an `invalidations` table; earlier releases open it as before.
 - **Python `rustyschwab.trader`:** an order adopted with
   `sync_existing_orders` no longer has the fills it had before the session
   reported again (a half-filled order came out fully filled, with a
