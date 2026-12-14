@@ -65,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   execution legs Schwab has not published yet, even when some arrived; a
   failed read of the open orders is retried on the next sync; the
   account's valuation no longer overwrites marks from candles and trades.
+  A live sync reads the open orders concurrently (at most 8 at a time), so
+  it holds the session's lock for about one round trip instead of one per
+  open order; a read that fails no longer stops the orders after it from
+  being applied, and its error is raised once they are.
 - **Python `schedule.run_periodic_during_market_hours`:** with
   `before_close`, one trading session was counted twice toward
   `max_sessions`; a tick due after a window's end no longer sleeps past it.

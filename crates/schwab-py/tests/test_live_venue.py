@@ -125,3 +125,45 @@ def test_the_account_marks_only_what_market_data_does_not() -> None:
     account["securitiesAccount"]["positions"][1]["marketValue"] = 820  # type: ignore[index]
     apply_account(tc, account)
     assert tc._marks["MSFT"] == Decimal(410)
+
+
+class ManyOrders(FakeClient):
+    """Three working orders whose reads wait for one another, the second of
+    which fails."""
+
+    def __init__(self) -> None:
+        super().__init__(order("WORKING", 0, []))
+        self.in_flight = 0
+        self.most_in_flight = 0
+        self.orders = []
+        for n in (1, 2, 3):
+            o = order("WORKING", 0, [])
+            o["orderId"], o["tag"] = n, f"t{n}"
+            self.orders.append(o)
+
+    async def account_orders(self, _hash: str, _params: Any) -> list[dict[str, Any]]:
+        return self.orders
+
+    async def order(self, _hash: str, order_id: str) -> dict[str, Any]:
+        import asyncio
+
+        self.in_flight += 1
+        self.most_in_flight = max(self.most_in_flight, self.in_flight)
+        await asyncio.sleep(0.01)
+        self.in_flight -= 1
+        if order_id == "2":
+            raise SchwabError("order unavailable")
+        o = dict(self.orders[int(order_id) - 1])
+        o["status"] = "CANCELED"
+        return o
+
+
+async def test_open_orders_are_read_together_and_one_failure_does_not_stop_the_rest() -> None:
+    client = ManyOrders()
+    tc, venue, runner = session(client)
+    with pytest.raises(SchwabError, match="order unavailable"):
+        await venue.sync(tc, runner)
+    assert client.most_in_flight == 3
+    assert tc.orders["t1"].status == "CANCELED"
+    assert tc.orders["t2"].status == "WORKING"
+    assert tc.orders["t3"].status == "CANCELED"
