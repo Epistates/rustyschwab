@@ -109,7 +109,7 @@ async fn main() -> anyhow::Result<()> {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
+                _ = rustyschwab_mcp::shutdown_signal() => {
                     broker.begin_drain();
                     break;
                 }

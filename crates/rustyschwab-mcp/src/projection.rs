@@ -13,14 +13,18 @@
 use std::fmt::{self, Display};
 use std::str::FromStr;
 
+use rust_decimal::prelude::ToPrimitive;
 use rustyschwab_types::accounts::{Account, Position};
 use rustyschwab_types::market_data::{
     OptionChainParams, OptionChainResponse, OptionContract, OptionStrategy, PriceHistoryResponse,
+    QuotesResponse,
 };
+use rustyschwab_types::trading::{Order, Transaction};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::contract::ToolFailure;
+use crate::{order_status, redact};
 
 /// Env var bounding the encoded rows of one projected page, in bytes.
 pub const BUDGET_ENV: &str = "SCHWAB_MCP_RESPONSE_BUDGET_BYTES";
@@ -456,6 +460,377 @@ fn symbol_of(position: &Position) -> &str {
         .map_or("", |i| i.symbol.as_str())
 }
 
+// ----------------------------------------------------------------- quotes
+
+pub const QUOTE_COLUMNS: &[&str] = &[
+    "symbol",
+    "assetMainType",
+    "bid",
+    "ask",
+    "last",
+    "mark",
+    "bidSize",
+    "askSize",
+    "totalVolume",
+    "netChange",
+    "netPercentChange",
+    "quoteTime",
+    "fresh",
+    "staleReason",
+    "securityStatus",
+];
+
+/// Compact tabular rows per quoted symbol, sorted deterministically by symbol.
+/// Partial quote errors (`invalidSymbols`, etc.) are preserved in the header.
+pub fn quotes_summary(response: QuotesResponse) -> (Map<String, Value>, Vec<Row<String>>) {
+    let mut header = Map::new();
+    if let Some(errors) = response.errors {
+        header.insert("errors".into(), json!(errors));
+    }
+    let rows = response
+        .quotes
+        .into_iter()
+        .map(|(symbol, item)| {
+            let quote = item.quote.as_ref();
+            let pct = quote
+                .and_then(|q| q.extra.get("netPercentChange"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let fresh = item.extra.get("fresh").cloned().unwrap_or(Value::Null);
+            let stale_reason = item
+                .extra
+                .get("staleReason")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let key = item.symbol.clone().unwrap_or(symbol);
+            Row {
+                key: key.clone(),
+                value: json!([
+                    key,
+                    item.asset_main_type,
+                    quote.and_then(|q| q.bid_price),
+                    quote.and_then(|q| q.ask_price),
+                    quote.and_then(|q| q.last_price),
+                    quote.and_then(|q| q.mark),
+                    quote.and_then(|q| q.bid_size),
+                    quote.and_then(|q| q.ask_size),
+                    quote.and_then(|q| q.total_volume),
+                    quote.and_then(|q| q.net_change),
+                    pct,
+                    quote.and_then(|q| q.quote_time),
+                    fresh,
+                    stale_reason,
+                    quote.and_then(|q| q.security_status.as_deref()),
+                ]),
+            }
+        })
+        .collect();
+    (header, rows)
+}
+
+// ----------------------------------------------------------------- orders
+
+pub const ORDER_COLUMNS: &[&str] = &[
+    "accountNumber",
+    "orderId",
+    "parentOrderId",
+    "status",
+    "strategy",
+    "orderType",
+    "duration",
+    "session",
+    "price",
+    "stopPrice",
+    "quantity",
+    "filledQuantity",
+    "remainingQuantity",
+    "enteredTime",
+    "legs",
+];
+
+/// Breaks ties between rows whose ordering fields are equal (an order
+/// without an id, a transaction without an activity id): a short digest of
+/// the row's canonical JSON, then the row's place among identical rows. It
+/// makes the key total, so a page boundary between two such rows neither
+/// skips nor repeats one while the rows are unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Tiebreak {
+    digest: String,
+    repeat: u32,
+}
+
+impl Display for Tiebreak {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}|{}", self.digest, self.repeat)
+    }
+}
+
+impl Tiebreak {
+    /// `digest|repeat`; a cursor issued before tiebreaks existed has none
+    /// and sorts before every row sharing its ordering fields, which are
+    /// then repeated rather than skipped.
+    fn parse(parts: &[&str]) -> Result<Self, ()> {
+        match parts {
+            [] => Ok(Self::default()),
+            [digest, repeat]
+                if digest.len() == TIEBREAK_DIGEST_LEN
+                    && digest.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                Ok(Self {
+                    digest: (*digest).to_owned(),
+                    repeat: repeat.parse().map_err(|_| ())?,
+                })
+            }
+            _ => Err(()),
+        }
+    }
+}
+
+/// Hex digits of the row digest a [`Tiebreak`] keeps.
+const TIEBREAK_DIGEST_LEN: usize = 16;
+
+/// Give each row its [`Tiebreak`]: identical rows share a digest and are
+/// numbered in turn, which order among them cannot matter.
+fn with_tiebreaks<K>(mut rows: Vec<Row<K>>, slot: fn(&mut K) -> &mut Tiebreak) -> Vec<Row<K>> {
+    let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for row in &mut rows {
+        let canonical = serde_json::to_string(&rustyschwab::utils::canonical_json(&row.value))
+            .unwrap_or_default();
+        let mut digest = crate::policy::digest(canonical.as_bytes());
+        digest.truncate(TIEBREAK_DIGEST_LEN);
+        let repeat = seen.entry(digest.clone()).or_insert(0);
+        *slot(&mut row.key) = Tiebreak {
+            digest,
+            repeat: *repeat,
+        };
+        *repeat += 1;
+    }
+    rows
+}
+
+/// Orders flattened rows by Schwab's entry time, then id, then the row's
+/// [`Tiebreak`] (`enteredTime|orderId|digest|repeat`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OrderKey {
+    entered: String,
+    id: String,
+    tiebreak: Tiebreak,
+}
+
+impl Display for OrderKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}|{}|{}", self.entered, self.id, self.tiebreak)
+    }
+}
+
+impl FromStr for OrderKey {
+    type Err = ();
+    fn from_str(text: &str) -> Result<Self, ()> {
+        let parts: Vec<&str> = text.split('|').collect();
+        let [entered, id, rest @ ..] = parts.as_slice() else {
+            return Err(());
+        };
+        Ok(Self {
+            entered: (*entered).to_owned(),
+            id: (*id).to_owned(),
+            tiebreak: Tiebreak::parse(rest)?,
+        })
+    }
+}
+
+/// Flatten `orders` (including children of trigger/OCO orders) into tabular rows.
+pub(crate) fn flatten_order_rows(
+    orders: Vec<Order>,
+    only_working: bool,
+    include_account: bool,
+) -> Vec<Row<OrderKey>> {
+    fn collect(
+        mut order: Order,
+        parent: Option<&str>,
+        only_working: bool,
+        include_account: bool,
+        rows: &mut Vec<Row<OrderKey>>,
+    ) {
+        let children = std::mem::take(&mut order.child_order_strategies);
+        let include = !only_working || order.status.is_none_or(|status| !status.is_terminal());
+        if include {
+            let masked_account = order
+                .account_number
+                .as_deref()
+                .map(redact::maybe_mask_account);
+            let legs: Vec<Value> = order
+                .order_leg_collection
+                .iter()
+                .map(|leg| Value::Object(order_status::leg(leg)))
+                .collect();
+            let value = if include_account {
+                json!([
+                    masked_account,
+                    order.order_id,
+                    parent,
+                    order.status,
+                    order.order_strategy_type,
+                    order.order_type,
+                    order.duration,
+                    order.session,
+                    order.price,
+                    order.stop_price,
+                    order.quantity,
+                    order.filled_quantity,
+                    order.remaining_quantity,
+                    order.entered_time,
+                    legs,
+                ])
+            } else {
+                json!([
+                    order.order_id,
+                    parent,
+                    order.status,
+                    order.order_strategy_type,
+                    order.order_type,
+                    order.duration,
+                    order.session,
+                    order.price,
+                    order.stop_price,
+                    order.quantity,
+                    order.filled_quantity,
+                    order.remaining_quantity,
+                    order.entered_time,
+                    legs,
+                ])
+            };
+            rows.push(Row {
+                key: OrderKey {
+                    entered: order.entered_time.clone().unwrap_or_default(),
+                    id: order.order_id.clone().unwrap_or_default(),
+                    tiebreak: Tiebreak::default(),
+                },
+                value,
+            });
+        }
+        for child in children {
+            collect(
+                child,
+                order.order_id.as_deref(),
+                only_working,
+                include_account,
+                rows,
+            );
+        }
+    }
+    let mut rows = Vec::new();
+    for order in orders {
+        collect(order, None, only_working, include_account, &mut rows);
+    }
+    with_tiebreaks(rows, |key| &mut key.tiebreak)
+}
+
+/// Compact projected rows across all statuses (children flattened alongside their parent).
+pub fn orders_summary(orders: Vec<Order>) -> Vec<Row<OrderKey>> {
+    flatten_order_rows(orders, false, true)
+}
+
+// ----------------------------------------------------------- transactions
+
+pub const TRANSACTION_COLUMNS: &[&str] = &[
+    "activityId",
+    "time",
+    "type",
+    "status",
+    "subAccount",
+    "orderId",
+    "netAmount",
+    "symbol",
+    "assetType",
+    "amount",
+    "price",
+    "cost",
+    "fees",
+    "description",
+];
+
+/// Orders transactions chronologically by `time`, then `activityId`, then
+/// the row's [`Tiebreak`] (`time|activityId|digest|repeat`). The tiebreak
+/// replaces the position in Schwab's response, which a re-read need not
+/// keep.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TransactionKey {
+    time: String,
+    activity_id: i64,
+    tiebreak: Tiebreak,
+}
+
+impl Display for TransactionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}|{}|{}", self.time, self.activity_id, self.tiebreak)
+    }
+}
+
+impl FromStr for TransactionKey {
+    type Err = ();
+    fn from_str(text: &str) -> Result<Self, ()> {
+        let parts: Vec<&str> = text.split('|').collect();
+        let (time, activity_id, rest) = match parts.as_slice() {
+            // A cursor issued before tiebreaks: `time|id|position`.
+            [time, id, _position] => (time, id, &[][..]),
+            [time, id, rest @ ..] => (time, id, rest),
+            _ => return Err(()),
+        };
+        Ok(Self {
+            time: (*time).to_owned(),
+            activity_id: activity_id.parse().map_err(|_| ())?,
+            tiebreak: Tiebreak::parse(rest)?,
+        })
+    }
+}
+
+/// One row per transaction, summarizing its primary security/cash leg and its
+/// net fee (charges positive, credits negative, summed exactly as
+/// `get_performance` sums them) while omitting personal user identity and
+/// masking numbers in text.
+pub fn transactions_summary(transactions: Vec<Transaction>) -> Vec<Row<TransactionKey>> {
+    let rows = transactions
+        .into_iter()
+        .map(|tx| {
+            let primary = tx
+                .transfer_items
+                .iter()
+                .find(|item| item.fee_type.is_none());
+            let fees_value = crate::performance::transaction_fee(&tx)
+                .and_then(|fee| fee.normalize().to_f64())
+                .map_or(Value::Null, Value::from);
+            let instrument = primary.and_then(|item| item.instrument.as_ref());
+            let description = tx.description.as_deref().map(redact::maybe_mask_text);
+            let time = tx.time.clone().unwrap_or_default();
+            let activity_id = tx.activity_id.unwrap_or(0);
+            Row {
+                key: TransactionKey {
+                    time,
+                    activity_id,
+                    tiebreak: Tiebreak::default(),
+                },
+                value: json!([
+                    tx.activity_id,
+                    tx.time,
+                    tx.type_,
+                    tx.status,
+                    tx.sub_account,
+                    tx.order_id,
+                    tx.net_amount,
+                    instrument.map(|i| i.symbol.as_str()),
+                    instrument.map(|i| i.asset_type),
+                    primary.and_then(|item| item.amount),
+                    primary.and_then(|item| item.price),
+                    primary.and_then(|item| item.cost),
+                    fees_value,
+                    description,
+                ]),
+            }
+        })
+        .collect();
+    with_tiebreaks(rows, |key| &mut key.tiebreak)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,5 +1143,135 @@ mod tests {
             parse_budget(Some("99999999999")),
             crate::contract::MAX_RESPONSE_BYTES
         );
+    }
+
+    /// Pages through `fetch()` (re-read for every page, as the tools do)
+    /// one row at a time and returns every row seen.
+    fn page_through<K: Ord + Display + FromStr>(
+        fetch: impl Fn(usize) -> Vec<Row<K>>,
+        columns: &'static [&'static str],
+    ) -> Vec<Value> {
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        for call in 0.. {
+            assert!(call < 100, "paging does not terminate");
+            let page = page(
+                fetch(call),
+                columns,
+                Map::new(),
+                cursor.as_deref(),
+                Some(1),
+                1 << 20,
+            )
+            .unwrap();
+            seen.extend(page.rows);
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        seen
+    }
+
+    /// Orders with no id or entry time (and two identical ones) are each
+    /// listed exactly once across page boundaries.
+    #[test]
+    fn orders_sharing_empty_sort_keys_survive_page_boundaries() {
+        let orders: Vec<Order> = serde_json::from_value(json!([
+            {"status": "WORKING", "price": 1.0},
+            {"status": "WORKING", "price": 2.0},
+            {"status": "WORKING", "price": 3.0},
+            {"status": "WORKING", "price": 3.0},
+            {"orderId": 7, "status": "WORKING", "enteredTime": "2026-01-05T14:00:00+0000"}
+        ]))
+        .unwrap();
+        let seen = page_through(
+            |call| {
+                // Schwab need not list them in the same order on every read.
+                let mut orders = orders.clone();
+                if call % 2 == 1 {
+                    orders.reverse();
+                }
+                orders_summary(orders)
+            },
+            ORDER_COLUMNS,
+        );
+        let mut prices: Vec<String> = seen.iter().map(|row| row[8].to_string()).collect();
+        prices.sort();
+        assert_eq!(prices, ["1.0", "2.0", "3.0", "3.0", "null"], "{seen:?}");
+    }
+
+    /// Transactions without an activity id or time are each listed exactly
+    /// once across page boundaries, whatever order Schwab returns them in.
+    #[test]
+    fn transactions_sharing_empty_sort_keys_survive_page_boundaries() {
+        let transactions: Vec<Transaction> = serde_json::from_value(json!([
+            {"type": "TRADE", "netAmount": 1.0},
+            {"type": "TRADE", "netAmount": 2.0},
+            {"type": "TRADE", "netAmount": 2.0},
+            {"type": "TRADE", "netAmount": 3.0},
+        ]))
+        .unwrap();
+        let seen = page_through(
+            |call| {
+                let mut transactions = transactions.clone();
+                if call % 2 == 1 {
+                    transactions.reverse();
+                }
+                transactions_summary(transactions)
+            },
+            TRANSACTION_COLUMNS,
+        );
+        let mut amounts: Vec<f64> = seen.iter().map(|row| row[6].as_f64().unwrap()).collect();
+        amounts.sort_by(f64::total_cmp);
+        assert_eq!(amounts, [1.0, 2.0, 2.0, 3.0], "{seen:?}");
+    }
+
+    /// Keys round-trip through their cursor text, and cursors issued before
+    /// the tiebreak still parse.
+    #[test]
+    fn order_and_transaction_cursors_round_trip_and_accept_the_old_forms() {
+        let rows = orders_summary(
+            serde_json::from_value(json!([
+                {"orderId": 7, "enteredTime": "2026-01-05T14:00:00+0000"}
+            ]))
+            .unwrap(),
+        );
+        let text = rows[0].key.to_string();
+        assert!(text.starts_with("2026-01-05T14:00:00+0000|7|"), "{text}");
+        assert_eq!(OrderKey::from_str(&text), Ok(rows[0].key.clone()));
+        let old = OrderKey::from_str("2026-01-05T14:00:00+0000|7").unwrap();
+        assert!(old < rows[0].key, "an old cursor repeats rather than skips");
+
+        let rows = transactions_summary(
+            serde_json::from_value(json!([{"activityId": 9, "time": "2026-01-05T14:00:00+0000"}]))
+                .unwrap(),
+        );
+        let text = rows[0].key.to_string();
+        assert_eq!(TransactionKey::from_str(&text), Ok(rows[0].key.clone()));
+        let old = TransactionKey::from_str("2026-01-05T14:00:00+0000|9|0").unwrap();
+        assert!(old < rows[0].key);
+        assert!(TransactionKey::from_str("2026-01-05T14:00:00+0000|9|zz|0").is_err());
+    }
+
+    /// Fee items are netted exactly: a credit reduces the charge rather
+    /// than adding to it, and binary fractions do not accumulate.
+    #[test]
+    fn transaction_fees_net_credits_against_charges_in_decimal() {
+        let rows = transactions_summary(
+            serde_json::from_value(json!([
+                {"activityId": 1, "transferItems": [
+                    {"cost": -0.1, "feeType": "COMMISSION"},
+                    {"cost": -0.2, "feeType": "SEC_FEE"},
+                    {"cost": 0.05, "feeType": "COMMISSION"},
+                    {"cost": -100.0, "amount": 10.0, "price": 10.0}
+                ]},
+                {"activityId": 2, "transferItems": [{"cost": 0.4, "feeType": "COMMISSION"}]},
+                {"activityId": 3, "transferItems": [{"cost": -100.0, "amount": 10.0}]}
+            ]))
+            .unwrap(),
+        );
+        let fees: Vec<&Value> = rows.iter().map(|row| &row.value[12]).collect();
+        assert_eq!(fees, [&json!(0.25), &json!(-0.4), &Value::Null]);
     }
 }

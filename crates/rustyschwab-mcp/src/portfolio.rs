@@ -9,19 +9,15 @@
 //! not answered. The reads are not an atomic snapshot. The account read
 //! is essential; the others degrade to a null section and a warning.
 
-use std::fmt::{self, Display};
-use std::str::FromStr;
-
 use chrono::Duration;
 use rustyschwab_types::accounts::{Balance, Position, SecuritiesAccount};
 use rustyschwab_types::trading::{Order, OrdersParams};
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::Map;
 
 use crate::backend::{Backend, PaperLedger};
 use crate::contract::ToolFailure;
-use crate::order_status;
-use crate::projection::{self, Page, Row};
+use crate::projection::{self, Page};
 
 /// How far back to ask for orders: one day inside Schwab's 60-day list
 /// horizon, so a window built from a slightly skewed clock still lands
@@ -125,11 +121,22 @@ pub struct ProfitLoss {
 
 impl ProfitLoss {
     fn of(positions: &[Position]) -> Self {
+        use rust_decimal::Decimal;
+        use rust_decimal::prelude::ToPrimitive;
+
         fn sum(values: impl Iterator<Item = Option<f64>>) -> Option<f64> {
-            values
-                .flatten()
-                .fold(None, |acc: Option<f64>, v| Some(acc.unwrap_or(0.0) + v))
-                .map(|total| (total * 100.0).round() / 100.0)
+            let mut total = Decimal::ZERO;
+            let mut any = false;
+            for value in values.flatten() {
+                if !value.is_finite() {
+                    continue;
+                }
+                if let Ok(decimal) = value.to_string().parse::<Decimal>() {
+                    total += decimal;
+                    any = true;
+                }
+            }
+            any.then(|| total.round_dp(2).to_f64()).flatten()
         }
         Self {
             day: sum(positions.iter().map(|p| p.current_day_profit_loss)),
@@ -157,72 +164,8 @@ pub const WORKING_ORDER_COLUMNS: &[&str] = &[
     "legs",
 ];
 
-/// Orders working orders by Schwab's entry time, then id. The summary
-/// issues no cursor for them, so the text form is never parsed back.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct OrderKey {
-    entered: String,
-    id: String,
-}
-
-impl Display for OrderKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}|{}", self.entered, self.id)
-    }
-}
-
-impl FromStr for OrderKey {
-    type Err = ();
-    fn from_str(text: &str) -> Result<Self, ()> {
-        let (entered, id) = text.rsplit_once('|').ok_or(())?;
-        Ok(Self {
-            entered: entered.to_owned(),
-            id: id.to_owned(),
-        })
-    }
-}
-
-/// One row per order Schwab may still change, children included.
-fn working_rows(orders: Vec<Order>) -> Vec<Row<OrderKey>> {
-    fn collect(mut order: Order, parent: Option<&str>, rows: &mut Vec<Row<OrderKey>>) {
-        let children = std::mem::take(&mut order.child_order_strategies);
-        if order.status.is_none_or(|status| !status.is_terminal()) {
-            rows.push(Row {
-                key: OrderKey {
-                    entered: order.entered_time.clone().unwrap_or_default(),
-                    id: order.order_id.clone().unwrap_or_default(),
-                },
-                value: json!([
-                    order.order_id,
-                    parent,
-                    order.status,
-                    order.order_strategy_type,
-                    order.order_type,
-                    order.duration,
-                    order.session,
-                    order.price,
-                    order.stop_price,
-                    order.quantity,
-                    order.filled_quantity,
-                    order.remaining_quantity,
-                    order.entered_time,
-                    order
-                        .order_leg_collection
-                        .iter()
-                        .map(|leg| Value::Object(order_status::leg(leg)))
-                        .collect::<Vec<_>>(),
-                ]),
-            });
-        }
-        for child in children {
-            collect(child, order.order_id.as_deref(), rows);
-        }
-    }
-    let mut rows = Vec::new();
-    for order in orders {
-        collect(order, None, &mut rows);
-    }
-    rows
+fn working_rows(orders: Vec<Order>) -> Vec<projection::Row<projection::OrderKey>> {
+    projection::flatten_order_rows(orders, true, false)
 }
 
 fn order_page(orders: Vec<Order>, budget: usize) -> Result<Page, ToolFailure> {
@@ -264,13 +207,13 @@ pub async fn collect(
         .account(account_hash, true)
         .await?
         .securities_account;
-    let pending_submissions = match backend.trading().execution_store().records().await {
-        Ok(records) => Some(
-            records
-                .iter()
-                .filter(|r| r.account == account_hash && r.outcome.is_none())
-                .count(),
-        ),
+    let pending_submissions = match backend
+        .trading()
+        .execution_store()
+        .pending_count_for(&[account_hash.to_owned()])
+        .await
+    {
+        Ok(count) => Some(count),
         Err(e) => {
             warnings.push(ToolFailure::from(e));
             None
@@ -314,6 +257,7 @@ pub async fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
     fn order(value: Value) -> Order {
         serde_json::from_value(value).unwrap()

@@ -117,6 +117,9 @@ impl Drop for StreamOwner {
     }
 }
 
+type InitialAuthSlot =
+    Arc<RwLock<Option<oneshot::Sender<std::result::Result<(), (bool, String)>>>>>;
+
 #[derive(Debug)]
 struct StreamClientInner {
     coordinator: RwLock<Arc<dyn crate::coordination::Coordinator>>,
@@ -148,7 +151,7 @@ struct StreamClientInner {
     /// polling `is_authenticated()` at 100 ms cadence, which used to
     /// race when the socket flipped Authenticated → Disconnected inside
     /// one tick.
-    initial_auth_tx: Arc<RwLock<Option<oneshot::Sender<()>>>>,
+    initial_auth_tx: InitialAuthSlot,
     /// Shutdown flag — set by `disconnect()` so the reconnect loop
     /// stops resurrecting the connection after the peer tears it down.
     shutting_down: Arc<AtomicBool>,
@@ -579,7 +582,7 @@ impl StreamClient {
 
         // Subscribe to the first-auth signal BEFORE spawning so the
         // loop can't complete auth before we're listening.
-        let (tx, rx) = oneshot::channel::<()>();
+        let (tx, rx) = oneshot::channel::<std::result::Result<(), (bool, String)>>();
         *self.inner.initial_auth_tx.write() = Some(tx);
 
         let inner = self.inner.clone();
@@ -595,13 +598,19 @@ impl StreamClient {
             inner: &self.inner,
             armed: true,
         };
-        // The loop either fires `tx` on successful auth or drops it on
+        // The loop either fires `tx` on successful auth or sends/drops it on
         // terminal failure — in both cases we unblock. Timeout guards
         // against network hangs that never produce either outcome.
         match tokio::time::timeout(Duration::from_secs(10), rx).await {
-            Ok(Ok(())) => {
+            Ok(Ok(Ok(()))) => {
                 cancellation.armed = false;
                 Ok(())
+            }
+            Ok(Ok(Err((true, message)))) => {
+                Err(Error::Stream(StreamError::AuthenticationFailed(message)))
+            }
+            Ok(Ok(Err((false, message)))) => {
+                Err(Error::Stream(StreamError::ConnectionFailed(message)))
             }
             Ok(Err(_)) => Err(Error::Stream(StreamError::AuthenticationFailed(
                 "connection loop exited before authenticating \
@@ -650,15 +659,10 @@ impl StreamClient {
         self.inner.message_tx.end(StreamEnd::Disconnected);
     }
 
-    /// Subscribe to `service` for the given keys.
-    ///
-    /// Uses the streamer `ADD` command (additive), matching the reference
-    /// client — `SUBS` would *replace* the service's entire key list
-    /// server-side, silently dropping earlier subscriptions while the
-    /// local tracker still believed they were active. Account activity,
-    /// which has one fixed key, uses `SUBS` as Schwab documents.
-    pub async fn subscribe(&self, service: StreamService, mut symbols: Vec<String>) -> Result<()> {
-        let _subscription = self.inner.subscription_lock.lock().await;
+    /// The keys sorted with duplicates removed, refused if there are none or
+    /// one is blank or holds a comma (the streamer's key separator). Keys
+    /// are otherwise passed as given: Schwab's keys are case-sensitive.
+    fn normalize_stream_keys(mut symbols: Vec<String>) -> Result<Vec<String>> {
         symbols.sort();
         symbols.dedup();
         if symbols.is_empty()
@@ -670,6 +674,19 @@ impl StreamClient {
                 "Subscription keys must be nonempty individual keys".into(),
             ));
         }
+        Ok(symbols)
+    }
+
+    /// Subscribe to `service` for the given keys.
+    ///
+    /// Uses the streamer `ADD` command (additive), matching the reference
+    /// client — `SUBS` would *replace* the service's entire key list
+    /// server-side, silently dropping earlier subscriptions while the
+    /// local tracker still believed they were active. Account activity,
+    /// which has one fixed key, uses `SUBS` as Schwab documents.
+    pub async fn subscribe(&self, service: StreamService, symbols: Vec<String>) -> Result<()> {
+        let _subscription = self.inner.subscription_lock.lock().await;
+        let symbols = Self::normalize_stream_keys(symbols)?;
         if !self.is_authenticated() {
             return Err(Error::Stream(StreamError::ConnectionFailed(
                 "Not authenticated".to_string(),
@@ -715,6 +732,7 @@ impl StreamClient {
 
     pub async fn unsubscribe(&self, service: StreamService, symbols: Vec<String>) -> Result<()> {
         let _subscription = self.inner.subscription_lock.lock().await;
+        let symbols = Self::normalize_stream_keys(symbols)?;
         if !self.is_authenticated() {
             return Err(Error::Stream(StreamError::ConnectionFailed(
                 "Not authenticated".to_string(),
@@ -852,9 +870,11 @@ fn record_stream_frame(msg: &StreamMessage) {
         StreamMessage::State(_) => {}
         StreamMessage::Data(data) => {
             for item in &data.data {
+                let service = StreamService::from_api_str(&item.service)
+                    .map_or_else(|| "_unknown".to_owned(), |s| s.as_str().to_owned());
                 metrics::counter!(
                     crate::metrics::STREAM_MESSAGES_TOTAL,
-                    "service" => item.service.clone(),
+                    "service" => service,
                     "kind" => "data",
                 )
                 .increment(item.content.len() as u64);
@@ -1022,7 +1042,13 @@ impl StreamClientInner {
                     // `connect()` should fail fast.
                     let never_authenticated = !self.authenticated_once.load(Ordering::SeqCst);
                     if never_authenticated {
-                        drop(self.initial_auth_tx.write().take());
+                        if let Some(tx) = self.initial_auth_tx.write().take() {
+                            let failure = match &denied {
+                                Some(message) => Err((true, message.clone())),
+                                None => Err((false, e.to_string())),
+                            };
+                            let _ = tx.send(failure);
+                        }
                         self.message_tx.end(match denied {
                             Some(message) => StreamEnd::LoginDenied { message },
                             None => StreamEnd::ConnectFailed {
@@ -1181,7 +1207,7 @@ impl StreamClientInner {
         // Fire the one-shot `connect()` is awaiting. This is take()-ed,
         // so reconnects after the first success are no-ops.
         if let Some(tx) = self.initial_auth_tx.write().take() {
-            let _ = tx.send(());
+            let _ = tx.send(Ok(()));
         }
 
         // Run the read loop and the heartbeat watchdog side by side.

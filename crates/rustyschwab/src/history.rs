@@ -321,6 +321,9 @@ impl HistoryStore {
                     let complete = (start < settled).then(|| (start, end.min(settled - 1)));
                     self.put_candles(&bounded, fetched.candles, complete)
                         .await?;
+                    if end >= gap_end || end == i64::MAX {
+                        break;
+                    }
                     start = end + 1;
                 }
             }
@@ -411,6 +414,39 @@ impl HistoryStore {
             // Stable, so one instant keeps each symbol's recording order.
             out.sort_by_key(|r| r.at_ms);
             Ok(out)
+        })
+        .await
+    }
+
+    /// Drop every cached candle and complete-span marker for `symbol` across all
+    /// bar sizes and session modes (e.g. after a stock split invalidates unadjusted
+    /// historical bars). Recorded stream payloads are untouched.
+    ///
+    /// `symbol` is matched as given, as the requests that cached it named
+    /// it. A load already in flight when this runs may store what it
+    /// fetched before the call: invalidate once such loads are done.
+    pub async fn invalidate(&self, symbol: &str) -> Result<()> {
+        let symbol = symbol.to_owned();
+        if symbol.trim().is_empty() || symbol.len() > 64 || symbol.contains('|') {
+            return Err(Error::InvalidParameter(
+                "history symbol must be 1 to 64 characters".into(),
+            ));
+        }
+        let lower = format!("{symbol}|");
+        let upper = format!("{symbol}}}");
+        self.run(move |c| {
+            let tx = write_transaction(c)?;
+            tx.execute(
+                "DELETE FROM candles WHERE series >= ?1 AND series < ?2",
+                params![lower, upper],
+            )
+            .map_err(sql)?;
+            tx.execute(
+                "DELETE FROM spans WHERE series >= ?1 AND series < ?2",
+                params![lower, upper],
+            )
+            .map_err(sql)?;
+            tx.commit().map_err(sql)
         })
         .await
     }
@@ -891,5 +927,35 @@ mod tests {
             new_york_midnight(OPEN).unwrap(),
             OPEN - (9 * 60 + 30) * MINUTE
         );
+    }
+
+    #[tokio::test]
+    async fn invalidate_drops_candles_and_spans_only_for_target_symbol() {
+        let (_dir, store) = store().await;
+        let aapl = HistoryRequest::new("AAPL", BarSize::MINUTE, OPEN, OPEN + 2 * MINUTE);
+        let msft = HistoryRequest::new("MSFT", BarSize::MINUTE, OPEN, OPEN + 2 * MINUTE);
+        store
+            .put_candles(
+                &aapl,
+                vec![candle(OPEN, 100.0)],
+                Some((OPEN, OPEN + MINUTE)),
+            )
+            .await
+            .unwrap();
+        store
+            .put_candles(
+                &msft,
+                vec![candle(OPEN, 200.0)],
+                Some((OPEN, OPEN + MINUTE)),
+            )
+            .await
+            .unwrap();
+        store.invalidate("AAPL").await.unwrap();
+        assert!(store.candles(&aapl).await.unwrap().is_empty());
+        assert_eq!(
+            store.missing(&aapl).await.unwrap(),
+            vec![(OPEN, OPEN + 2 * MINUTE)]
+        );
+        assert_eq!(store.candles(&msft).await.unwrap().len(), 1);
     }
 }

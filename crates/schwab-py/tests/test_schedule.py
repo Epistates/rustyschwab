@@ -584,3 +584,89 @@ def test_fixed_schedule_validates() -> None:
         schedule.FixedSchedule(time(9), time(9))
     with pytest.raises(ValueError, match="weekday"):
         schedule.FixedSchedule(on_days=(7,))
+
+
+async def test_periodic_and_session_edge_tasks_honor_calendar() -> None:
+    # Wednesday 2026-11-25 regular session is 09:30-16:00; Thursday is closed (Thanksgiving);
+    # Friday 2026-11-27 has an early close at 13:00.
+    harness = Harness("2026-11-25 09:00")
+    ticks: list[datetime] = []
+
+    def tick(_client: Any, _window: SessionWindow) -> None:
+        ticks.append(harness.clock())
+
+    runs = await asyncio.wait_for(
+        schedule.run_periodic_during_market_hours(
+            harness.client,
+            tick,
+            interval=timedelta(minutes=60),
+            after_open=timedelta(minutes=30),
+            before_close=timedelta(minutes=30),
+            clock=harness.clock,
+            sleep=harness.clock.sleep,
+            max_sessions=1,
+        ),
+        timeout=10,
+    )
+    assert runs == 6
+    assert ticks[0] == ny("2026-11-25 10:00")
+    assert ticks[-1] == ny("2026-11-25 15:00")
+
+    edge_harness = Harness("2026-11-27 09:00")
+    events: list[tuple[str, datetime]] = []
+
+    async def on_open(_c: Any, _w: SessionWindow) -> None:
+        events.append(("open", edge_harness.clock()))
+
+    async def on_close(_c: Any, _w: SessionWindow) -> None:
+        events.append(("close", edge_harness.clock()))
+
+    sessions = await asyncio.wait_for(
+        schedule.run_at_session_times(
+            edge_harness.client,
+            on_open=on_open,
+            on_close=on_close,
+            open_offset=timedelta(minutes=5),
+            close_offset=timedelta(minutes=-10),
+            clock=edge_harness.clock,
+            sleep=edge_harness.clock.sleep,
+            max_sessions=1,
+        ),
+        timeout=10,
+    )
+    assert sessions == 1
+    assert events == [
+        ("open", ny("2026-11-27 09:35")),
+        ("close", ny("2026-11-27 12:50")),
+    ]
+
+
+async def test_periodic_ticks_count_each_session_once_with_a_close_margin() -> None:
+    """With `before_close`, a session ends before the bell; the next one
+    counted is the next trading day, not the same session again."""
+    from rustyschwab.schedule import run_periodic_during_market_hours
+
+    now = [datetime(2026, 12, 14, 14, 0, tzinfo=timezone.utc)]
+
+    async def sleep(seconds: float) -> None:
+        now[0] += timedelta(seconds=seconds)
+
+    class Hours:
+        async def market_hours(self, _market: str, date: Any = None) -> dict[str, Any]:
+            return open_day(date.isoformat(), offset="-05:00")
+
+    days: set[Any] = set()
+
+    async def task(_client: Any, window: Any) -> None:
+        days.add(window.start.date())
+
+    await run_periodic_during_market_hours(
+        Hours(),
+        task,
+        interval=timedelta(minutes=1),
+        before_close=timedelta(minutes=10),
+        clock=lambda: now[0],
+        sleep=sleep,
+        max_sessions=2,
+    )
+    assert len(days) == 2

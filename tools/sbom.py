@@ -46,8 +46,14 @@ def shipped(metadata, root_name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=pathlib.Path)
-    parser.add_argument("--package", default="rustyschwab-mcp")
+    parser.add_argument(
+        "--package",
+        action="append",
+        dest="packages",
+        help="Workspace package whose shipped dependencies belong in the SBOM (repeatable; default rustyschwab-mcp).",
+    )
     args = parser.parse_args()
+    targets = args.packages or ["rustyschwab-mcp"]
 
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--format-version", "1", "--locked"], text=True))
@@ -55,7 +61,17 @@ def main():
     checksums = {(p["name"], p["version"]): p["checksum"]
                  for p in lock["package"] if "checksum" in p}
 
-    root, packages, ids, edges = shipped(metadata, args.package)
+    packages = {p["id"]: p for p in metadata["packages"]}
+    roots = []
+    ids = set()
+    edges = {}
+    for target in targets:
+        root, _, pkg_ids, pkg_edges = shipped(metadata, target)
+        roots.append(root)
+        ids |= pkg_ids
+        for src, dsts in pkg_edges.items():
+            edges[src] = sorted(set(edges.get(src, [])) | set(dsts))
+    primary_root = roots[0]
 
     def component(pkg, kind):
         entry = {"type": kind, "bom-ref": purl(pkg), "name": pkg["name"],
@@ -77,10 +93,15 @@ def main():
         "metadata": {
             "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "tools": {"components": [{"type": "application", "name": "tools/sbom.py"}]},
-            "component": component(packages[root], "application"),
+            "component": component(packages[primary_root], "application"),
         },
-        "components": [component(packages[i], "library")
-                       for i in sorted(ids - {root}, key=lambda i: purl(packages[i]))],
+        "components": [
+            component(
+                packages[i],
+                "application" if i in roots else "library",
+            )
+            for i in sorted(ids - {primary_root}, key=lambda i: purl(packages[i]))
+        ],
         "dependencies": [{"ref": purl(packages[i]),
                           "dependsOn": [purl(packages[d]) for d in edges[i]]}
                          for i in sorted(ids, key=lambda i: purl(packages[i]))],

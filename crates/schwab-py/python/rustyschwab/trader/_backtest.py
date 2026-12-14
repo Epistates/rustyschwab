@@ -67,6 +67,7 @@ class Simulation:
     market_collar_bps: Decimal | str | int = "500"
     regular_hours_only: bool = True
     max_working_orders: int = 1000
+    quote_max_age_ms: int | None = None
 
     def paper_config(
         self,
@@ -76,6 +77,9 @@ class Simulation:
         quote_max_age_ms: int,
         limits: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        effective_age = quote_max_age_ms if self.quote_max_age_ms is None else self.quote_max_age_ms
+        if effective_age <= 0:
+            raise ValueError("quote_max_age_ms must be positive")
         return {
             "model_version": "equity-bbo-v2",
             "clock": clock,
@@ -84,14 +88,14 @@ class Simulation:
                     "initial_cash": str(cash),
                     "limits": {
                         **_OPEN_LIMITS,
-                        "max_snapshot_age_ms": quote_max_age_ms,
+                        "max_snapshot_age_ms": effective_age,
                         **(limits or {}),
                     },
                 }
             },
             "execution_latency_ms": self.execution_latency_ms,
             "cancel_latency_ms": self.cancel_latency_ms,
-            "quote_max_age_ms": quote_max_age_ms,
+            "quote_max_age_ms": effective_age,
             "slippage_bps": _amount(self.slippage_bps),
             "market_collar_bps": _amount(self.market_collar_bps),
             "fee_per_share": _amount(self.fee_per_share),
@@ -120,11 +124,11 @@ def regular_hours(at_ms: int) -> bool:
     return 9 * 60 + 30 <= moment.hour * 60 + moment.minute < 16 * 60
 
 
+from .._time import epoch_ms as _shared_epoch_ms
+
+
 def epoch_ms(value: datetime | int | float) -> int:
-    if isinstance(value, datetime):
-        moment = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-        return int(moment.timestamp() * 1000)
-    return int(value)
+    return _shared_epoch_ms(value)
 
 
 @dataclass
@@ -255,6 +259,18 @@ def book_event(symbol: str, at_ms: int, content: Mapping[str, Any]) -> Book:
     }
 
 
+def _candle_ms(frequency_type: str, frequency: int) -> int:
+    if frequency_type == "minute":
+        return frequency * 60_000
+    if frequency_type == "daily":
+        return 86_400_000
+    if frequency_type == "weekly":
+        return 7 * 86_400_000
+    if frequency_type == "monthly":
+        return 30 * 86_400_000
+    raise ValueError(f"unsupported frequency_type {frequency_type!r}")
+
+
 async def run_backtest(
     strategy: Strategy,
     symbols: tuple[str, ...],
@@ -263,7 +279,9 @@ async def run_backtest(
     store: HistoryStore,
     start_ms: int,
     end_ms: int,
-    minutes: int,
+    minutes: int = 1,
+    frequency_type: str = "minute",
+    frequency: int | None = None,
     cash: Decimal,
     simulation: Simulation,
     level1: bool,
@@ -272,16 +290,26 @@ async def run_backtest(
     limits: Mapping[str, Any] | None,
     max_candles: int | None,
 ) -> RunResult:
-    candle_ms = minutes * 60_000
+    freq = minutes if frequency is None else frequency
+    candle_ms = _candle_ms(frequency_type, freq)
     histories = []
     for symbol in symbols:
         if client is not None:
             history = await store.load(
-                client, symbol, start_ms, end_ms, frequency_type="minute", frequency=minutes
+                client,
+                symbol,
+                start_ms,
+                end_ms,
+                frequency_type=frequency_type,
+                frequency=freq,
             )
         else:
             candles = await store.candles(
-                symbol, start_ms, end_ms, frequency_type="minute", frequency=minutes
+                symbol,
+                start_ms,
+                end_ms,
+                frequency_type=frequency_type,
+                frequency=freq,
             )
             history = {"symbol": symbol, "empty": not candles, "candles": candles}
         histories.append(history)
@@ -302,7 +330,7 @@ async def run_backtest(
     if not bars:
         where = "Schwab returned" if client is not None else "the cache holds"
         raise ValueError(
-            f"{where} no {minutes}-minute candles for {', '.join(symbols)} in the window"
+            f"{where} no {freq}-{frequency_type} candles for {', '.join(symbols)} in the window"
         )
 
     events = synthesize_quotes(histories, simulation.quote_model(candle_ms))
@@ -327,7 +355,7 @@ async def run_backtest(
             ),
         )
         tc = Context("backtest", symbols, cash, max_candles=max_candles)
-        venue = PaperVenue(broker, ACCOUNT)
+        venue = PaperVenue(broker, ACCOUNT, carry_day_orders=(frequency_type != "minute"))
         runner = Runner(strategy, tc, venue)
         await runner.start(send=False)
 

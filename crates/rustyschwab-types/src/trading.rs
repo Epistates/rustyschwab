@@ -354,6 +354,26 @@ pub enum OrderStatus {
 }
 
 impl OrderStatus {
+    /// Canonical Schwab API names for statuses where an order may still change
+    /// or fill (`is_working() == true`). Excludes `UNKNOWN`.
+    pub const OPEN_API_NAMES: &'static [&'static str] = &[
+        "AWAITING_PARENT_ORDER",
+        "AWAITING_CONDITION",
+        "AWAITING_STOP_CONDITION",
+        "AWAITING_MANUAL_REVIEW",
+        "ACCEPTED",
+        "AWAITING_UR_OUT",
+        "PENDING_ACTIVATION",
+        "QUEUED",
+        "WORKING",
+        "PENDING_CANCEL",
+        "PENDING_REPLACE",
+        "NEW",
+        "AWAITING_RELEASE_TIME",
+        "PENDING_ACKNOWLEDGEMENT",
+        "PENDING_RECALL",
+    ];
+
     /// Schwab will not change the order again: it filled, was canceled,
     /// rejected, expired or replaced. Every other status, including one
     /// this crate does not know, may still fill.
@@ -362,6 +382,13 @@ impl OrderStatus {
             self,
             Self::Filled | Self::Canceled | Self::Rejected | Self::Expired | Self::Replaced
         )
+    }
+
+    /// Known statuses where the order is still active at Schwab. Excludes
+    /// [`Self::Unknown`] so unrecognized values do not masquerade as known
+    /// working orders; use [`Self::is_terminal`] for fail-closed ambiguity checks.
+    pub const fn is_working(self) -> bool {
+        !self.is_terminal() && !matches!(self, Self::Unknown)
     }
 }
 

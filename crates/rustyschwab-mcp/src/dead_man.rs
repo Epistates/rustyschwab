@@ -88,20 +88,26 @@ pub struct DeadManStatus {
     pub seconds_left: u64,
 }
 
-/// What the watcher observes: when the principal last acted, how many of
-/// its calls are running, and whether this beacon has been superseded.
+/// What the watcher observes: when the principal last acted and how many of
+/// its calls are running. Shared across policy reloads so an in-flight call
+/// started before a reload keeps guarding against premature firing.
 #[derive(Debug, Clone, Copy)]
 struct Pulse {
     at: Instant,
     in_flight: u32,
-    retired: bool,
+}
+
+#[derive(Debug)]
+struct SharedPulse {
+    pulse: watch::Sender<Pulse>,
 }
 
 /// A principal's liveness, shared by every clone of its server.
 #[derive(Debug)]
 pub struct Beacon {
     window: Duration,
-    pulse: watch::Sender<Pulse>,
+    shared: Arc<SharedPulse>,
+    retired: watch::Sender<bool>,
     /// The principal's heartbeat file, shared with the other processes that
     /// serve it; see [`heartbeat_path`].
     heartbeat: std::path::PathBuf,
@@ -116,7 +122,7 @@ impl Beacon {
     /// Note that the principal is calling a tool, until the guard drops;
     /// the principal's clock restarts then.
     pub fn call(self: &Arc<Self>) -> Call {
-        self.pulse.send_modify(|pulse| {
+        self.shared.pulse.send_modify(|pulse| {
             pulse.at = Instant::now();
             pulse.in_flight += 1;
         });
@@ -175,7 +181,7 @@ impl Beacon {
 
     /// The window and what is left of it.
     pub fn status(&self) -> DeadManStatus {
-        let pulse = *self.pulse.borrow();
+        let pulse = *self.shared.pulse.borrow();
         DeadManStatus {
             window_secs: self.window.as_secs(),
             seconds_left: self
@@ -188,7 +194,7 @@ impl Beacon {
 
     /// Stop this beacon's watcher: a newer one has taken over.
     pub(crate) fn retire(&self) {
-        self.pulse.send_modify(|pulse| pulse.retired = true);
+        let _ = self.retired.send(true);
     }
 }
 
@@ -198,7 +204,7 @@ pub struct Call(Arc<Beacon>);
 
 impl Drop for Call {
     fn drop(&mut self) {
-        self.0.pulse.send_modify(|pulse| {
+        self.0.shared.pulse.send_modify(|pulse| {
             pulse.at = Instant::now();
             pulse.in_flight = pulse.in_flight.saturating_sub(1);
         });
@@ -261,26 +267,32 @@ impl Liveness {
             previous.retire();
         }
         let window = window?;
-        let at = previous.map_or_else(Instant::now, |previous| previous.pulse.borrow().at);
-        let (pulse, watching) = watch::channel(Pulse {
-            at,
-            in_flight: 0,
-            retired: false,
+        let shared = previous.map(|prev| prev.shared.clone()).unwrap_or_else(|| {
+            let (pulse, _) = watch::channel(Pulse {
+                at: Instant::now(),
+                in_flight: 0,
+            });
+            Arc::new(SharedPulse { pulse })
         });
+        let (retired, retired_rx) = watch::channel(false);
         let (fired, firings) = watch::channel(0);
         let heartbeat = heartbeat_path(&reaper.audit);
         let beacon = Arc::new(Beacon {
             window,
-            pulse,
+            shared: shared.clone(),
+            retired,
             heartbeat: heartbeat.clone(),
             touched: Mutex::new(None),
             firings,
         });
         beacon.touch();
         beacons.insert(reaper.principal.name.clone(), Arc::downgrade(&beacon));
+        let watching = shared.pulse.subscribe();
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn(watch_silence(watching, window, reaper, heartbeat, fired));
+                runtime.spawn(watch_silence(
+                    watching, retired_rx, window, reaper, heartbeat, fired,
+                ));
             }
             Err(_) => tracing::error!(
                 principal = %reaper.principal.name,
@@ -295,20 +307,22 @@ impl Liveness {
 /// is retired or dropped. Each firing is counted in `fired`.
 async fn watch_silence(
     mut pulse: watch::Receiver<Pulse>,
+    mut retired: watch::Receiver<bool>,
     window: Duration,
     reaper: Reaper,
     heartbeat: std::path::PathBuf,
     fired: watch::Sender<u64>,
 ) {
     loop {
-        let seen = *pulse.borrow_and_update();
-        if seen.retired {
+        if *retired.borrow_and_update() {
             return;
         }
+        let seen = *pulse.borrow_and_update();
         // With calls in flight the principal is not silent: only the end of
         // one can move the deadline.
         let expired = if seen.in_flight == 0 {
             tokio::select! {
+                _ = retired.changed() => return,
                 changed = pulse.changed() => {
                     if changed.is_err() {
                         return;
@@ -318,19 +332,25 @@ async fn watch_silence(
                 () = tokio::time::sleep_until(seen.at + window) => true,
             }
         } else {
-            if pulse.changed().await.is_err() {
-                return;
+            tokio::select! {
+                _ = retired.changed() => return,
+                changed = pulse.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
             }
             false
         };
         // A call that landed as the window ran out is not silence.
-        if !expired || pulse.has_changed().unwrap_or(true) {
+        if !expired || *retired.borrow() || pulse.has_changed().unwrap_or(true) {
             continue;
         }
         // Nor is a call through another process serving the principal:
         // wait out the window from that one instead.
         if let Some(left) = heard_within(&heartbeat, window) {
             tokio::select! {
+                _ = retired.changed() => return,
                 changed = pulse.changed() => {
                     if changed.is_err() {
                         return;
@@ -340,14 +360,22 @@ async fn watch_silence(
             }
             continue;
         }
-        let acted = cancel_in_silence(&mut pulse, &reaper, window).await;
+        let acted = tokio::select! {
+            _ = retired.changed() => return,
+            acted = cancel_in_silence(&mut pulse, &reaper, window) => acted,
+        };
         fired.send_modify(|count| *count += 1);
         if acted {
             continue;
         }
         // Fired: quiet until the principal next acts.
-        if pulse.changed().await.is_err() {
-            return;
+        tokio::select! {
+            _ = retired.changed() => return,
+            changed = pulse.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -441,11 +469,11 @@ fn working(orders: Vec<Order>, placed: &Placed) -> Vec<String> {
                 .tag
                 .as_ref()
                 .is_some_and(|tag| placed.tags.contains(tag));
-        if owned && order.status.is_none_or(|status| !status.is_terminal()) {
-            if order.status != Some(OrderStatus::PendingCancel)
-                && let Some(id) = order.order_id
-                && !found.contains(&id)
-            {
+        if owned
+            && order.status.is_none_or(|status| !status.is_terminal())
+            && let Some(id) = order.order_id
+        {
+            if order.status != Some(OrderStatus::PendingCancel) && !found.contains(&id) {
                 found.push(id);
             }
             return;
@@ -764,8 +792,13 @@ mod tests {
                 json!({"orderId": "10", "status": "WORKING", "childOrderStrategies": [
                 {"orderId": "11", "status": "WORKING"}]}),
             ),
+            order(
+                json!({"tag": "mine", "orderStrategyType": "OCO", "childOrderStrategies": [
+                {"orderId": "12", "status": "WORKING"},
+                {"orderId": "13", "status": "PENDING_CANCEL"}]}),
+            ),
         ];
-        assert_eq!(working(orders, &placed), ["1", "6", "8"]);
+        assert_eq!(working(orders, &placed), ["1", "6", "8", "12"]);
     }
 
     /// The status reports the window and what is left of it.
@@ -777,11 +810,11 @@ mod tests {
             let (pulse, _) = watch::channel(Pulse {
                 at: Instant::now() - Duration::from_secs(silent),
                 in_flight: 0,
-                retired: false,
             });
             Arc::new(Beacon {
                 window: Duration::from_secs(60),
-                pulse,
+                shared: Arc::new(SharedPulse { pulse }),
+                retired: watch::channel(false).0,
                 heartbeat: heartbeat.clone(),
                 touched: Mutex::new(None),
                 firings: watch::channel(0).1,
@@ -802,5 +835,43 @@ mod tests {
         // The call was heard by every process sharing the heartbeat.
         assert!(heard_within(&heartbeat, Duration::from_secs(60)).is_some());
         assert!(heard_within(&heartbeat, Duration::ZERO).is_none());
+    }
+
+    /// Retiring one beacon for a policy reload while a call is in flight
+    /// preserves the active call count in the replacement watcher.
+    #[tokio::test]
+    async fn in_flight_call_state_survives_liveness_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let dummy = rustyschwab::SchwabClient::new(
+            rustyschwab::config::ConfigBuilder::new()
+                .oauth(rustyschwab::OAuthConfig {
+                    app_key: "x".repeat(32),
+                    app_secret: "y".repeat(16),
+                    tokens_file: dir.path().join("tokens.json"),
+                    ..rustyschwab::OAuthConfig::default()
+                })
+                .streaming(None)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        let audit = OrderJournal::new(dir.path().join("audit.json"));
+        let reaper = Reaper {
+            principal: Arc::new(crate::policy::tests::policy()),
+            audit,
+            backend: Backend::Live(Arc::new(dummy)),
+        };
+        let liveness = Liveness::default();
+        let first = liveness
+            .arm(reaper.clone(), Some(Duration::from_secs(30)))
+            .unwrap();
+        let in_flight = first.call();
+        assert_eq!(first.shared.pulse.borrow().in_flight, 1);
+
+        let second = liveness.arm(reaper, Some(Duration::from_secs(45))).unwrap();
+        assert!(*first.retired.borrow());
+        assert_eq!(second.shared.pulse.borrow().in_flight, 1);
+        drop(in_flight);
+        assert_eq!(second.shared.pulse.borrow().in_flight, 0);
     }
 }

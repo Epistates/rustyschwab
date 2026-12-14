@@ -275,7 +275,7 @@ class Client:
         self._native = native
         self.timeout = timeout
         self.call_on_auth = call_on_auth
-        self._auth_lock = threading.Lock()
+        self._auth_lock = threading.RLock()
         self._auth_generation = 0
         self._streams: weakref.WeakSet[Stream] = weakref.WeakSet()
         self._schedules: weakref.WeakSet[Schedule] = weakref.WeakSet()
@@ -311,10 +311,11 @@ class Client:
         URL. Returns ``False`` if the hook gave none.
         """
         hook = call_on_auth if call_on_auth is not None else self.call_on_auth
-        done = _auth.authorize(self, hook)
-        if done:
-            self._auth_generation += 1
-        return done
+        with self._auth_lock:
+            done = _auth.authorize(self, hook)
+            if done:
+                self._auth_generation += 1
+            return done
 
     def close(self) -> None:
         """Stop the streams and schedules opened through this client. Idempotent."""
@@ -548,6 +549,64 @@ class Client:
 
         return self._launch(start_stream, receiver, on_error, main)
 
+    def run_periodic_during_market_hours(
+        self,
+        task: Callable[[Client, _schedule.SessionWindow], Any],
+        *,
+        interval: timedelta | float = timedelta(minutes=1),
+        market: str = "equity",
+        sessions: str | Iterable[str] = ("regularMarket",),
+        product: str | None = None,
+        after_open: timedelta = timedelta(0),
+        before_close: timedelta = timedelta(0),
+        tz: str | tzinfo = "America/New_York",
+        on_error: OnError = "log",
+        max_runs: int | None = None,
+        max_sessions: int | None = None,
+        lookahead_days: int = 10,
+        retry_initial: float = 5.0,
+        retry_max: float = 300.0,
+    ) -> Schedule:
+        """Invoke ``task(client, window)`` periodically during market sessions in the background."""
+        _require_plain_function(task)
+        check_on_error(on_error)
+        executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="rustyschwab-task"
+        )
+
+        async def run_task(_native: Any, window: _schedule.SessionWindow) -> None:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(executor, task, self, window)
+
+        async def main() -> int:
+            return await _schedule.run_periodic_during_market_hours(
+                self._native,
+                run_task,
+                interval=interval,
+                market=market,
+                sessions=sessions,
+                product=product,
+                after_open=after_open,
+                before_close=before_close,
+                tz=tz,
+                on_error=on_error,
+                max_runs=max_runs,
+                max_sessions=max_sessions,
+                lookahead_days=lookahead_days,
+                retry_initial=retry_initial,
+                retry_max=retry_max,
+            )
+
+        def finished(fut: asyncio.Task[int]) -> None:
+            executor.shutdown(wait=False, cancel_futures=True)
+            if not fut.cancelled() and fut.exception() is not None:
+                _log.error("the periodic market schedule stopped", exc_info=fut.exception())
+
+        runner = _runner()
+        schedule = Schedule(runner, runner.spawn(main(), finished))
+        self._schedules.add(schedule)
+        return schedule
+
     def run_during_hours(
         self,
         start_stream: Subscriptions | Callable[[Client], Stream],
@@ -766,7 +825,8 @@ class Stream:
     @property
     def error(self) -> BaseException | None:
         """The receiver exception that stopped a ``start(on_error="raise")`` thread."""
-        return self._error
+        with self._lock:
+            return self._error
 
     def start(
         self,
@@ -788,13 +848,14 @@ class Stream:
         """
         _require_plain_function(receiver)
         check_on_error(on_error)
-        if self._closed:
-            raise RuntimeError("the stream is closed")
         with self._lock:
+            if self._closed:
+                raise RuntimeError("the stream is closed")
             if self.running:
                 raise RuntimeError("the stream is already started")
             self._stop_requested.clear()
             self._error = None
+            self._error_reported = False
             self._thread = threading.Thread(
                 target=self._pump,
                 args=(receiver, kwargs, on_error),
@@ -826,21 +887,34 @@ class Stream:
 
     def _fail(self, error: Exception, what: str) -> None:
         _log.error("%s; stopping the stream thread", what, exc_info=error)
-        self._error = error
+        with self._lock:
+            self._error = error
+
+    def _join(self, timeout: float | None = None, *, clear_error: bool) -> None:
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout)
+        self._raise_error(clear=clear_error)
 
     def join(self, timeout: float | None = None) -> None:
         """Wait for the :meth:`start` thread to end (``timeout`` seconds at most).
 
         Re-raises the receiver exception of a ``start(on_error="raise")`` stream
-        once.
+        once while keeping :attr:`error` readable until :meth:`stop`.
         """
-        thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout)
-        self._raise_error()
+        self._join(timeout, clear_error=False)
 
-    def _raise_error(self) -> None:
-        error, self._error = self._error, None
+    def _raise_error(self, *, clear: bool = False) -> None:
+        with self._lock:
+            error = self._error
+            reported = getattr(self, "_error_reported", False)
+            if error is not None and not reported:
+                self._error_reported = True
+            else:
+                error = None
+            if clear:
+                self._error = None
+                self._error_reported = False
         if error is not None:
             raise error
 
@@ -851,14 +925,14 @@ class Stream:
         be called again; messages that arrive meanwhile queue up to the SDK's
         limit, and any lost beyond it are counted in ``lost_messages``. Use
         :meth:`close` to disconnect. Raises the receiver exception once if the
-        thread was stopped by ``on_error="raise"``.
+        thread was stopped by ``on_error="raise"``, and clears :attr:`error`.
         """
         self._stop_requested.set()
         with self._lock:
             pending = self._pending
         if pending is not None:
             pending.cancel()
-        self.join(timeout)
+        self._join(timeout, clear_error=True)
 
     def close(self) -> None:
         """Stop the thread and log out and disconnect. Idempotent.
@@ -869,8 +943,11 @@ class Stream:
         try:
             self.stop()
         finally:
-            if not self._closed:
-                self._closed = True
+            with self._lock:
+                should_close = not self._closed
+                if should_close:
+                    self._closed = True
+            if should_close:
                 _runner().run(self._native.close())
 
     def _shutdown(self, timeout: float | None) -> None:
@@ -881,8 +958,11 @@ class Stream:
             if pending is not None:
                 pending.cancel()
             self._thread.join(timeout)
-        if not self._closed:
-            self._closed = True
+        with self._lock:
+            should_close = not self._closed
+            if should_close:
+                self._closed = True
+        if should_close:
             _runner().run(self._native.close(), timeout)
 
     def __enter__(self: _StreamT) -> _StreamT:
@@ -958,9 +1038,10 @@ class Schedule:
             self._finished.set()
         elif not self._finished.is_set():
             self._runner.cancel(self._task)
-        # The task closes its stream as it unwinds, and reports last.
-        self._finished.wait(timeout)
-        if self._finished.is_set():
+        # The task closes its stream as it unwinds, and reports last. A
+        # schedule still unwinding after `timeout` is left to finish:
+        # `stop` waits at most that long and does not raise for it.
+        if self._finished.wait(timeout):
             self.join(0)
 
     def _shutdown(self, timeout: float | None) -> None:

@@ -102,16 +102,30 @@ impl RequestBudget {
         Ok(budget)
     }
     /// Wait for the in-process budget, then for the durable quota the
-    /// coordinator shares with every other process on this credential. Both
-    /// count the attempt only once it is admitted.
+    /// coordinator shares with every other process on this credential.
+    ///
+    /// The in-process slot is reserved before the coordinator is asked, so
+    /// only callers holding one take from the shared quota: callers racing
+    /// for the last slot do not each spend a durable slot for one request.
+    /// The reservation is given back if the coordinator says to wait, fails,
+    /// or the call is dropped.
     pub async fn admit(&self, coordinator: &dyn Coordinator, priority: Priority) -> Result<()> {
-        self.acquire(priority).await;
         let (rps, burst) = self.configuration;
         loop {
+            self.wait_for_window(priority).await;
+            let Some(at) = self.try_record(priority) else {
+                continue;
+            };
+            let reservation = Reservation {
+                budget: self,
+                at: Some(at),
+            };
             let wait = coordinator.quota(&self.key, rps, burst).await?;
             if wait.is_zero() {
+                reservation.keep();
                 return Ok(());
             }
+            drop(reservation);
             tokio::time::sleep(wait).await;
         }
     }
@@ -125,7 +139,7 @@ impl RequestBudget {
             remaining: self.per_minute.saturating_sub(recent.len()),
         }
     }
-    async fn acquire(&self, priority: Priority) {
+    async fn wait_for_window(&self, priority: Priority) {
         let ceiling = priority.ceiling(self.per_minute);
         loop {
             let wake = {
@@ -144,17 +158,56 @@ impl RequestBudget {
                 Some(wake) => tokio::time::sleep_until(wake).await,
                 None => {
                     self.limiter.until_ready().await;
-                    let now = Instant::now();
-                    let mut recent = self.recent.lock();
-                    prune(&mut recent, now);
-                    // Re-checked: others may have been admitted while this
-                    // one waited on the per-second limiter.
-                    if recent.len() < ceiling {
-                        recent.push_back(now);
-                        return;
-                    }
+                    return;
                 }
             }
+        }
+    }
+    /// Record an admission now if this priority's ceiling allows one, and
+    /// return when it was recorded.
+    fn try_record(&self, priority: Priority) -> Option<Instant> {
+        let ceiling = priority.ceiling(self.per_minute);
+        let now = Instant::now();
+        let mut recent = self.recent.lock();
+        prune(&mut recent, now);
+        (recent.len() < ceiling).then(|| {
+            recent.push_back(now);
+            now
+        })
+    }
+    /// Give back an admission recorded at `at` that was not used.
+    fn unrecord(&self, at: Instant) {
+        let mut recent = self.recent.lock();
+        if let Some(index) = recent.iter().rposition(|&t| t == at) {
+            recent.remove(index);
+        }
+    }
+    #[cfg(test)]
+    async fn acquire(&self, priority: Priority) {
+        loop {
+            self.wait_for_window(priority).await;
+            if self.try_record(priority).is_some() {
+                return;
+            }
+        }
+    }
+}
+
+/// An in-process admission held while the coordinator is asked; given
+/// back on drop unless kept.
+struct Reservation<'a> {
+    budget: &'a RequestBudget,
+    at: Option<Instant>,
+}
+impl Reservation<'_> {
+    fn keep(mut self) {
+        self.at = None;
+    }
+}
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if let Some(at) = self.at.take() {
+            self.budget.unrecord(at);
         }
     }
 }
@@ -204,6 +257,68 @@ mod tests {
             ..config
         };
         assert!(RequestBudget::shared(key, &changed).is_err());
+    }
+
+    /// A coordinator that grants every quota request and counts them.
+    #[derive(Debug, Default)]
+    struct Counting(std::sync::atomic::AtomicUsize);
+    #[async_trait::async_trait]
+    impl crate::coordination::Coordinator for Counting {
+        async fn quota(&self, _: &str, _: u32, _: u32) -> Result<Duration> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Duration::ZERO)
+        }
+        async fn acquire(
+            &self,
+            _: &str,
+            _: &str,
+            _: Duration,
+        ) -> Result<crate::coordination::Lease> {
+            unreachable!()
+        }
+        async fn renew(
+            &self,
+            _: &crate::coordination::Lease,
+            _: Duration,
+        ) -> Result<crate::coordination::Lease> {
+            unreachable!()
+        }
+        async fn release(&self, _: &crate::coordination::Lease) -> Result<()> {
+            unreachable!()
+        }
+        async fn valid(&self, _: &crate::coordination::Lease) -> Result<bool> {
+            unreachable!()
+        }
+    }
+
+    /// Callers racing for the last slot of the minute take one durable
+    /// slot between them: the shared quota is spent only for an admission.
+    #[tokio::test]
+    async fn racing_callers_spend_one_durable_slot_per_admission() {
+        let config = RateLimitConfig {
+            requests_per_second: 1,
+            burst_size: 100,
+            ..Default::default()
+        };
+        let budget = RequestBudget::shared(uuid::Uuid::new_v4().to_string(), &config).unwrap();
+        for _ in 0..59 {
+            budget.acquire(Priority::Critical).await;
+        }
+        let coordinator = Counting::default();
+        let racers = (0..8).map(|_| {
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                budget.admit(&coordinator, Priority::Critical),
+            )
+        });
+        let admitted = futures_util::future::join_all(racers)
+            .await
+            .into_iter()
+            .filter(|r| matches!(r, Ok(Ok(()))))
+            .count();
+        assert_eq!(admitted, 1);
+        assert_eq!(coordinator.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(budget.usage().used_last_minute, 60);
     }
 
     /// Reads stop at their share of the minute; reconciliation and then

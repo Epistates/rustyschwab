@@ -286,3 +286,207 @@ async fn a_principals_verified_option_multiplier_and_accounts_apply() {
     let refused = call(&ungranted, "get_performance", json!({"account_hash": "A"})).await;
     assert_eq!(refused["error"]["code"], "not_permitted", "{refused}");
 }
+
+#[tokio::test]
+async fn performance_with_include_fees_reads_live_transaction_fees() {
+    let rest = MockServer::start().await;
+    Mock::given(path("/trader/v1/accounts/A/orders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            filled(
+                1,
+                "2026-01-05T14:00:00+0000",
+                leg("BUY", 10, "EQUITY", "ABC"),
+                10,
+                10.0
+            ),
+            filled(
+                2,
+                "2026-01-06T14:00:00+0000",
+                leg("SELL", 10, "EQUITY", "ABC"),
+                10,
+                12.0
+            ),
+        ])))
+        .mount(&rest)
+        .await;
+    Mock::given(path("/trader/v1/accounts/A"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"securitiesAccount": {
+                "accountNumber": "123456789", "type": "MARGIN",
+                "currentBalances": {"liquidationValue": 1020.0}
+            }})),
+        )
+        .mount(&rest)
+        .await;
+    Mock::given(path("/trader/v1/accounts/A/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "activityId": 11, "orderId": "1", "type": "TRADE",
+                "transferItems": [
+                    {"cost": -0.65, "feeType": "COMMISSION"},
+                    {"cost": -100.0, "amount": 10.0, "price": 10.0}
+                ]
+            },
+            {
+                "activityId": 12, "orderId": "2", "type": "TRADE",
+                "transferItems": [
+                    {"cost": -0.35, "feeType": "TAF_FEE"},
+                    {"cost": 120.0, "amount": -10.0, "price": 12.0}
+                ]
+            }
+        ])))
+        .mount(&rest)
+        .await;
+    let (server, _dir) = mocked_server(&rest).await;
+
+    let report = call(
+        &server,
+        "get_performance",
+        json!({"account_hash": "A", "include_fees": true}),
+    )
+    .await;
+    let data = &report["data"];
+    assert_eq!(data["feesIncluded"], true, "{report}");
+    assert_eq!(money(&data["fees"]), d("1"));
+    assert_eq!(money(&data["realizedPnl"]), d("20"));
+    assert_eq!(money(&data["netPnl"]), d("19"));
+}
+
+/// Matches a transactions read whose `endDate` reaches `at`.
+struct EndsNoEarlierThan(chrono::DateTime<chrono::Utc>);
+
+impl wiremock::Match for EndsNoEarlierThan {
+    fn matches(&self, request: &wiremock::Request) -> bool {
+        request
+            .url
+            .query_pairs()
+            .find(|(name, _)| name == "endDate")
+            .and_then(|(_, value)| chrono::DateTime::parse_from_rfc3339(&value).ok())
+            .is_some_and(|end| end >= self.0)
+    }
+}
+
+fn schwab_time(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.format("%Y-%m-%dT%H:%M:%S+0000").to_string()
+}
+
+/// An order entered in the window but filled after `until` is charged its
+/// fee: the transaction read reaches the last fill.
+#[tokio::test]
+async fn include_fees_reads_transactions_through_the_last_fill() {
+    let now = chrono::Utc::now();
+    let entered = now - chrono::Duration::hours(30);
+    let until = now - chrono::Duration::hours(26);
+    let filled_at = now - chrono::Duration::hours(2);
+    let rest = MockServer::start().await;
+    let late = json!({
+        "orderId": 1, "status": "FILLED", "enteredTime": schwab_time(entered),
+        "orderLegCollection": [leg("BUY", 10, "EQUITY", "ABC")],
+        "orderActivityCollection": [
+            {"activityType": "EXECUTION", "executionType": "FILL", "quantity": 10,
+             "executionLegs": [{"legId": 1, "quantity": 10, "price": 10.0,
+                                "time": schwab_time(filled_at)}]}
+        ]
+    });
+    Mock::given(path("/trader/v1/accounts/A/orders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([late])))
+        .mount(&rest)
+        .await;
+    Mock::given(path("/trader/v1/accounts/A"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"securitiesAccount": {
+                "accountNumber": "123456789", "type": "MARGIN",
+                "positions": [{"longQuantity": 10.0,
+                               "instrument": {"assetType": "EQUITY", "symbol": "ABC"}}],
+                "currentBalances": {"liquidationValue": 1000.0}
+            }})),
+        )
+        .mount(&rest)
+        .await;
+    Mock::given(path("/trader/v1/accounts/A/transactions"))
+        .and(EndsNoEarlierThan(filled_at))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"activityId": 11, "orderId": "1", "type": "TRADE",
+             "transferItems": [{"cost": -0.65, "feeType": "COMMISSION"}]}
+        ])))
+        .with_priority(1)
+        .mount(&rest)
+        .await;
+    Mock::given(path("/trader/v1/accounts/A/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .with_priority(2)
+        .mount(&rest)
+        .await;
+    let (server, _dir) = mocked_server(&rest).await;
+
+    let report = call(
+        &server,
+        "get_performance",
+        json!({
+            "account_hash": "A",
+            "since": (now - chrono::Duration::days(3)).to_rfc3339(),
+            "until": until.to_rfc3339(),
+            "include_fees": true
+        }),
+    )
+    .await;
+    assert_eq!(report["data"]["feesIncluded"], true, "{report}");
+    assert_eq!(money(&report["data"]["fees"]), d("0.65"), "{report}");
+}
+
+/// A symbols filter that keeps one leg of a two-leg order charges that leg
+/// its share of the order's fee, and a fee credit reduces the fee instead
+/// of adding to it.
+#[tokio::test]
+async fn include_fees_apportions_a_filtered_orders_fee_and_nets_credits() {
+    let rest = MockServer::start().await;
+    let at = "2026-01-05T14:00:00+0000";
+    Mock::given(path("/trader/v1/accounts/A/orders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"orderId": 1, "status": "FILLED", "enteredTime": at,
+             "orderLegCollection": [
+                {"legId": 1, "instruction": "BUY", "quantity": 10,
+                 "instrument": {"assetType": "EQUITY", "symbol": "ABC"}},
+                {"legId": 2, "instruction": "BUY", "quantity": 30,
+                 "instrument": {"assetType": "EQUITY", "symbol": "XYZ"}}],
+             "orderActivityCollection": [
+                {"activityType": "EXECUTION", "executionType": "FILL",
+                 "executionLegs": [
+                    {"legId": 1, "quantity": 10, "price": 10.0, "time": at},
+                    {"legId": 2, "quantity": 30, "price": 10.0, "time": at}]}]},
+            filled(2, at, leg("BUY", 5, "EQUITY", "ABC"), 5, 10.0)
+        ])))
+        .mount(&rest)
+        .await;
+    Mock::given(path("/trader/v1/accounts/A"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"securitiesAccount": {
+                "accountNumber": "123456789", "type": "MARGIN",
+                "currentBalances": {"liquidationValue": 1000.0}
+            }})),
+        )
+        .mount(&rest)
+        .await;
+    Mock::given(path("/trader/v1/accounts/A/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"activityId": 11, "orderId": "1", "type": "TRADE",
+             "transferItems": [{"cost": -2.0, "feeType": "COMMISSION"}]},
+            {"activityId": 12, "orderId": "2", "type": "TRADE",
+             "transferItems": [
+                {"cost": -0.5, "feeType": "COMMISSION"},
+                {"cost": 0.2, "feeType": "COMMISSION"}]}
+        ])))
+        .mount(&rest)
+        .await;
+    let (server, _dir) = mocked_server(&rest).await;
+
+    let report = call(
+        &server,
+        "get_performance",
+        json!({"account_hash": "A", "symbols": ["ABC"], "include_fees": true}),
+    )
+    .await;
+    // Order 1: ABC is a quarter of its notional, so 0.50 of its 2.00;
+    // order 2: 0.50 charged less 0.20 credited.
+    assert_eq!(money(&report["data"]["fees"]), d("0.8"), "{report}");
+}

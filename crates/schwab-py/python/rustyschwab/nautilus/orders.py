@@ -11,10 +11,10 @@ stops, parse to ``None`` and are left out of reports.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -29,6 +29,9 @@ from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId
 from nautilus_trader.model.instruments import Equity, Instrument, OptionContract
 from nautilus_trader.model.orders import Order
 
+from .. import _native
+from .._time import time_to_ns
+from ..errors import ValidationError
 from .symbols import instrument_id_for
 
 # ---- vocabulary ---------------------------------------------------------------
@@ -75,27 +78,21 @@ _SELL_INSTRUCTIONS = {
 
 #: Schwab order status to Nautilus. Working-like statuses collapse to ACCEPTED
 #: (and PARTIALLY_FILLED once something has filled); ``REPLACED`` and
-#: ``UNKNOWN`` are deliberately absent.
-_STATUSES: dict[str, OrderStatus] = {
-    "AWAITING_PARENT_ORDER": OrderStatus.ACCEPTED,
-    "AWAITING_CONDITION": OrderStatus.ACCEPTED,
-    "AWAITING_STOP_CONDITION": OrderStatus.ACCEPTED,
-    "AWAITING_MANUAL_REVIEW": OrderStatus.ACCEPTED,
-    "AWAITING_UR_OUT": OrderStatus.ACCEPTED,
-    "AWAITING_RELEASE_TIME": OrderStatus.ACCEPTED,
-    "PENDING_ACTIVATION": OrderStatus.ACCEPTED,
-    "PENDING_ACKNOWLEDGEMENT": OrderStatus.ACCEPTED,
-    "PENDING_RECALL": OrderStatus.ACCEPTED,
-    "ACCEPTED": OrderStatus.ACCEPTED,
-    "QUEUED": OrderStatus.ACCEPTED,
-    "NEW": OrderStatus.ACCEPTED,
-    "WORKING": OrderStatus.ACCEPTED,
+#: ``UNKNOWN`` are deliberately absent. Open statuses are checked against
+#: Rust's canonical ``OrderStatus::OPEN_API_NAMES``.
+_STATUS_OVERRIDES: dict[str, OrderStatus] = {
     "PENDING_CANCEL": OrderStatus.PENDING_CANCEL,
     "PENDING_REPLACE": OrderStatus.PENDING_UPDATE,
+}
+_TERMINAL_STATUSES: dict[str, OrderStatus] = {
     "FILLED": OrderStatus.FILLED,
     "CANCELED": OrderStatus.CANCELED,
     "REJECTED": OrderStatus.REJECTED,
     "EXPIRED": OrderStatus.EXPIRED,
+}
+_STATUSES: dict[str, OrderStatus] = {
+    **{status: _STATUS_OVERRIDES.get(status, OrderStatus.ACCEPTED) for status in _native.open_order_statuses()},
+    **_TERMINAL_STATUSES,
 }
 _OPEN = {OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED, OrderStatus.PENDING_CANCEL,
          OrderStatus.PENDING_UPDATE}
@@ -256,6 +253,14 @@ def _text(value: Decimal) -> str:
     return format(value.normalize(), "f")
 
 
+_SPEC_KINDS: dict[OrderType, str] = {
+    OrderType.MARKET: "market",
+    OrderType.LIMIT: "limit",
+    OrderType.STOP_MARKET: "stop",
+    OrderType.STOP_LIMIT: "stop_limit",
+}
+
+
 def to_schwab_order(
     spec: OrderSpec,
     *,
@@ -265,35 +270,37 @@ def to_schwab_order(
 ) -> dict[str, Any]:
     """Schwab order JSON for ``place_order`` and ``replace_order``.
 
-    Prices go out as exact strings and the quantity as a number, as the SDK
-    expects.
+    Built and validated through the Rust SDK's ``OrderSpec`` builder so prices,
+    types, sessions and durations follow Schwab's canonical rules.
     """
-    order: dict[str, Any] = {
-        "orderStrategyType": "SINGLE",
-        "orderType": _ORDER_TYPES[spec.order_type],
-        "session": session,
-        "duration": _DURATIONS[spec.time_in_force],
-        "tag": tag,
-        "orderLegCollection": [
-            {
-                "instruction": instruction,
-                "quantity": spec.quantity,
-                "instrument": {"symbol": spec.symbol, "assetType": spec.asset_type},
-            }
-        ],
+    order_spec: dict[str, Any] = {
+        "kind": _SPEC_KINDS[spec.order_type],
+        "leg": {
+            "instruction": instruction,
+            "quantity": spec.quantity,
+            "instrument": {"symbol": spec.symbol, "asset_type": spec.asset_type},
+        },
+        "settings": {
+            "session": session,
+            "duration": _DURATIONS[spec.time_in_force],
+            "tag": tag,
+        },
     }
     if spec.order_type in (OrderType.LIMIT, OrderType.STOP_LIMIT):
         if spec.price is None:
             raise UnsupportedOrder(f"a {spec.order_type.name} order needs a price")
-        order["price"] = _text(spec.price)
+        order_spec["price"] = _text(spec.price)
     if spec.order_type in (OrderType.STOP_MARKET, OrderType.STOP_LIMIT):
         if spec.trigger_price is None:
             raise UnsupportedOrder(f"a {spec.order_type.name} order needs a trigger price")
-        order["stopPrice"] = _text(spec.trigger_price)
+        order_spec["stop_price"] = _text(spec.trigger_price)
         stop_type = _STOP_TYPES.get(spec.trigger_type)
         if stop_type is not None:
-            order["stopType"] = stop_type
-    return order
+            order_spec["settings"]["stop_type"] = stop_type
+    try:
+        return _native.build_order(order_spec)
+    except ValidationError as error:
+        raise UnsupportedOrder(str(error)) from error
 
 
 # ---- Schwab to Nautilus -------------------------------------------------------
@@ -354,25 +361,23 @@ def _dec(value: Any) -> Decimal | None:
         return None
 
 
-def time_to_ns(value: Any) -> int | None:
-    """Epoch nanoseconds for a Schwab timestamp such as ``2025-01-15T14:35:00+0000``."""
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        moment = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return int(moment.timestamp()) * 1_000_000_000 + moment.microsecond * 1_000
-
-
 def side_of(instruction: str) -> OrderSide | None:
     if instruction in _BUY_INSTRUCTIONS:
         return OrderSide.BUY
     if instruction in _SELL_INSTRUCTIONS:
         return OrderSide.SELL
     return None
+
+
+def _trade_id(order_id: str, base: Any, suffix: str) -> str:
+    raw = f"{order_id}-{base}{suffix}"
+    if len(raw) <= 36:
+        return raw
+    # Preserve leg suffix and uniqueness when order_id or activityId is long.
+    digest = hashlib.sha256(f"{order_id}-{base}".encode()).hexdigest()[:10]
+    prefix_len = max(0, 36 - len(suffix) - len(digest) - 1)
+    prefix = f"{order_id[:prefix_len]}-" if prefix_len > 0 else ""
+    return f"{prefix}{digest}{suffix}"[:36]
 
 
 def parse_fills(order_id: str, activities: Any) -> tuple[SchwabFill, ...]:
@@ -397,7 +402,7 @@ def parse_fills(order_id: str, activities: Any) -> tuple[SchwabFill, ...]:
             suffix = f".{leg_index}" if len(legs) > 1 else ""
             fills.append(
                 SchwabFill(
-                    trade_id=f"{order_id}-{base}{suffix}"[:36],
+                    trade_id=_trade_id(order_id, base, suffix),
                     quantity=quantity,
                     price=price,
                     time_ns=time_to_ns(leg.get("time")) or 0,

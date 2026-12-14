@@ -567,15 +567,12 @@ impl AuthManager {
             )));
         }
 
-        // Validate callback URL (must be HTTPS and no trailing slash) - matching Python
-        if !config.callback_url.starts_with("https") {
+        // Validate callback URL (must be HTTPS and no trailing slash) - matching SchwabConfig
+        let callback = url::Url::parse(&config.callback_url)
+            .map_err(|e| AuthError::MissingConfig(format!("Invalid callback URL: {e}")))?;
+        if callback.scheme() != "https" || config.callback_url.ends_with('/') {
             return Err(AuthError::MissingConfig(
-                "Callback URL must be HTTPS".to_string(),
-            ));
-        }
-        if config.callback_url.ends_with('/') {
-            return Err(AuthError::MissingConfig(
-                "Callback URL cannot be path (ends with '/')".to_string(),
+                "Callback URL must use HTTPS and cannot end with '/'".to_string(),
             ));
         }
         if config.callback_cert_file.is_some() != config.callback_key_file.is_some() {
@@ -694,11 +691,14 @@ impl AuthManager {
         let _lock = self.refresh_lock.lock().await;
         let _process_lock = token_store::refresh_lock(&self.config.tokens_file).await?;
         // Another process may already have committed a newer token.
+        // Compare strictly at second precision (`>`) so a disk token from the
+        // same second never overwrites a fresher live token in memory whose save
+        // failed; `issued_at` is normalized to whole seconds at grant time.
         if let Ok(stored) = self.store_load().await {
             let mut current = self.tokens.write();
             if current
                 .as_ref()
-                .is_none_or(|t| stored.issued_at >= t.issued_at)
+                .is_none_or(|t| stored.issued_at.timestamp() > t.issued_at.timestamp())
             {
                 *current = Some(stored);
             }

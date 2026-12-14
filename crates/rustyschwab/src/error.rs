@@ -755,9 +755,13 @@ impl From<&Error> for ErrorEnvelope {
                 envelope.account = Some(account.clone());
                 envelope.message = reason.clone();
             }
-            Error::Remote { status, message } | Error::Http { status, message } => {
+            Error::Remote { status, message } => {
                 envelope.status = Some(status.as_u16());
                 envelope.message = message.clone();
+            }
+            Error::Http { status, .. } => {
+                envelope.status = Some(status.as_u16());
+                envelope.message = error.to_string();
             }
             Error::Broker { status, .. } => {
                 envelope.status = Some(status.as_u16());

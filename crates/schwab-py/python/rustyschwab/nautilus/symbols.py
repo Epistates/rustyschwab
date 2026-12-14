@@ -11,17 +11,16 @@ Equity symbols (``AAPL``, ``BRK/B``) are the same in both.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
 from nautilus_trader.model.identifiers import InstrumentId, Symbol
 
+from .. import _native
+from ..errors import ValidationError
 from .constants import SCHWAB_VENUE
 
-#: The fixed-width tail of an OCC symbol: date, put or call, strike.
-_OCC_TAIL = re.compile(r"^(\d{2})(\d{2})(\d{2})([CP])(\d{8})$")
 _TAIL_LENGTH = 15
 _ROOT_WIDTH = 6
 
@@ -37,9 +36,12 @@ class OptionSymbol:
 
     def to_schwab(self) -> str:
         """The padded OCC symbol Schwab uses."""
-        kind = "C" if self.is_call else "P"
-        strike = int(self.strike * 1000)
-        return f"{self.root.ljust(_ROOT_WIDTH)}{self.expiry:%y%m%d}{kind}{strike:08d}"
+        return _native.option_symbol(
+            self.root,
+            self.expiry,
+            "CALL" if self.is_call else "PUT",
+            self.strike,
+        )
 
 
 def compact_symbol(symbol: str) -> str:
@@ -50,18 +52,20 @@ def compact_symbol(symbol: str) -> str:
 def parse_option_symbol(symbol: str) -> OptionSymbol | None:
     """Split an OCC symbol (padded or compact); ``None`` if it is not one."""
     compact = compact_symbol(symbol)
+    if len(compact) <= _TAIL_LENGTH:
+        return None
     root, tail = compact[:-_TAIL_LENGTH], compact[-_TAIL_LENGTH:]
-    if not 1 <= len(root) <= _ROOT_WIDTH:
-        return None
-    match = _OCC_TAIL.match(tail)
-    if match is None:
-        return None
-    year, month, day, kind, strike = match.groups()
+    padded = f"{root.ljust(_ROOT_WIDTH)}{tail}"
     try:
-        expiry = date(2000 + int(year), int(month), int(day))
-    except ValueError:
+        parts = _native.parse_option_symbol(padded)
+    except ValidationError:
         return None
-    return OptionSymbol(root, expiry, kind == "C", Decimal(int(strike)) / 1000)
+    return OptionSymbol(
+        parts["underlying"],
+        date.fromisoformat(parts["expiration"]),
+        parts["put_call"] == "CALL",
+        Decimal(parts["strike"]),
+    )
 
 
 def is_option_symbol(symbol: str) -> bool:

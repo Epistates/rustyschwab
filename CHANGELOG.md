@@ -7,6 +7,121 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+- **Breaking (Rust, `rustyschwab-types`):** `OrderSettings` has five new
+  public fields (`release_time`, `cancel_time`, `activation_price`,
+  `price_link_basis`, `price_link_type`). A struct literal that names every
+  field no longer compiles; add `..Default::default()` or use the builders.
+- **Behaviour changes callers can see:**
+  - `Error::Http`'s `ErrorEnvelope` message is "HTTP request failed with
+    status …" and no longer carries Schwab's response body.
+  - A stream whose first connection fails without a login denial reports
+    `StreamError::ConnectionFailed`, where it reported
+    `AuthenticationFailed`.
+  - `SchwabClientBuilder::build()` returns `from_env()`'s error when any
+    `SCHWAB_*` variable is set and the environment's configuration is bad,
+    rather than falling back silently.
+  - `unsubscribe` with no keys is refused with `InvalidParameter`.
+  - A transfer without `netAmount` makes the day's transfer baseline stale
+    (fail closed), where it counted as zero.
+  - The paper venue refuses orders with `releaseTime`, `cancelTime` or
+    `activationPrice`: it has none of those, and filled such orders at
+    once as if they were absent.
+
+### Security
+
+- `serde_json` 1.0.157 is the minimum, fixing RUSTSEC-2026-0650 (a crafted
+  message nesting `RawValue` wrappers overflowed the stack and aborted the
+  process; `turbomcp` enables `raw_value`) and RUSTSEC-2026-0649.
+- `turbomcp` 4.0.0-beta.4, which requires the fixed `serde_json`.
+
+### Dependencies
+
+- `rusqlite` 0.44, `metrics` 0.25 with `metrics-exporter-prometheus` 0.19,
+  `metrics-util` 0.21 and `metrics-opentelemetry` 0.25033, `rustls`
+  0.23.49, and every semver-compatible update; the Python bindings' lock,
+  the Python CI requirement locks and the pinned GitHub Actions likewise.
+
+### Fixed — found auditing the changes below
+
+- **Request budget:** callers racing for the last slot of the minute each
+  took a slot of the durable quota shared with other processes on the
+  credential, though only one was admitted. The in-process slot is now
+  reserved first and given back if the quota says to wait.
+- **Rejected submissions:** a failure to release the risk reserved for an
+  order the broker rejected was only logged; it is returned again.
+- **`HistoryStore::invalidate`** matches the symbol as the cached requests
+  named it (it trimmed it, so a series cached under an untrimmed name was
+  missed) and refuses a symbol containing `|`.
+- **Python `rustyschwab.trader`:** an order adopted with
+  `sync_existing_orders` no longer has the fills it had before the session
+  reported again (a half-filled order came out fully filled, with a
+  duplicate `on_fill`); an order reported FILLED waits up to 10 s for
+  execution legs Schwab has not published yet, even when some arrived; a
+  failed read of the open orders is retried on the next sync; the
+  account's valuation no longer overwrites marks from candles and trades.
+- **Python `schedule.run_periodic_during_market_hours`:** with
+  `before_close`, one trading session was counted twice toward
+  `max_sessions`; a tick due after a window's end no longer sleeps past it.
+- **Python `sync.Schedule.stop(timeout)`** returns once `timeout` passes, as
+  in 0.3, instead of raising `TimeoutError`; `join(timeout)` still raises.
+- **Nautilus data client:** a failed stream reopen is logged and retried,
+  where it ended market data silently.
+- **MCP `run_backtest`:** RSI is computed incrementally (it recomputed the
+  whole history per bar). A run is refused with `invalid_arguments` above
+  100,000 candles across its symbols, after 60 s of replay, above 10,000
+  signals, for a signal naming a symbol outside the run or a time that is
+  not a replayed bar's open (these were ignored silently), and for
+  simulation settings or `starting_cash` (max 1e12) the paper venue
+  refuses (these came back as internal errors).
+- **MCP `stream_wait`:** an update landing in the same millisecond as the
+  cursor could be missed. Every result and activity event now carries a
+  `revision`, and `after_revision` resumes from it without gaps; it may
+  not be given with `after_timestamp_ms`. `keys` is capped at 1,000.
+- **MCP `get_performance` with `include_fees`:** an order filling after
+  `until` lost its fee; an order partly excluded by `symbols` was charged
+  its whole fee; fee credits were added to fees. An order whose fees net to
+  a credit is reported in `warnings`.
+- **MCP `get_transactions_summary`:** `fees` is the signed net fee, summed
+  exactly (it summed absolute values as floats).
+- **MCP `get_orders_summary` / `get_transactions_summary`:** rows tied on
+  every sort key could be skipped or repeated across pages; the cursor now
+  ends with a content digest. Earlier cursors are still accepted.
+
+### Added
+
+- **MCP paged projections, streaming wakeups, live fee attribution, and sandboxed backtesting (`rustyschwab-mcp`):** Added `get_quotes_summary`, `get_orders_summary`, and `get_transactions_summary` cursor-paged table projections (filtering and mask-respecting text/account redaction); added zero-polling `stream_wait` backed by cache revisions; added opt-in `include_fees` on `get_performance` to attribute live `TRADE` transaction fees across fills; and added `run_backtest` for offline replay (`sma_crossover`, `rsi_mean_reversion`, `breakout`, `buy_and_hold`, `signals`) on cached or inline candles using isolated `PaperBroker` state.
+- **Extended `OrderSpec` and `OrderRequest` schedules (`rustyschwab-types`):** Added `market_on_close` / `limit_on_close` constructors (`OrderSpec::MarketOnClose` / `OrderSpec::LimitOnClose`) plus `release_time`, `cancel_time`, `activation_price`, `price_link_basis`, and `price_link_type` builders/settings and MCP grammar docs.
+- **Targeted cache invalidation and Python strategy scheduling (`rustyschwab`, `schwab-py`):** Added `HistoryStore::invalidate(&str)` (`HistoryStore.invalidate(symbol)` in Python); added `daily`/`weekly`/`monthly` backtesting support and `Simulation.quote_max_age_ms` in `rustyschwab.trader`; added `schedule.run_periodic_during_market_hours`, `schedule.run_at_session_times`, and blocking `sync.Client.run_periodic_during_market_hours`.
+
+### Fixed
+
+- **Python runtime, Nautilus, and sync fixes (`schwab-py`):** Normalized compact `[+-]HHMM` offsets and exact pre-1970 timestamps in `_time.py`; serialized `PaperBackend.order()`, decimalized and protected newer live deltas in `LevelOneDecoder.seed()`, and serialized subscribe/resubscribe/reopen ops in `nautilus.data`; serialized `Client.authorize()` with `RLock` and preserved `Stream.error` across `join()` until `stop()` clears it in `sync.py`; added delayed-`orderActivityCollection` grace polls, `sync_existing_orders` opt-in, synchronous initial paper sync, updated position marks, and atomic `Session.snapshot()` in `rustyschwab.trader`.
+- **Workspace build, SBOM, example, and CI hygiene:** Fixed `examples/streaming` to use `subscribe_account_activity()`, updated `.github/workflows` (`scheduled.yml`, `qualification.yml`, `release.yml`), extended `tools/sbom.py` to accept repeatable `--package` targets (`rustyschwab-mcp` + `rustyschwab-dash`), and added audit/lock/sqlite temp patterns to `.gitignore`.
+
+### Changed — audit fixes and decimal precision
+
+- **Breaking (MCP JSON):** `PaperLedger::realized_pnl` and `PaperLedger::fees`
+  (the `paper.realizedPnl` and `paper.fees` fields in `get_portfolio_summary`)
+  are now `rust_decimal::Decimal` and serialize as decimal strings rather than
+  `f64`, matching the SDK and the rest of the MCP money schema.
+- Added `OrderStatus::is_working()` / `OrderStatus::OPEN_API_NAMES` in
+  `rustyschwab-types`, `OrderJournal::recent_activity()` in `rustyschwab`, and
+  `PaperBroker::fills_for_orders()` (also exposed on Python `PaperBroker`) to
+  keep order-status rules canonical across crates and eliminate N+1 SQLite fill
+  queries.
+- Hardened reconciliation stale-generation invalidation, paper partial-sell and
+  reverse-split basis/cash rounding (`verify_integrity` conservation), auth
+  refresh deduplication and read-only `TokenStore::load()`, stream `end()` /
+  `initial_auth_tx` / key normalization / bounded metric labels, `submit_detached`
+  risk release on finish failure, `CredentialBudget::admit` rollback/limiter
+  re-check, MCP `await_approval` live delegation re-evaluation, Nautilus
+  replacement tracking (`order_id=None`, `SubmissionUnknown`, upsize overfill
+  guard, hash-suffixed `TradeId`), Python `trader.Session` concurrency locking
+  and candle batching, and `Console`/`rustyschwab-dash` startup, PnL summation,
+  countdown, and multi-account rendering.
+
 ## [0.4.0] - 2026-11-29
 
 ### Upgrading from 0.3

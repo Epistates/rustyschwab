@@ -272,6 +272,7 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => self.select_first(),
             KeyCode::Char('a') => self.ask_approval(true),
             KeyCode::Char('x') => self.ask_approval(false),
+            KeyCode::Char('c') => self.ask_cancel_order(),
             KeyCode::Char('d') => match self.agent_in_focus() {
                 Some(principal) => {
                     let current = self
@@ -331,6 +332,29 @@ impl App {
         None
     }
 
+    fn ask_cancel_order(&mut self) {
+        self.focus = Pane::Orders;
+        let Some(order) = self.snapshot.orders.get(self.order).cloned() else {
+            self.fail("No order selected");
+            return;
+        };
+        if !order.working {
+            self.fail(format!(
+                "Order {} is not working ({})",
+                order.order_id, order.status
+            ));
+            return;
+        }
+        self.modal = Some(Modal::Confirm {
+            title: format!("Cancel order {}", order.order_id),
+            body: format!("{} ({} {})", order.legs, order.order_type, order.status),
+            command: Command::CancelOrder {
+                account: order.account,
+                order_id: order.order_id,
+            },
+        });
+    }
+
     fn ask_approval(&mut self, approve: bool) {
         let Some(waiting) = self.snapshot.approvals.get(self.approval).cloned() else {
             self.fail("No order is waiting for approval");
@@ -374,7 +398,7 @@ impl App {
                 command,
             } => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => Some(command),
-                KeyCode::Char('n') | KeyCode::Esc => None,
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => None,
                 _ => {
                     self.modal = Some(Modal::Confirm {
                         title,

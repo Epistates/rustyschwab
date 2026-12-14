@@ -86,6 +86,11 @@ def _positive(value: Any) -> float | None:
     return float(number) if number is not None and number > 0 else None
 
 
+def _positive_decimal(value: Any) -> Decimal | None:
+    number = _decimal(value)
+    return number if number is not None and number > 0 else None
+
+
 def _info(**values: Any) -> dict[str, Any]:
     """Instrument ``info`` carries only what Schwab reported."""
     return {key: value for key, value in values.items() if value is not None}
@@ -258,7 +263,7 @@ class LevelOneDecoder:
     instrument: Instrument
     size_lot: int = 1
     _state: dict[str, Any] = field(default_factory=dict)
-    _last_quote: tuple[float, float, int, int] | None = None
+    _last_quote: tuple[Decimal, Decimal, int, int] | None = None
     _trades: int = 0
 
     def reset(self) -> None:
@@ -266,13 +271,17 @@ class LevelOneDecoder:
         self._last_quote = None
 
     def seed(self, snapshot: Mapping[str, Any], ts_init: int) -> QuoteTick | None:
-        """Restore state from a REST quote and return the quote tick it gives.
+        """Restore missing state from a REST quote without clobbering newer live deltas.
 
         The last trade is remembered but not published: a snapshot is not a
         new trade, and replaying it would double-count volume.
         """
-        quote = {k: v for k, v in snapshot.items() if k in _QUOTE_FIELDS}
-        self._state.update({k: v for k, v in snapshot.items() if k in _TRADE_FIELDS})
+        for k, v in snapshot.items():
+            if k in _TRADE_FIELDS and k not in self._state:
+                self._state[k] = v
+        quote = {k: v for k, v in snapshot.items() if k in _QUOTE_FIELDS and k not in self._state}
+        if not quote:
+            return None
         return self.update(quote, None, ts_init)[0]
 
     def update(
@@ -296,7 +305,9 @@ class LevelOneDecoder:
         self, content: Mapping[str, Any], message_ms: int | None, ts_init: int
     ) -> QuoteTick | None:
         state = self._state
-        bid, ask = _positive(state.get("bidPrice")), _positive(state.get("askPrice"))
+        bid, ask = _positive_decimal(state.get("bidPrice")), _positive_decimal(
+            state.get("askPrice")
+        )
         bid_size, ask_size = _decimal(state.get("bidSize")), _decimal(state.get("askSize"))
         if bid is None or ask is None or bid_size is None or ask_size is None:
             return None
@@ -329,7 +340,9 @@ class LevelOneDecoder:
         ts_init: int,
     ) -> TradeTick | None:
         state = self._state
-        price, size = _positive(state.get("lastPrice")), _positive(state.get("lastSize"))
+        price, size = _positive_decimal(state.get("lastPrice")), _positive_decimal(
+            state.get("lastSize")
+        )
         if price is None or size is None:
             return None
         # A delta that carries a last price but neither a new trade time nor a
@@ -427,7 +440,7 @@ def parse_candles(
             continue
         volume = _decimal(candle.get("volume")) or Decimal(0)
         precision = instrument.price_precision
-        o, h, low, c = (Price(float(v), precision) for v in values if v is not None)
+        o, h, low, c = (Price(v, precision) for v in values if v is not None)
         ts_event = _bar_close_ns(bar_type, open_ns) if on_close else open_ns
         bars.append(
             Bar(

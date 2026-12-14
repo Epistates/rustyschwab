@@ -60,6 +60,29 @@ impl HttpTransport {
         Ok(Self { client, base_url })
     }
 
+    async fn send_raw(
+        &self,
+        method: Method,
+        path: &str,
+        headers: Vec<(String, String)>,
+        query: Option<&(impl Serialize + ?Sized)>,
+        body: Option<&(impl Serialize + ?Sized)>,
+    ) -> Result<Response> {
+        let url = self.url(path)?;
+        let mut request = self.client.request(method, url);
+        for (key, value) in headers {
+            request = request.header(key, value);
+        }
+        if let Some(query_params) = query {
+            request = request.query(query_params);
+        }
+        if let Some(body_data) = body {
+            request = request.json(body_data);
+        }
+        debug!("Sending HTTP request");
+        request.send().await.map_err(Error::from)
+    }
+
     pub async fn request<T>(
         &self,
         method: Method,
@@ -71,26 +94,7 @@ impl HttpTransport {
     where
         T: DeserializeOwned,
     {
-        let url = self.url(path)?;
-
-        let mut request = self.client.request(method, url);
-
-        for (key, value) in headers {
-            request = request.header(key, value);
-        }
-
-        if let Some(query_params) = query {
-            request = request.query(query_params);
-        }
-
-        if let Some(body_data) = body {
-            request = request.json(body_data);
-        }
-
-        debug!("Sending HTTP request");
-
-        let response = request.send().await.map_err(Error::from)?;
-
+        let response = self.send_raw(method, path, headers, query, body).await?;
         self.handle_response(response).await
     }
 
@@ -108,17 +112,9 @@ impl HttpTransport {
         headers: Vec<(String, String)>,
         body: Option<&(impl Serialize + ?Sized)>,
     ) -> Result<Option<String>> {
-        let url = self.url(path)?;
-
-        let mut request = self.client.request(method, url);
-        for (key, value) in headers {
-            request = request.header(key, value);
-        }
-        if let Some(body_data) = body {
-            request = request.json(body_data);
-        }
-
-        let response = request.send().await.map_err(Error::from)?;
+        let response = self
+            .send_raw(method, path, headers, None::<&()>, body)
+            .await?;
         let status = response.status();
 
         if status.is_success() {

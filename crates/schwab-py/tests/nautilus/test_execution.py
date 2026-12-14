@@ -542,6 +542,38 @@ async def test_a_replacement_with_a_lost_acknowledgement_is_found_by_its_tag(
     (updated,) = stack.engine.of_type(OrderUpdated)
     assert float(updated.price) == 190.25
     assert len(server.calls("PUT", f"{ORDERS}/4242")) == 1
+    entry = OrderLedger(stack.cache).get(order.client_order_id)
+    assert entry is not None and entry.revision == 1 and entry.venue_order_id == "4300"
+
+
+async def test_a_replacement_without_location_and_with_upsized_fill_is_tracked(
+    stack: Stack, live_exec: SchwabExecutionClient, server: MockSchwab, book: Book, aapl: Any
+) -> None:
+    order = limit(stack, aapl, qty=10, price="189.50")
+    await place(stack, live_exec, server, order)
+    cid = order.client_order_id.value
+    server.on("GET", f"{ORDERS}/4242", schwab_order(4242, tag=cid))
+    # Schwab accepts replacement with 201 but omits the Location header.
+    server.on("PUT", f"{ORDERS}/4242", status=201)
+    await live_exec._modify_order(
+        modify_command(order, quantity=Quantity.from_int(20), price=Price.from_str("190.25"))
+    )
+    assert stack.engine.of_type(OrderUpdated) == []
+
+    # Replacement appears in polling with its own tag revision and fills all 20 shares.
+    fill = [execution(99, 20, 190.25, "2026-10-12T14:35:00+0000")]
+    book.show(
+        schwab_order(4242, tag=cid, status="REPLACED"),
+        schwab_order(
+            4301, tag=f"{cid}-R1", quantity=20, filled=20, price=190.25, status="FILLED", activities=fill
+        ),
+    )
+    await until(lambda: stack.cache.order(order.client_order_id).status == OrderStatus.FILLED)
+    assert stack.cache.order(order.client_order_id).venue_order_id == VenueOrderId("4301")
+    (filled_evt,) = stack.engine.of_type(OrderFilled)
+    assert int(filled_evt.last_qty) == 20
+    entry = OrderLedger(stack.cache).get(order.client_order_id)
+    assert entry is not None and entry.venue_order_id == "4301"
 
 
 # ---- reports ---------------------------------------------------------------------

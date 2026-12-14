@@ -20,6 +20,8 @@ from typing import (
     Union,
 )
 
+from .. import _native
+
 if TYPE_CHECKING:
     from typing_extensions import TypeAlias
 
@@ -27,27 +29,7 @@ Mode = Literal["backtest", "paper", "live"]
 
 #: Order statuses as Schwab spells them, plus ``PENDING`` (placed by the
 #: strategy, not yet sent) and ``UNKNOWN`` (sent, outcome not yet known).
-OPEN_STATUSES = frozenset(
-    {
-        "PENDING",
-        "UNKNOWN",
-        "WORKING",
-        "PENDING_CANCEL",
-        "QUEUED",
-        "ACCEPTED",
-        "AWAITING_PARENT_ORDER",
-        "AWAITING_CONDITION",
-        "AWAITING_STOP_CONDITION",
-        "AWAITING_MANUAL_REVIEW",
-        "AWAITING_UR_OUT",
-        "AWAITING_RELEASE_TIME",
-        "PENDING_ACTIVATION",
-        "PENDING_ACKNOWLEDGEMENT",
-        "PENDING_REPLACE",
-        "PENDING_RECALL",
-        "NEW",
-    }
-)
+OPEN_STATUSES = frozenset(_native.open_order_statuses()) | {"PENDING", "UNKNOWN"}
 
 _BUYS = frozenset({"BUY", "BUY_TO_COVER", "BUY_TO_OPEN", "BUY_TO_CLOSE"})
 
@@ -151,9 +133,13 @@ class TrackedOrder:
         return self.quantity - self.filled_quantity
 
     def record_fill(self, fill: Fill) -> None:
+        qty = fill["quantity"]
+        if qty <= 0:
+            return
         cost = (self.average_price or Decimal(0)) * self.filled_quantity
-        self.filled_quantity += fill["quantity"]
-        self.average_price = (cost + fill["price"] * fill["quantity"]) / self.filled_quantity
+        self.filled_quantity += qty
+        if self.filled_quantity > 0:
+            self.average_price = (cost + fill["price"] * qty) / self.filled_quantity
         self.fees += fill["fee"]
         self.updated_at = fill["time"]
         self.fills.append(fill)
@@ -222,6 +208,9 @@ class Context:
         self.log = log
         self._ledger_cash = starting_cash
         self._marks: dict[str, Decimal] = {}
+        # Symbols marked by market data (a candle or a trade). The account's
+        # own valuation marks only the others: it lags the stream.
+        self._market_marked: set[str] = set()
         self._actions: list[_Action] = []
         self._max_candles = max_candles
 
@@ -316,12 +305,14 @@ class Context:
                 if self._max_candles is not None and len(candles) > self._max_candles:
                     del candles[: len(candles) - self._max_candles]
                 self._marks[symbol] = Decimal(str(event["close"]))
+                self._market_marked.add(symbol)
             elif event["type"] == "quote":
                 merged = self.quotes.setdefault(symbol, {"symbol": symbol})
                 merged.update({k: v for k, v in event.items() if k != "type"})
                 last = event.get("last")
                 if last is not None:
                     self._marks[symbol] = Decimal(str(last))
+                    self._market_marked.add(symbol)
             elif event["type"] == "book":
                 self.books[symbol] = event
 

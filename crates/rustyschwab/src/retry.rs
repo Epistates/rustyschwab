@@ -218,6 +218,9 @@ impl RetryPolicy {
         // Cap at max_backoff
         let max_secs = self.config.max_backoff.as_secs_f64();
         let capped_delay = base_delay.min(max_secs);
+        if !capped_delay.is_finite() || capped_delay <= 0.0 {
+            return Duration::ZERO;
+        }
 
         // Apply full jitter: random value between 0 and calculated delay
         // This prevents thundering herd by spreading retries across the interval

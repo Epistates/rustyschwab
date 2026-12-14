@@ -13,6 +13,8 @@ positive.
 | --- | --- | --- |
 | `market` | `leg`, `settings?` | `MARKET`: fill at the market |
 | `limit` | `leg`, `price`, `settings?` | `LIMIT`: fill at `price` or better |
+| `market_on_close` | `leg`, `settings?` | `MARKET_ON_CLOSE`: fill in the closing auction |
+| `limit_on_close` | `leg`, `price`, `settings?` | `LIMIT_ON_CLOSE`: fill in the closing auction at `price` or better |
 | `stop` | `leg`, `stop_price`, `settings?` | `STOP`: a market order once `stop_price` trades |
 | `stop_limit` | `leg`, `stop_price`, `price`, `settings?` | `STOP_LIMIT`: a limit at `price` once `stop_price` trades |
 | `trailing_stop` | `leg`, `basis`, `link`, `offset`, `settings?` | `TRAILING_STOP`: a stop trailing `basis` (`LAST`, `BID`, `ASK`, `MARK`, …) by `offset`, expressed as `link` (`VALUE`, `PERCENT`, `TICK`) |
@@ -55,13 +57,18 @@ optional:
 ```json
 {"session": "NORMAL", "duration": "DAY", "tag": "swing-1",
  "complex_strategy": "VERTICAL", "special_instruction": "ALL_OR_NONE",
- "destination": "AUTO", "tax_lot_method": "FIFO", "stop_type": "MARK"}
+ "destination": "AUTO", "tax_lot_method": "FIFO", "stop_type": "MARK",
+ "release_time": "2026-01-05T19:00:00Z", "cancel_time": "2026-01-05T20:00:00Z",
+ "activation_price": "150.00"}
 ```
 
 `session` defaults to `NORMAL` (`AM`, `PM`, `SEAMLESS`); `duration` to `DAY`
 (`GOOD_TILL_CANCEL`, `FILL_OR_KILL`, `IMMEDIATE_OR_CANCEL`, `END_OF_WEEK`,
 `END_OF_MONTH`, `NEXT_END_OF_MONTH`). Equity orders take only `DAY`,
-`GOOD_TILL_CANCEL` or `FILL_OR_KILL`; Schwab refuses the others. Leave `tag` unset: `place_order` and
+`GOOD_TILL_CANCEL` or `FILL_OR_KILL`; Schwab refuses the others. `release_time`
+and `cancel_time` are RFC 3339 timestamps (`cancel_time` must be after
+`release_time` when both are set), and `activation_price` sets a conditional
+activation trigger price. Leave `tag` unset: `place_order` and
 `replace_order` then tag the order with its intent digest, so submitting
 the identical order again is refused as `duplicate_intent`. Set a `tag`
 only to place the same order twice on purpose.

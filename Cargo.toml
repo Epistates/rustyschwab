@@ -26,7 +26,7 @@ categories = ["api-bindings", "finance"]
 
 [workspace.dependencies]
 # Random number generation (for jitter in backoff)
-rand = "0.10.2"
+rand = "0.10.5"
 
 # Async runtime
 tokio = { version = "1.54", features = ["full"] }
@@ -49,35 +49,35 @@ rcgen = "0.14"
 urlencoding = "2.1"
 
 # Serialization
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 # `float_roundtrip`: Schwab's JSON floats must parse to the nearest f64 in
 # every build, not only where another dependency happens to enable it.
-serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
-serde_with = "3.17"
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+serde_with = "3.25"
 
 # Encoding
 base64 = "0.23.1"
 
 # Durable state: the SDK's SQLite store, and the operator tests that write
 # a damaged one directly.
-rusqlite = { version = "0.43", features = ["bundled", "backup"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 
 # Error handling
 thiserror = "2.0.21"
-anyhow = "1.0.60"
+anyhow = "1.0.105"
 
 # Tracing (structured observability)
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.22", features = ["env-filter", "json"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 
 # Metrics facade + Prometheus exporter.
 # The SDK only depends on the `metrics` facade (no-op when no recorder is
 # installed); the MCP binary pulls in the Prometheus exporter and
 # spawns its own scrape listener when `SCHWAB_METRICS_BIND` is set.
-metrics = "0.24.3"
-metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
+metrics = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19", default-features = false, features = ["http-listener"] }
 # Lets the Prometheus recorder and the OTLP bridge share the one global slot.
-metrics-util = { version = "0.20", default-features = false, features = ["layers"] }
+metrics-util = { version = "0.21", default-features = false, features = ["layers"] }
 
 # OpenTelemetry (opt-in `otel` feature). These move in lockstep: the 0.33
 # API/SDK/OTLP trio, the tracing bridge that targets it (0.34), and the
@@ -95,16 +95,16 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = [
     "metrics",
 ] }
 tracing-opentelemetry = { version = "0.34", default-features = false }
-metrics-opentelemetry = "0.24033"
+metrics-opentelemetry = "0.25033"
 
 # Time and date
-chrono = { version = "0.4.39", features = ["serde"] }
+chrono = { version = "0.4.46", features = ["serde"] }
 chrono-tz = "0.10"
 humantime-serde = "1.1"
 
 # Utilities
 parking_lot = "0.13.0"
-uuid = { version = "1.26", features = ["v4", "serde"] }
+uuid = { version = "1.29", features = ["v4", "serde"] }
 
 # Rate limiting
 governor = "0.10.4"
@@ -118,7 +118,7 @@ ring = "0.17"
 # algorithms; nothing in the tree switches on rustls's `ring` feature
 # (`cargo tree -e features -i rustls`), so aws-lc-rs is its only provider.
 # 0.23.46 fixes RUSTSEC-2026-0346..0349.
-rustls = { version = "0.23.46", features = ["aws_lc_rs"] }
+rustls = { version = "0.23.49", features = ["aws_lc_rs"] }
 # The operating system's trust store for the streamer's WebSocket, the same
 # verifier reqwest's rustls backend uses for HTTPS.
 rustls-platform-verifier = "0.7"
@@ -135,7 +135,7 @@ secrecy = { version = "0.10.3", features = ["serde"] }
 zeroize = { version = "1.9", features = ["derive", "aarch64"] }
 # Safe POSIX calls for private files: open without following links, check
 # the open descriptor, and read the effective user.
-rustix = { version = "1.1.4", default-features = false, features = ["std", "fs", "process"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process"] }
 
 # CLI and configuration
 clap = { version = "4.6", features = ["derive", "env"] }
@@ -149,7 +149,7 @@ tempfile = "3.27"
 # develop against a local checkout, add a `[patch.crates-io]` section:
 #   [patch.crates-io]
 #   turbomcp = { path = "../turbomcp/crates/turbomcp" }
-turbomcp = { version = "=4.0.0-beta.1", default-features = false }
+turbomcp = { version = "=4.0.0-beta.4", default-features = false }
 
 # JSON-Schema for MCP tool parameter schemas (must match turbomcp's schemars version)
 schemars = { version = "1.2.3", features = ["chrono04"] }

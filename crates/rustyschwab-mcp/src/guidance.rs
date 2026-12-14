@@ -595,6 +595,8 @@ mod tests {
         for kind in [
             "market",
             "limit",
+            "market_on_close",
+            "limit_on_close",
             "stop",
             "stop_limit",
             "trailing_stop",

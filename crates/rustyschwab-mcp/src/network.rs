@@ -452,14 +452,14 @@ pub fn network_reloadable(
                 let servers = policies
                     .into_iter()
                     .map(|policy| {
-                        AuthorizedServer::with_stream_hub(
+                        AuthorizedServer::with_stream_hub_and_liveness(
                             backend.clone(),
                             switches,
                             policy,
                             hub.clone(),
+                            liveness.clone(),
                         )
                         .with_approval_notifier(notifier.clone())
-                        .with_liveness(liveness.clone())
                         .with_call_timeout(call_timeout)
                     })
                     .collect();

@@ -9,7 +9,7 @@ use super::{
 };
 use crate::common::{AssetType, PutCall};
 use crate::validation::{ValidationError, ValidationErrorKind as K};
-use chrono::{Datelike, NaiveDate};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use std::{fmt, str::FromStr};
 
@@ -338,6 +338,19 @@ impl OrderRequest {
         }
     }
 
+    /// An order that fills at or near the closing auction price.
+    pub fn market_on_close(leg: OrderRequestLeg) -> Self {
+        Self::single(OrderType::MarketOnClose, vec![leg])
+    }
+
+    /// An order that fills in the closing auction at `price` or better.
+    pub fn limit_on_close(leg: OrderRequestLeg, price: Decimal) -> Self {
+        Self {
+            price: Some(price),
+            ..Self::single(OrderType::LimitOnClose, vec![leg])
+        }
+    }
+
     /// A stop order that becomes a market order at `stop_price`.
     pub fn stop(leg: OrderRequestLeg, stop_price: Decimal) -> Self {
         Self {
@@ -437,6 +450,27 @@ impl OrderRequest {
 
     pub fn with_stop_type(mut self, stop_type: StopType) -> Self {
         self.stop_type = Some(stop_type);
+        self
+    }
+
+    pub fn with_release_time(mut self, release_time: DateTime<Utc>) -> Self {
+        self.release_time = Some(release_time);
+        self
+    }
+
+    pub fn with_cancel_time(mut self, cancel_time: DateTime<Utc>) -> Self {
+        self.cancel_time = Some(cancel_time);
+        self
+    }
+
+    pub fn with_activation_price(mut self, activation_price: Decimal) -> Self {
+        self.activation_price = Some(activation_price);
+        self
+    }
+
+    pub fn with_price_link(mut self, basis: PriceLinkBasis, link: PriceLinkType) -> Self {
+        self.price_link_basis = Some(basis);
+        self.price_link_type = Some(link);
         self
     }
 

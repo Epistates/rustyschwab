@@ -234,6 +234,12 @@ pub fn parse_option_symbol(py: Python<'_>, symbol: &str) -> PyResult<Json<Value>
         .map_err(|failure| to_pyerr(py, failure))
 }
 
+/// Canonical Schwab API names for non-terminal known order statuses.
+#[pyfunction]
+pub fn open_order_statuses() -> Vec<&'static str> {
+    rustyschwab::types::trading::OrderStatus::OPEN_API_NAMES.to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

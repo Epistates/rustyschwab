@@ -183,13 +183,15 @@ fn render_agents(frame: &mut Frame<'_>, app: &App, area: Rect) {
             let dead_man = p.dead_man.as_ref().map_or_else(
                 || Cell::from("-"),
                 |d| {
-                    let style = if d.seconds_left < 60 {
+                    let elapsed = (Utc::now() - app.snapshot.at).num_seconds().max(0) as u64;
+                    let remaining = d.seconds_left.saturating_sub(elapsed);
+                    let style = if remaining < 60 {
                         Style::new().fg(RED).add_modifier(Modifier::BOLD)
                     } else {
                         Style::new().fg(WHITE)
                     };
                     Cell::from(Span::styled(
-                        format!("{}:{:02}", d.seconds_left / 60, d.seconds_left % 60),
+                        format!("{}:{:02}", remaining / 60, remaining % 60),
                         style,
                     ))
                 },
@@ -297,8 +299,8 @@ fn render_tape(frame: &mut Frame<'_>, app: &App, area: Rect) {
     .header(Row::new(["TIME", "AGENT", "TOOL", "OUTCOME", "CALL"]).style(Style::new().fg(DIM)))
     .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
     .block(pane("AGENT TAPE", Some('1'), focused));
-    let mut state =
-        TableState::new().with_selected((!app.snapshot.activity.is_empty()).then_some(app.tape));
+    let mut state = TableState::new()
+        .with_selected((focused && !app.snapshot.activity.is_empty()).then_some(app.tape));
     frame.render_stateful_widget(table, list, &mut state);
 
     let selected = app.snapshot.activity.iter().rev().nth(app.tape);
@@ -385,7 +387,7 @@ fn render_approvals(frame: &mut Frame<'_>, app: &App, area: Rect) {
     .header(Row::new(["AGENT", "ORDER", "WHY"]).style(Style::new().fg(DIM)))
     .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
     .block(block);
-    let mut state = TableState::new().with_selected((count > 0).then_some(app.approval));
+    let mut state = TableState::new().with_selected((focused && count > 0).then_some(app.approval));
     frame.render_stateful_widget(table, area, &mut state);
 }
 
@@ -468,12 +470,12 @@ fn render_positions(frame: &mut Frame<'_>, app: &App, area: Rect) {
         rows,
         [
             Constraint::Length(7),
-            Constraint::Length(8),
-            Constraint::Length(8),
+            Constraint::Min(10),
+            Constraint::Length(7),
+            Constraint::Length(9),
             Constraint::Length(10),
-            Constraint::Length(11),
-            Constraint::Length(10),
-            Constraint::Length(10),
+            Constraint::Length(9),
+            Constraint::Length(9),
         ],
     )
     .header(
@@ -506,7 +508,7 @@ fn render_quotes(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let table = Table::new(
         rows,
         [
-            Constraint::Length(7),
+            Constraint::Min(9),
             Constraint::Length(9),
             Constraint::Length(8),
             Constraint::Fill(1),
@@ -518,6 +520,10 @@ fn render_quotes(frame: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 fn render_account(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let available = area.height.saturating_sub(2) as usize;
+    let per_account_full = 7;
+    let compact = app.snapshot.accounts.len() > 1
+        && app.snapshot.accounts.len() * per_account_full > available;
     let mut lines = Vec::new();
     for account in &app.snapshot.accounts {
         let label = |name: &str, value: Option<f64>, style: Style| {
@@ -526,6 +532,23 @@ fn render_account(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 Span::styled(money(value), style),
             ])
         };
+        if compact {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("ACCT {}", account.number),
+                    Style::new().fg(AMBER).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(money(account.liquidation_value), Style::new().fg(WHITE)),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("DAY ", Style::new().fg(DIM)),
+                Span::styled(money(account.day_pnl), signed(account.day_pnl)),
+                Span::styled("  OPEN ", Style::new().fg(DIM)),
+                Span::styled(money(account.open_pnl), signed(account.open_pnl)),
+            ]));
+            continue;
+        }
         lines.push(Line::from(Span::styled(
             format!("ACCOUNT {}", account.number),
             Style::new().fg(AMBER).add_modifier(Modifier::BOLD),
@@ -577,6 +600,7 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let mut spans: Vec<Span<'_>> = [
         ("a", "approve"),
         ("x", "refuse"),
+        ("c", "cancel"),
         ("d", "delegate"),
         ("u", "end deleg."),
         ("h", "halt"),
@@ -616,13 +640,18 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 fn render_modal(frame: &mut Frame<'_>, app: &App, modal: &Modal) {
     let (title, lines, height): (String, Vec<Line<'_>>, u16) = match modal {
         Modal::Confirm { title, body, .. } => {
+            let wrap_width = frame.area().width.min(76).saturating_sub(4).max(16) as usize;
+            let wrapped_rows: usize = body
+                .lines()
+                .map(|l| l.chars().count().max(1).div_ceil(wrap_width))
+                .sum();
             let mut lines: Vec<Line<'_>> = body.lines().map(|l| Line::from(l.to_owned())).collect();
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "[y] yes   [n] no",
                 Style::new().fg(AMBER),
             )));
-            let height = lines.len() as u16 + 4;
+            let height = (wrapped_rows + 6).min(u16::MAX as usize) as u16;
             (title.clone(), lines, height)
         }
         Modal::Prompt { purpose, text } => {
@@ -717,6 +746,7 @@ fn render_modal(frame: &mut Frame<'_>, app: &App, modal: &Modal) {
                 "Tab / 1-4   move between tape, approvals, orders, agents",
                 "↑↓ j k      select;  g  first",
                 "a / x       approve / refuse the selected waiting order",
+                "c           cancel the selected working order",
                 "d           delegate an approval mode to the selected agent",
                 "u           end the agent's delegation (back to its policy)",
                 "h / r       halt / resume all trading",

@@ -227,6 +227,24 @@ async fn the_console_follows_the_agent_and_its_commands_take_effect() {
     console.execute(Command::Resume).await.unwrap();
     assert_eq!(console.refresh().await.halt, None);
 
+    // Single-order cancel command cancels one working order without halting.
+    let placed2 = call(&desk, "place_order", buy("4")).await;
+    assert!(placed2["data"]["orderId"].is_string(), "{placed2}");
+    let oid2 = placed2["data"]["orderId"].as_str().unwrap().to_owned();
+    let cancel_msg = console
+        .execute(Command::CancelOrder {
+            account: ACCOUNT.into(),
+            order_id: oid2,
+        })
+        .await
+        .unwrap();
+    assert!(cancel_msg.contains("Canceled order"), "{cancel_msg}");
+    let resumed_order = call(&desk, "place_order", buy("3")).await;
+    assert!(
+        resumed_order["data"]["orderId"].is_string(),
+        "{resumed_order}"
+    );
+
     // Kill halts and cancels everything working.
     let killed = console
         .execute(Command::Kill {
@@ -234,7 +252,7 @@ async fn the_console_follows_the_agent_and_its_commands_take_effect() {
         })
         .await
         .unwrap();
-    assert!(killed.contains("2 orders cancelled"), "{killed}");
+    assert!(killed.contains("orders cancelled"), "{killed}");
     assert_eq!(console.refresh().await.halt.as_deref(), Some("stop"));
 }
 

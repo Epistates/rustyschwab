@@ -303,3 +303,45 @@ def test_context_bookkeeping() -> None:
     tc.now = int(when.timestamp() * 1000)
     tc.plot("x", 1)
     assert tc.plots["x"] == [(tc.now, 1.0)]
+
+
+async def test_daily_backtest_and_history_store_invalidation(tmp_path: Path) -> None:
+    store = await HistoryStore.open(tmp_path / "cache" / "daily.sqlite3")
+    day_ms = 86_400_000
+    base = 1_767_225_600_000  # 2026-01-01 00:00 UTC
+    daily_bars = [
+        {
+            "datetime": base + i * day_ms,
+            "open": 100.0 + i,
+            "high": 102.0 + i,
+            "low": 99.0 + i,
+            "close": 101.0 + i,
+            "volume": 1_000_000,
+        }
+        for i in range(4)
+    ]
+    await store.put_candles(
+        "SPY",
+        daily_bars,
+        frequency_type="daily",
+        frequency=1,
+        complete=(base, base + 3 * day_ms),
+    )
+
+    def buy_day_one(tc: Context, events: list[Event]) -> None:
+        if any(e["type"] == "candle" for e in events) and not tc.orders:
+            tc.order(orders.equity_buy_market("SPY", 5))
+
+    result = await Trader(cache=store).backtest(
+        buy_day_one,
+        ["SPY"],
+        start=base,
+        end=base + 3 * day_ms,
+        frequency_type="daily",
+        cash=10_000,
+    )
+    assert result.bars == 4
+    assert len(result.fills) == 1
+
+    await store.invalidate("SPY")
+    assert await store.candles("SPY", base, base + 3 * day_ms, frequency_type="daily") == []

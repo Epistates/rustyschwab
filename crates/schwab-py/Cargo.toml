@@ -30,8 +30,8 @@ pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 pythonize = "0.30"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.52", features = ["rt-multi-thread", "sync"] }
-uuid = { version = "1.23", features = ["v4"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "sync"] }
+uuid = { version = "1.29", features = ["v4"] }
 
 [dev-dependencies]
 pyo3 = { version = "0.30", features = ["abi3-py310", "auto-initialize"] }

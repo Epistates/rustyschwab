@@ -169,6 +169,8 @@ pub struct OrderView {
     pub working: bool,
     /// `BUY 10 AAPL`, legs joined by `/`.
     pub legs: String,
+    #[serde(skip)]
+    pub(crate) leg_symbols: Vec<String>,
     pub order_type: String,
     pub price: Option<f64>,
     pub stop_price: Option<f64>,

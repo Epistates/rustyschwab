@@ -198,42 +198,17 @@ def _build(spec: dict[str, Any], options: Mapping[str, Any]) -> Order:
     return build_order(spec)
 
 
-def _equity_market(
-    instruction: str, symbol: str, quantity: Amount, options: Mapping[str, Any]
-) -> Order:
-    leg = _leg(instruction, "EQUITY", symbol, quantity)
-    return _build({"kind": "market", "leg": leg}, options)
-
-
-def _equity_limit(
-    instruction: str, symbol: str, quantity: Amount, price: Amount, options: Mapping[str, Any]
-) -> Order:
-    leg = _leg(instruction, "EQUITY", symbol, quantity)
-    return _build({"kind": "limit", "leg": leg, "price": price}, options)
-
-
-def _equity_stop(
+def _single_leg(
+    kind: str,
+    asset_type: str,
     instruction: str,
     symbol: str,
     quantity: Amount,
-    stop_price: Amount,
     options: Mapping[str, Any],
+    **extra: Any,
 ) -> Order:
-    leg = _leg(instruction, "EQUITY", symbol, quantity)
-    return _build({"kind": "stop", "leg": leg, "stop_price": stop_price}, options)
-
-
-def _equity_stop_limit(
-    instruction: str,
-    symbol: str,
-    quantity: Amount,
-    stop_price: Amount,
-    price: Amount,
-    options: Mapping[str, Any],
-) -> Order:
-    leg = _leg(instruction, "EQUITY", symbol, quantity)
-    spec = {"kind": "stop_limit", "leg": leg, "stop_price": stop_price, "price": price}
-    return _build(spec, options)
+    leg = _leg(instruction, asset_type, symbol, quantity)
+    return _build({"kind": kind, "leg": leg, **extra}, options)
 
 
 def _equity_trailing(
@@ -251,28 +226,17 @@ def _equity_trailing(
             "or percent (a percentage of the basis)",
             field="amount" if percent is None else "percent",
         )
-    spec = {
-        "kind": "trailing_stop",
-        "leg": _leg(instruction, "EQUITY", symbol, quantity),
-        "basis": basis,
-        "link": "VALUE" if percent is None else "PERCENT",
-        "offset": amount if percent is None else percent,
-    }
-    return _build(spec, options)
-
-
-def _option_market(
-    instruction: str, symbol: str, quantity: Amount, options: Mapping[str, Any]
-) -> Order:
-    leg = _leg(instruction, "OPTION", symbol, quantity)
-    return _build({"kind": "market", "leg": leg}, options)
-
-
-def _option_limit(
-    instruction: str, symbol: str, quantity: Amount, price: Amount, options: Mapping[str, Any]
-) -> Order:
-    leg = _leg(instruction, "OPTION", symbol, quantity)
-    return _build({"kind": "limit", "leg": leg, "price": price}, options)
+    return _single_leg(
+        "trailing_stop",
+        "EQUITY",
+        instruction,
+        symbol,
+        quantity,
+        options,
+        basis=basis,
+        link="VALUE" if percent is None else "PERCENT",
+        offset=amount if percent is None else percent,
+    )
 
 
 def _net(
@@ -351,21 +315,21 @@ def equity_buy_market(
     symbol: str, quantity: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Buy ``quantity`` shares at the market."""
-    return _equity_market("BUY", symbol, quantity, options)
+    return _single_leg("market", "EQUITY", "BUY", symbol, quantity, options)
 
 
 def equity_buy_limit(
     symbol: str, quantity: Amount, price: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Buy ``quantity`` shares at ``price`` or lower."""
-    return _equity_limit("BUY", symbol, quantity, price, options)
+    return _single_leg("limit", "EQUITY", "BUY", symbol, quantity, options, price=price)
 
 
 def equity_buy_stop(
     symbol: str, quantity: Amount, stop_price: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Buy at the market once ``stop_price`` trades."""
-    return _equity_stop("BUY", symbol, quantity, stop_price, options)
+    return _single_leg("stop", "EQUITY", "BUY", symbol, quantity, options, stop_price=stop_price)
 
 
 def equity_buy_stop_limit(
@@ -376,7 +340,9 @@ def equity_buy_stop_limit(
     **options: Unpack[OrderOptions],
 ) -> Order:
     """Buy at ``price`` or lower once ``stop_price`` trades."""
-    return _equity_stop_limit("BUY", symbol, quantity, stop_price, price, options)
+    return _single_leg(
+        "stop_limit", "EQUITY", "BUY", symbol, quantity, options, stop_price=stop_price, price=price
+    )
 
 
 def equity_buy_trailing_stop(
@@ -400,21 +366,21 @@ def equity_sell_market(
     symbol: str, quantity: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Sell ``quantity`` shares at the market."""
-    return _equity_market("SELL", symbol, quantity, options)
+    return _single_leg("market", "EQUITY", "SELL", symbol, quantity, options)
 
 
 def equity_sell_limit(
     symbol: str, quantity: Amount, price: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Sell ``quantity`` shares at ``price`` or higher."""
-    return _equity_limit("SELL", symbol, quantity, price, options)
+    return _single_leg("limit", "EQUITY", "SELL", symbol, quantity, options, price=price)
 
 
 def equity_sell_stop(
     symbol: str, quantity: Amount, stop_price: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Sell at the market once ``stop_price`` trades."""
-    return _equity_stop("SELL", symbol, quantity, stop_price, options)
+    return _single_leg("stop", "EQUITY", "SELL", symbol, quantity, options, stop_price=stop_price)
 
 
 def equity_sell_stop_limit(
@@ -425,7 +391,9 @@ def equity_sell_stop_limit(
     **options: Unpack[OrderOptions],
 ) -> Order:
     """Sell at ``price`` or higher once ``stop_price`` trades."""
-    return _equity_stop_limit("SELL", symbol, quantity, stop_price, price, options)
+    return _single_leg(
+        "stop_limit", "EQUITY", "SELL", symbol, quantity, options, stop_price=stop_price, price=price
+    )
 
 
 def equity_sell_trailing_stop(
@@ -449,21 +417,23 @@ def equity_sell_short_market(
     symbol: str, quantity: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Sell ``quantity`` shares short at the market."""
-    return _equity_market("SELL_SHORT", symbol, quantity, options)
+    return _single_leg("market", "EQUITY", "SELL_SHORT", symbol, quantity, options)
 
 
 def equity_sell_short_limit(
     symbol: str, quantity: Amount, price: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Sell ``quantity`` shares short at ``price`` or higher."""
-    return _equity_limit("SELL_SHORT", symbol, quantity, price, options)
+    return _single_leg("limit", "EQUITY", "SELL_SHORT", symbol, quantity, options, price=price)
 
 
 def equity_sell_short_stop(
     symbol: str, quantity: Amount, stop_price: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Sell short at the market once ``stop_price`` trades."""
-    return _equity_stop("SELL_SHORT", symbol, quantity, stop_price, options)
+    return _single_leg(
+        "stop", "EQUITY", "SELL_SHORT", symbol, quantity, options, stop_price=stop_price
+    )
 
 
 def equity_sell_short_stop_limit(
@@ -474,7 +444,16 @@ def equity_sell_short_stop_limit(
     **options: Unpack[OrderOptions],
 ) -> Order:
     """Sell short at ``price`` or higher once ``stop_price`` trades."""
-    return _equity_stop_limit("SELL_SHORT", symbol, quantity, stop_price, price, options)
+    return _single_leg(
+        "stop_limit",
+        "EQUITY",
+        "SELL_SHORT",
+        symbol,
+        quantity,
+        options,
+        stop_price=stop_price,
+        price=price,
+    )
 
 
 def equity_sell_short_trailing_stop(
@@ -498,21 +477,23 @@ def equity_buy_to_cover_market(
     symbol: str, quantity: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Buy ``quantity`` shares at the market to close a short position."""
-    return _equity_market("BUY_TO_COVER", symbol, quantity, options)
+    return _single_leg("market", "EQUITY", "BUY_TO_COVER", symbol, quantity, options)
 
 
 def equity_buy_to_cover_limit(
     symbol: str, quantity: Amount, price: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Buy ``quantity`` shares at ``price`` or lower to close a short position."""
-    return _equity_limit("BUY_TO_COVER", symbol, quantity, price, options)
+    return _single_leg("limit", "EQUITY", "BUY_TO_COVER", symbol, quantity, options, price=price)
 
 
 def equity_buy_to_cover_stop(
     symbol: str, quantity: Amount, stop_price: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Buy to cover at the market once ``stop_price`` trades."""
-    return _equity_stop("BUY_TO_COVER", symbol, quantity, stop_price, options)
+    return _single_leg(
+        "stop", "EQUITY", "BUY_TO_COVER", symbol, quantity, options, stop_price=stop_price
+    )
 
 
 def equity_buy_to_cover_stop_limit(
@@ -523,7 +504,16 @@ def equity_buy_to_cover_stop_limit(
     **options: Unpack[OrderOptions],
 ) -> Order:
     """Buy to cover at ``price`` or lower once ``stop_price`` trades."""
-    return _equity_stop_limit("BUY_TO_COVER", symbol, quantity, stop_price, price, options)
+    return _single_leg(
+        "stop_limit",
+        "EQUITY",
+        "BUY_TO_COVER",
+        symbol,
+        quantity,
+        options,
+        stop_price=stop_price,
+        price=price,
+    )
 
 
 def equity_buy_to_cover_trailing_stop(
@@ -550,56 +540,56 @@ def option_buy_to_open_market(
     symbol: str, quantity: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Buy ``quantity`` contracts of the option ``symbol`` at the market to open."""
-    return _option_market("BUY_TO_OPEN", symbol, quantity, options)
+    return _single_leg("market", "OPTION", "BUY_TO_OPEN", symbol, quantity, options)
 
 
 def option_buy_to_open_limit(
     symbol: str, quantity: Amount, price: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Buy ``quantity`` contracts to open at ``price`` or lower."""
-    return _option_limit("BUY_TO_OPEN", symbol, quantity, price, options)
+    return _single_leg("limit", "OPTION", "BUY_TO_OPEN", symbol, quantity, options, price=price)
 
 
 def option_sell_to_open_market(
     symbol: str, quantity: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Sell ``quantity`` contracts at the market to open."""
-    return _option_market("SELL_TO_OPEN", symbol, quantity, options)
+    return _single_leg("market", "OPTION", "SELL_TO_OPEN", symbol, quantity, options)
 
 
 def option_sell_to_open_limit(
     symbol: str, quantity: Amount, price: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Sell ``quantity`` contracts to open at ``price`` or higher."""
-    return _option_limit("SELL_TO_OPEN", symbol, quantity, price, options)
+    return _single_leg("limit", "OPTION", "SELL_TO_OPEN", symbol, quantity, options, price=price)
 
 
 def option_buy_to_close_market(
     symbol: str, quantity: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Buy ``quantity`` contracts at the market to close a short position."""
-    return _option_market("BUY_TO_CLOSE", symbol, quantity, options)
+    return _single_leg("market", "OPTION", "BUY_TO_CLOSE", symbol, quantity, options)
 
 
 def option_buy_to_close_limit(
     symbol: str, quantity: Amount, price: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Buy ``quantity`` contracts to close at ``price`` or lower."""
-    return _option_limit("BUY_TO_CLOSE", symbol, quantity, price, options)
+    return _single_leg("limit", "OPTION", "BUY_TO_CLOSE", symbol, quantity, options, price=price)
 
 
 def option_sell_to_close_market(
     symbol: str, quantity: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Sell ``quantity`` contracts at the market to close a long position."""
-    return _option_market("SELL_TO_CLOSE", symbol, quantity, options)
+    return _single_leg("market", "OPTION", "SELL_TO_CLOSE", symbol, quantity, options)
 
 
 def option_sell_to_close_limit(
     symbol: str, quantity: Amount, price: Amount, **options: Unpack[OrderOptions]
 ) -> Order:
     """Sell ``quantity`` contracts to close at ``price`` or higher."""
-    return _option_limit("SELL_TO_CLOSE", symbol, quantity, price, options)
+    return _single_leg("limit", "OPTION", "SELL_TO_CLOSE", symbol, quantity, options, price=price)
 
 
 # ---- vertical spreads -------------------------------------------------------

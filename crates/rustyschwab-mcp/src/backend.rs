@@ -48,8 +48,8 @@ pub struct Paper {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaperLedger {
-    pub realized_pnl: f64,
-    pub fees: f64,
+    pub realized_pnl: Decimal,
+    pub fees: Decimal,
     pub model_version: String,
     /// Venue time of the read: replay time in replay mode, wall time otherwise.
     pub at_ms: i64,
@@ -167,8 +167,8 @@ impl Backend {
             Self::Paper(paper) => {
                 let snapshot = paper.broker.snapshot(account_hash).await?;
                 Ok(Some(PaperLedger {
-                    realized_pnl: money(snapshot.ledger.realized_pnl),
-                    fees: money(snapshot.ledger.fees),
+                    realized_pnl: money_decimal(snapshot.ledger.realized_pnl),
+                    fees: money_decimal(snapshot.ledger.fees),
                     model_version: snapshot.model_version,
                     at_ms: snapshot.at_ms,
                     event_sequence: snapshot.event_sequence,
@@ -491,6 +491,7 @@ impl Paper {
     /// The account's orders entered inside the window, in Schwab's shape,
     /// oldest first.
     async fn orders(&self, name: &str, params: &OrdersParams) -> Result<Vec<Order>, ToolFailure> {
+        params.validate()?;
         const PAGE: u32 = 1000;
         let from = params.from_entered_time.timestamp_millis();
         let to = params.to_entered_time.timestamp_millis();
@@ -499,6 +500,7 @@ impl Paper {
         loop {
             let page = self.broker.orders(name, after, PAGE).await?;
             let last = page.len() < PAGE as usize;
+            let mut matched = Vec::new();
             for order in page {
                 after = order
                     .order_id
@@ -511,7 +513,26 @@ impl Paper {
                 if params.status.is_some_and(|wanted| wanted != status) {
                     continue;
                 }
-                orders.push(self.order(order).await?);
+                matched.push(order);
+                if params
+                    .max_results
+                    .is_some_and(|max| orders.len() + matched.len() >= max as usize)
+                {
+                    break;
+                }
+            }
+            let filled_ids: Vec<String> = matched
+                .iter()
+                .filter(|o| !o.filled_quantity.is_zero())
+                .map(|o| o.order_id.clone())
+                .collect();
+            let fills_by_order = self.broker.fills_for_orders(name, &filled_ids).await?;
+            for order in matched {
+                let fills = fills_by_order
+                    .get(&order.order_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                orders.push(shaped("paper order", order_json(&order, fills))?);
                 if params
                     .max_results
                     .is_some_and(|max| orders.len() >= max as usize)
@@ -623,6 +644,11 @@ fn schwab_time(ms: i64) -> Option<String> {
 /// Cents, as Schwab reports money.
 fn money(value: Decimal) -> f64 {
     value.round_dp(2).to_f64().unwrap_or(f64::NAN)
+}
+
+/// Cents as exact decimal for MCP ledger fields.
+fn money_decimal(value: Decimal) -> Decimal {
+    value.round_dp(2).normalize()
 }
 
 /// Parse a venue answer through the Schwab type it imitates, so a paper

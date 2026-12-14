@@ -28,9 +28,11 @@ use rustyschwab::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
+    time::Duration,
 };
+use tokio::sync::watch;
 
 /// Bound on both the delivery lag of the last delta (`received - broker`)
 /// and its age (`now - received`) for a snapshot to be `fresh`.
@@ -55,6 +57,9 @@ struct CacheState {
     /// this host's clock is behind Schwab's by at least that much, which
     /// would understate every lag; lags are judged with it added back.
     least_lag: Option<i64>,
+    /// Monotonic update sequence bumped on every mutation to snapshots/events:
+    /// the `revision` cursor `stream_wait` returns and accepts.
+    seq: u64,
 }
 impl CacheState {
     /// Delivery lag of `entry`'s last delta, corrected for this host's clock
@@ -79,6 +84,7 @@ struct Entry {
     received: i64,
     broker: i64,
     generation: u64,
+    updated_seq: u64,
 }
 impl CacheState {
     /// The first freshness condition an entry fails, or `None` when fresh.
@@ -123,12 +129,45 @@ fn schwab_mcp_digest(value: &Value) -> String {
             .as_bytes(),
     )
 }
+/// Keys one `stream_wait` may name.
+pub const MAX_WAIT_KEYS: usize = 1000;
+
 /// Keys kept across all non-activity services before the oldest are evicted.
 const MAX_SNAPSHOTS: usize = 10_000;
+
+/// Where a [`StreamCache::wait`] starts looking for updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitAfter {
+    /// Updates made after the call starts.
+    Now,
+    /// Updates with a revision after this one: the cursor that never misses.
+    Revision(u64),
+    /// Updates received after this host time in epoch milliseconds. Kept
+    /// for compatibility: an update received later in the same millisecond
+    /// as the previous read is not reported.
+    ReceivedAfter(i64),
+}
+
+/// [`WaitAfter`] resolved against the cache at the start of a wait.
+#[derive(Clone, Copy)]
+enum After {
+    Revision(u64),
+    ReceivedAfter(i64),
+}
+
+#[derive(Clone)]
+struct Revision(Arc<watch::Sender<u64>>);
+
+impl Default for Revision {
+    fn default() -> Self {
+        Self(Arc::new(watch::channel(0).0))
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct StreamCache {
     inner: Arc<RwLock<CacheState>>,
+    revision: Revision,
 }
 impl std::fmt::Debug for StreamCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -144,18 +183,24 @@ impl StreamCache {
     pub fn new() -> Self {
         Self::default()
     }
+    fn notify(&self) {
+        self.revision.0.send_modify(|n| *n = n.wrapping_add(1));
+    }
     /// Adopt the stream status the feeder just received: the only way the
     /// cache moves to a new generation.
     pub fn update_status(&self, status: StreamStatus) {
-        let mut cache = self.inner.write();
-        if !status.ready || status.generation != cache.status.generation {
-            cache.snapshots.clear();
-            cache.baselines.clear();
-            cache.baseline_missing.clear();
-            cache.reconciled_generation = None;
-            cache.least_lag = None;
+        {
+            let mut cache = self.inner.write();
+            if !status.ready || status.generation != cache.status.generation {
+                cache.snapshots.clear();
+                cache.baselines.clear();
+                cache.baseline_missing.clear();
+                cache.reconciled_generation = None;
+                cache.least_lag = None;
+            }
+            cache.status = status;
         }
-        cache.status = status;
+        self.notify();
     }
     /// A reader saw the live stream: if it is not ready, or already past
     /// the feeder's generation, nothing cached is current. The cache stays
@@ -167,84 +212,129 @@ impl StreamCache {
         }
     }
     fn put(&self, service: String, key: String, value: Value, broker: i64) {
-        let mut cache = self.inner.write();
-        let now = chrono::Utc::now().timestamp_millis();
-        let generation = cache.status.generation;
-        if service == "ACCT_ACTIVITY" {
-            // Schwab may resend activity after a reconnect; the same
-            // message is logged once.
-            let digest = schwab_mcp_digest(&value);
-            if cache.event_digests.insert(digest.clone(), ()).is_some() {
-                return;
-            }
-            if cache.events.len() == 1024 {
-                if let Some(evicted) = cache.events.pop_front()
-                    && let Some(old) = evicted.get("digest").and_then(Value::as_str)
+        let updated = {
+            let mut cache = self.inner.write();
+            let now = chrono::Utc::now().timestamp_millis();
+            let generation = cache.status.generation;
+            if service == "ACCT_ACTIVITY" {
+                // Schwab may resend activity after a reconnect; the same
+                // message is logged once.
+                let digest = schwab_mcp_digest(&value);
+                if cache.event_digests.insert(digest.clone(), ()).is_some() {
+                    false
+                } else {
+                    if cache.events.len() == 1024 {
+                        if let Some(evicted) = cache.events.pop_front()
+                            && let Some(old) = evicted.get("digest").and_then(Value::as_str)
+                        {
+                            cache.event_digests.remove(old);
+                        }
+                        cache.events_evicted += 1;
+                    }
+                    cache.seq = cache.seq.wrapping_add(1);
+                    let revision = cache.seq;
+                    cache.events.push_back(json!({
+                        "revision": revision,
+                        "digest": digest,
+                        "receivedAt": now,
+                        "brokerTimestamp": broker,
+                        "generation": generation,
+                        "content": value,
+                    }));
+                    true
+                }
+            } else {
+                if cache.snapshots.len() >= MAX_SNAPSHOTS
+                    && !cache
+                        .snapshots
+                        .contains_key(&(service.clone(), key.clone()))
                 {
-                    cache.event_digests.remove(old);
+                    // Evict the least recently updated tenth in one pass, so a
+                    // churning key set costs one scan per thousand new keys rather
+                    // than one per key.
+                    let mut by_age: Vec<_> = cache
+                        .snapshots
+                        .iter()
+                        .map(|(k, e)| (e.received, k.clone()))
+                        .collect();
+                    let evict = MAX_SNAPSHOTS / 10;
+                    by_age.select_nth_unstable_by_key(evict - 1, |(received, _)| *received);
+                    for (_, stale) in by_age.into_iter().take(evict) {
+                        cache.snapshots.remove(&stale);
+                    }
                 }
-                cache.events_evicted += 1;
-            }
-            cache.events.push_back(json!({
-                "digest": digest,
-                "receivedAt": now,
-                "brokerTimestamp": broker,
-                "generation": generation,
-                "content": value,
-            }));
-            return;
-        }
-        if cache.snapshots.len() >= MAX_SNAPSHOTS
-            && !cache
-                .snapshots
-                .contains_key(&(service.clone(), key.clone()))
-        {
-            // Evict the least recently updated tenth in one pass, so a
-            // churning key set costs one scan per thousand new keys rather
-            // than one per key.
-            let mut by_age: Vec<_> = cache
-                .snapshots
-                .iter()
-                .map(|(k, e)| (e.received, k.clone()))
-                .collect();
-            let evict = MAX_SNAPSHOTS / 10;
-            by_age.select_nth_unstable_by_key(evict - 1, |(received, _)| *received);
-            for (_, stale) in by_age.into_iter().take(evict) {
-                cache.snapshots.remove(&stale);
-            }
-        }
-        if broker > 0 {
-            let lag = now.saturating_sub(broker);
-            cache.least_lag = Some(cache.least_lag.map_or(lag, |least| least.min(lag)));
-        }
-        let merge = service.starts_with("LEVELONE_");
-        let entry = cache
-            .snapshots
-            .entry((service, key))
-            .or_insert_with(|| Entry {
-                value: json!({}),
-                field_times: HashMap::new(),
-                received: now,
-                broker,
-                generation,
-            });
-        if broker < entry.broker {
-            return;
-        }
-        if merge {
-            if let (Some(old), Some(new)) = (entry.value.as_object_mut(), value.as_object()) {
-                for (k, v) in new {
-                    old.insert(k.clone(), v.clone());
-                    entry.field_times.insert(k.clone(), now);
+                if broker > 0 {
+                    let lag = now.saturating_sub(broker);
+                    cache.least_lag = Some(cache.least_lag.map_or(lag, |least| least.min(lag)));
+                }
+                let merge = service.starts_with("LEVELONE_");
+                let existing_broker = cache
+                    .snapshots
+                    .get(&(service.clone(), key.clone()))
+                    .map(|e| e.broker);
+                if existing_broker.is_some_and(|prev| broker < prev) {
+                    false
+                } else {
+                    cache.seq = cache.seq.wrapping_add(1);
+                    let seq = cache.seq;
+                    let entry = cache
+                        .snapshots
+                        .entry((service, key))
+                        .or_insert_with(|| Entry {
+                            value: json!({}),
+                            field_times: HashMap::new(),
+                            received: now,
+                            broker,
+                            generation,
+                            updated_seq: seq,
+                        });
+                    if merge {
+                        if let (Some(old), Some(new)) =
+                            (entry.value.as_object_mut(), value.as_object())
+                        {
+                            for (k, v) in new {
+                                old.insert(k.clone(), v.clone());
+                                entry.field_times.insert(k.clone(), now);
+                            }
+                        }
+                    } else {
+                        entry.value = value;
+                        entry.field_times.clear();
+                    }
+                    entry.received = now;
+                    entry.broker = broker;
+                    entry.generation = generation;
+                    entry.updated_seq = seq;
+                    true
                 }
             }
-        } else {
-            entry.value = value;
-            entry.field_times.clear();
+        };
+        if updated {
+            self.notify();
         }
-        entry.received = now;
-        entry.broker = broker;
-        entry.generation = generation;
+    }
+    fn snapshot_value(
+        cache: &CacheState,
+        service: &str,
+        key: &str,
+        entry: &Entry,
+        now: i64,
+    ) -> Value {
+        let age = now.saturating_sub(entry.received).max(0);
+        let baseline = cache.baselines.get(&(service.to_owned(), key.to_owned()));
+        let stale_reason = cache.stale_reason(service, key, entry, baseline.is_some(), now);
+        json!({
+            "content": entry.value,
+            "receivedAt": entry.received,
+            "brokerTimestamp": entry.broker,
+            "generation": entry.generation,
+            "ageMs": age,
+            "lagMs": cache.lag(entry),
+            "fresh": stale_reason.is_none(),
+            "staleReason": stale_reason,
+            "fieldUpdatedAt": entry.field_times,
+            "restBaseline": baseline,
+        })
     }
     pub fn snapshot(&self, service: &str, keys: Option<&[String]>) -> HashMap<String, Value> {
         let cache = self.inner.read();
@@ -254,24 +344,165 @@ impl StreamCache {
             .iter()
             .filter(|((svc, k), _)| svc == service && keys.is_none_or(|ks| ks.contains(k)))
             .map(|((_, key), entry)| {
-                let age = now.saturating_sub(entry.received).max(0);
-                let baseline = cache.baselines.get(&(service.to_owned(), key.clone()));
-                let stale_reason = cache.stale_reason(service, key, entry, baseline.is_some(), now);
-                let snapshot = json!({
-                    "content": entry.value,
-                    "receivedAt": entry.received,
-                    "brokerTimestamp": entry.broker,
-                    "generation": entry.generation,
-                    "ageMs": age,
-                    "lagMs": cache.lag(entry),
-                    "fresh": stale_reason.is_none(),
-                    "staleReason": stale_reason,
-                    "fieldUpdatedAt": entry.field_times,
-                    "restBaseline": baseline,
-                });
-                (key.clone(), snapshot)
+                (
+                    key.clone(),
+                    Self::snapshot_value(&cache, service, key, entry, now),
+                )
             })
             .collect()
+    }
+    /// Wait up to `timeout` for updates in `service` (optionally restricted to
+    /// `keys`) newer than `after`. Returns `(payload, timed_out)`.
+    ///
+    /// Every payload carries `revision`, the cache's update sequence as of
+    /// the read that produced it; passing it back as
+    /// [`WaitAfter::Revision`] reports exactly the updates made after that
+    /// read, so back-to-back waits never miss or repeat one.
+    pub async fn wait(
+        &self,
+        service: &str,
+        keys: Option<&HashSet<String>>,
+        after: WaitAfter,
+        timeout: Duration,
+    ) -> (Value, bool) {
+        let mut rx = self.revision.0.subscribe();
+        rx.borrow_and_update();
+        let current = self.inner.read().seq;
+        // A cursor ahead of the cache was issued before the cache was
+        // rebuilt (a server restart): everything held now is new to it.
+        let after = match after {
+            WaitAfter::Now => After::Revision(current),
+            WaitAfter::Revision(rev) if rev > current => After::Revision(0),
+            WaitAfter::Revision(rev) => After::Revision(rev),
+            WaitAfter::ReceivedAfter(ts) => After::ReceivedAfter(ts),
+        };
+        let activity = service == "ACCT_ACTIVITY";
+        // The sequence the last empty look saw: a wake that changed nothing
+        // is answered without scanning, and a timeout reports it.
+        let mut checked: Option<u64> = None;
+        let mut collect = || -> Option<Value> {
+            let cache = self.inner.read();
+            if checked == Some(cache.seq) {
+                return None;
+            }
+            checked = Some(cache.seq);
+            if activity {
+                let matching: Vec<Value> = cache
+                    .events
+                    .iter()
+                    .filter(|ev| match after {
+                        After::Revision(rev) => ev
+                            .get("revision")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|at| at > rev),
+                        After::ReceivedAfter(ts) => ev
+                            .get("receivedAt")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|at| at > ts),
+                    })
+                    .cloned()
+                    .collect();
+                if matching.is_empty() {
+                    return None;
+                }
+                let latest = matching
+                    .iter()
+                    .filter_map(|ev| ev.get("receivedAt").and_then(Value::as_i64))
+                    .max();
+                return Some(json!({
+                    "service": service,
+                    "events": matching,
+                    "evicted": cache.events_evicted,
+                    "lostMessages": cache.status.lost_messages,
+                    "reconciliationRequired": cache.reconciled_generation != Some(cache.status.generation),
+                    "latestReceivedAt": latest,
+                    "revision": cache.seq,
+                    "timedOut": false,
+                }));
+            }
+            let newer = |entry: &Entry| match after {
+                After::Revision(rev) => entry.updated_seq > rev,
+                After::ReceivedAfter(ts) => entry.received > ts,
+            };
+            // With `keys`, look each one up instead of scanning every
+            // service's snapshots under the lock.
+            let matched: Vec<(&String, &Entry)> = match keys {
+                Some(keys) => keys
+                    .iter()
+                    .filter_map(|key| {
+                        cache
+                            .snapshots
+                            .get_key_value(&(service.to_owned(), key.clone()))
+                            .map(|((_, key), entry)| (key, entry))
+                    })
+                    .filter(|(_, entry)| newer(entry))
+                    .collect(),
+                None => cache
+                    .snapshots
+                    .iter()
+                    .filter(|((svc, _), entry)| svc == service && newer(entry))
+                    .map(|((_, key), entry)| (key, entry))
+                    .collect(),
+            };
+            if matched.is_empty() {
+                return None;
+            }
+            let now = chrono::Utc::now().timestamp_millis();
+            let latest = matched.iter().map(|(_, entry)| entry.received).max();
+            let entries: HashMap<&String, Value> = matched
+                .into_iter()
+                .map(|(key, entry)| (key, Self::snapshot_value(&cache, service, key, entry, now)))
+                .collect();
+            Some(json!({
+                "service": service,
+                "count": entries.len(),
+                "entries": entries,
+                "latestReceivedAt": latest,
+                "revision": cache.seq,
+                "timedOut": false,
+            }))
+        };
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(payload) = collect() {
+                return (payload, false);
+            }
+            match tokio::time::timeout_at(deadline, rx.changed()).await {
+                Ok(Ok(())) => continue,
+                _ => break,
+            }
+        }
+        // Nothing matched up to the last look, so resuming from it misses
+        // nothing; an update since then has a later revision.
+        let revision = checked.unwrap_or(current);
+        let latest = match after {
+            After::ReceivedAfter(ts) => Some(ts),
+            After::Revision(_) => None,
+        };
+        let empty = if activity {
+            let cache = self.inner.read();
+            json!({
+                "service": service,
+                "events": [],
+                "evicted": cache.events_evicted,
+                "lostMessages": cache.status.lost_messages,
+                "reconciliationRequired": cache.reconciled_generation != Some(cache.status.generation),
+                "latestReceivedAt": latest,
+                "revision": revision,
+                "timedOut": true,
+            })
+        } else {
+            json!({
+                "service": service,
+                "count": 0,
+                "entries": {},
+                "latestReceivedAt": latest,
+                "revision": revision,
+                "timedOut": true,
+            })
+        };
+        (empty, true)
     }
     /// The bounded account-activity log. `reconciliationRequired` is false
     /// only once REST reconciliation has vouched for the current stream
@@ -334,25 +565,33 @@ impl StreamCache {
                 }
             }
         }
-        let entry = cache
-            .snapshots
-            .entry((service.into(), key.into()))
-            .or_insert_with(|| Entry {
-                value: json!({}),
-                field_times: HashMap::new(),
-                received: now,
-                broker,
-                generation,
-            });
-        // REST has no stream sequence barrier. Preserve deltas received during
-        // recovery; fill only missing fields and expose both source timestamps.
-        for (field, value) in content.as_object().unwrap() {
-            if entry.value.get(field).is_none() {
-                entry.value[field] = value.clone();
-                entry.field_times.insert(field.clone(), now);
+        {
+            cache.seq = cache.seq.wrapping_add(1);
+            let seq = cache.seq;
+            let entry = cache
+                .snapshots
+                .entry((service.into(), key.into()))
+                .or_insert_with(|| Entry {
+                    value: json!({}),
+                    field_times: HashMap::new(),
+                    received: now,
+                    broker,
+                    generation,
+                    updated_seq: seq,
+                });
+            // REST has no stream sequence barrier. Preserve deltas received during
+            // recovery; fill only missing fields and expose both source timestamps.
+            for (field, value) in content.as_object().unwrap() {
+                if entry.value.get(field).is_none() {
+                    entry.value[field] = value.clone();
+                    entry.field_times.insert(field.clone(), now);
+                    entry.updated_seq = seq;
+                }
             }
+            cache.baselines.insert((service.into(), key.into()), quote);
         }
-        cache.baselines.insert((service.into(), key.into()), quote);
+        drop(cache);
+        self.notify();
         true
     }
     /// Record that Schwab's REST quotes have no entry for `key`.
@@ -415,12 +654,15 @@ impl StreamCache {
             .retain(|(svc, key), _| svc != service || !keys.contains(key));
     }
     pub fn clear(&self) {
-        let mut cache = self.inner.write();
-        cache.snapshots.clear();
-        cache.status.ready = false;
-        cache.baselines.clear();
-        cache.baseline_missing.clear();
-        cache.reconciled_generation = None;
+        {
+            let mut cache = self.inner.write();
+            cache.snapshots.clear();
+            cache.status.ready = false;
+            cache.baselines.clear();
+            cache.baseline_missing.clear();
+            cache.reconciled_generation = None;
+        }
+        self.notify();
     }
 }
 /// Feeds deltas continuously while REST recovery runs independently. A new
@@ -984,5 +1226,228 @@ mod tests {
         assert_eq!(events["events"].as_array().unwrap().len(), 1024);
         assert_eq!(events["evicted"], 1);
         assert_eq!(events["reconciliationRequired"], true);
+    }
+
+    /// An update received in the same millisecond as the read before it is
+    /// invisible to the timestamp cursor but not to the revision cursor.
+    #[tokio::test]
+    async fn the_revision_cursor_reports_an_update_in_the_same_millisecond() {
+        let cache = StreamCache::new();
+        cache.update_status(StreamStatus {
+            ready: true,
+            generation: 1,
+            ..Default::default()
+        });
+        let now = chrono::Utc::now().timestamp_millis();
+        cache.put(
+            "LEVELONE_EQUITIES".into(),
+            "AAPL".into(),
+            json!({"bidPrice": 1}),
+            now,
+        );
+        let (first, _) = cache
+            .wait(
+                "LEVELONE_EQUITIES",
+                None,
+                WaitAfter::Revision(0),
+                Duration::from_millis(10),
+            )
+            .await;
+        let ts = first["latestReceivedAt"].as_i64().unwrap();
+        let revision = first["revision"].as_u64().unwrap();
+        assert_eq!(first["count"], 1);
+
+        cache.put(
+            "LEVELONE_EQUITIES".into(),
+            "MSFT".into(),
+            json!({"bidPrice": 2}),
+            now,
+        );
+        // Pin the receipt to the first read's millisecond.
+        cache
+            .inner
+            .write()
+            .snapshots
+            .get_mut(&("LEVELONE_EQUITIES".into(), "MSFT".into()))
+            .unwrap()
+            .received = ts;
+        let (by_time, timed_out) = cache
+            .wait(
+                "LEVELONE_EQUITIES",
+                None,
+                WaitAfter::ReceivedAfter(ts),
+                Duration::from_millis(10),
+            )
+            .await;
+        assert!(timed_out, "{by_time}");
+        let (by_revision, timed_out) = cache
+            .wait(
+                "LEVELONE_EQUITIES",
+                None,
+                WaitAfter::Revision(revision),
+                Duration::from_millis(10),
+            )
+            .await;
+        assert!(!timed_out);
+        assert_eq!(by_revision["count"], 1);
+        assert_eq!(by_revision["entries"]["MSFT"]["content"]["bidPrice"], 2);
+        let next = by_revision["revision"].as_u64().unwrap();
+        assert!(next > revision);
+
+        // Resuming from the latest revision repeats nothing, and a timeout
+        // hands back a cursor that still misses nothing.
+        let (quiet, timed_out) = cache
+            .wait(
+                "LEVELONE_EQUITIES",
+                None,
+                WaitAfter::Revision(next),
+                Duration::from_millis(10),
+            )
+            .await;
+        assert!(timed_out);
+        assert_eq!(quiet["revision"], next);
+    }
+
+    /// Keys narrow the wait, activity events carry their revision, and a
+    /// cursor from before a restart (ahead of the cache) reports everything.
+    #[tokio::test]
+    async fn waits_filter_by_key_and_resume_activity_by_revision() {
+        let cache = StreamCache::new();
+        cache.update_status(StreamStatus {
+            ready: true,
+            generation: 1,
+            ..Default::default()
+        });
+        let now = chrono::Utc::now().timestamp_millis();
+        for key in ["AAPL", "MSFT", "NVDA"] {
+            cache.put(
+                "LEVELONE_EQUITIES".into(),
+                key.into(),
+                json!({"bidPrice": 1}),
+                now,
+            );
+        }
+        let keys: HashSet<String> = ["MSFT".to_owned(), "ZZZZ".to_owned()].into();
+        let (narrow, _) = cache
+            .wait(
+                "LEVELONE_EQUITIES",
+                Some(&keys),
+                WaitAfter::Revision(0),
+                Duration::from_millis(10),
+            )
+            .await;
+        assert_eq!(narrow["count"], 1, "{narrow}");
+        assert!(narrow["entries"]["MSFT"].is_object());
+
+        let (restarted, _) = cache
+            .wait(
+                "LEVELONE_EQUITIES",
+                None,
+                WaitAfter::Revision(u64::MAX),
+                Duration::from_millis(10),
+            )
+            .await;
+        assert_eq!(restarted["count"], 3, "{restarted}");
+
+        cache.put(
+            "ACCT_ACTIVITY".into(),
+            "Account Activity".into(),
+            json!({"seq": 1}),
+            1,
+        );
+        let (first, _) = cache
+            .wait(
+                "ACCT_ACTIVITY",
+                None,
+                WaitAfter::Revision(0),
+                Duration::from_millis(10),
+            )
+            .await;
+        let events = first["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["revision"], first["revision"]);
+        cache.put(
+            "ACCT_ACTIVITY".into(),
+            "Account Activity".into(),
+            json!({"seq": 2}),
+            2,
+        );
+        let (second, _) = cache
+            .wait(
+                "ACCT_ACTIVITY",
+                None,
+                WaitAfter::Revision(first["revision"].as_u64().unwrap()),
+                Duration::from_millis(10),
+            )
+            .await;
+        let events = second["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1, "{second}");
+        assert_eq!(events[0]["content"]["seq"], 2);
+    }
+
+    #[tokio::test]
+    async fn stream_wait_wakes_on_revision_without_polling() {
+        let cache = StreamCache::new();
+        cache.update_status(StreamStatus {
+            ready: true,
+            generation: 1,
+            lost_messages: 0,
+            ..Default::default()
+        });
+        let writer = cache.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let now = chrono::Utc::now().timestamp_millis();
+            writer.put(
+                "LEVELONE_EQUITIES".into(),
+                "AAPL".into(),
+                json!({"bidPrice": 200.0}),
+                now,
+            );
+        });
+        let (payload, timed_out) = cache
+            .wait(
+                "LEVELONE_EQUITIES",
+                None,
+                WaitAfter::Now,
+                Duration::from_millis(500),
+            )
+            .await;
+        assert!(!timed_out);
+        assert_eq!(payload["count"], 1);
+        assert_eq!(payload["entries"]["AAPL"]["content"]["bidPrice"], 200.0);
+        let ts = payload["latestReceivedAt"].as_i64().unwrap();
+
+        let (same, timed_out_again) = cache
+            .wait(
+                "LEVELONE_EQUITIES",
+                None,
+                WaitAfter::ReceivedAfter(ts),
+                Duration::from_millis(20),
+            )
+            .await;
+        assert!(timed_out_again);
+        assert_eq!(same["count"], 0);
+
+        let writer2 = cache.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            writer2.put(
+                "ACCT_ACTIVITY".into(),
+                "Account Activity".into(),
+                json!({"seq": 42}),
+                123,
+            );
+        });
+        let (act, act_timeout) = cache
+            .wait(
+                "ACCT_ACTIVITY",
+                None,
+                WaitAfter::Now,
+                Duration::from_millis(500),
+            )
+            .await;
+        assert!(!act_timeout);
+        assert_eq!(act["events"].as_array().unwrap().len(), 1);
     }
 }

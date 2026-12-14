@@ -139,9 +139,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // SERVICE 13: Account Activity
     // ═══════════════════════════════════════════════════════
     println!("📊 [13/13] Subscribing to Account Activity");
-    stream_client
-        .subscribe(StreamService::AcctActivity, vec![])
-        .await?;
+    stream_client.subscribe_account_activity().await?;
     println!();
 
     println!("═══════════════════════════════════════════════════");
