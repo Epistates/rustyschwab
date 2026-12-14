@@ -167,3 +167,184 @@ async fn stream_wait_bounds_timeout_and_times_out_cleanly() {
     .await;
     assert_eq!(too_long["error"]["code"], "invalid_arguments", "{too_long}");
 }
+
+fn minute_bars(base: i64, n: usize) -> Vec<Value> {
+    (0..n)
+        .map(|i| {
+            let p = 100.0 + (i % 7) as f64;
+            mk_bar(base + (i as i64) * 60_000, p, p + 0.5, p - 0.5, p, 10_000)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn signals_off_a_bar_or_off_the_run_symbols_are_refused_naming_the_first() {
+    let (server, _dir) = plain_server();
+    let base = 1_767_625_200_000_i64;
+    let run = |orders: Value| {
+        call(
+            &server,
+            "run_backtest",
+            json!({
+                "symbols": ["MSFT"],
+                "candles": {"MSFT": minute_bars(base, 3)},
+                "strategy": {"kind": "signals", "orders": orders},
+                "simulation": {"execution_latency_ms": 0}
+            }),
+        )
+    };
+
+    let off_bar = run(json!([
+        {"symbol": "MSFT", "at_ms": base, "side": "BUY", "quantity": "1"},
+        {"symbol": "MSFT", "at_ms": base + 30_000, "side": "SELL", "quantity": "1"},
+        {"symbol": "MSFT", "at_ms": base + 1, "side": "SELL", "quantity": "1"}
+    ]))
+    .await;
+    assert_eq!(off_bar["error"]["code"], "invalid_arguments", "{off_bar}");
+    let message = off_bar["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("signals[1] (MSFT at_ms "), "{message}");
+
+    let other_symbol = run(json!([
+        {"symbol": "MSFT", "at_ms": base, "side": "BUY", "quantity": "1"},
+        {"symbol": "aapl", "at_ms": base, "side": "BUY", "quantity": "1"}
+    ]))
+    .await;
+    assert_eq!(
+        other_symbol["error"]["code"], "invalid_arguments",
+        "{other_symbol}"
+    );
+    let message = other_symbol["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("signals[1] names AAPL"), "{message}");
+
+    let too_many: Vec<Value> = (0..10_001)
+        .map(|_| json!({"symbol": "MSFT", "at_ms": base, "side": "BUY", "quantity": "1"}))
+        .collect();
+    let capped = run(json!(too_many)).await;
+    assert_eq!(capped["error"]["code"], "invalid_arguments", "{capped}");
+}
+
+#[tokio::test]
+async fn simulation_settings_the_paper_venue_refuses_are_invalid_arguments() {
+    let (server, _dir) = plain_server();
+    let base = 1_767_625_200_000_i64;
+    let run = |simulation: Value| {
+        call(
+            &server,
+            "run_backtest",
+            json!({
+                "symbols": ["MSFT"],
+                "candles": {"MSFT": minute_bars(base, 3)},
+                "strategy": {"kind": "buy_and_hold", "position_size": "1"},
+                "simulation": simulation
+            }),
+        )
+    };
+    for (simulation, field) in [
+        (json!({"fee_per_share": "-1"}), "fee_per_share"),
+        (json!({"sell_fee_bps": "101"}), "sell_fee_bps"),
+        (
+            json!({"execution_latency_ms": 60_001}),
+            "execution_latency_ms",
+        ),
+    ] {
+        let refused = run(simulation).await;
+        assert_eq!(refused["error"]["code"], "invalid_arguments", "{refused}");
+        assert_eq!(refused["error"]["disposition"], "fix_arguments");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains(field), "{message}");
+    }
+    // A combination only the venue checks (a collar narrower than the
+    // slippage) is the caller's to fix too, not an internal failure.
+    let narrow = run(json!({"slippage_bps": "10", "market_collar_bps": "5"})).await;
+    assert_eq!(narrow["error"]["code"], "invalid_arguments", "{narrow}");
+    assert!(
+        narrow["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("refused the simulation settings"),
+        "{narrow}"
+    );
+
+    let rich = call(
+        &server,
+        "run_backtest",
+        json!({
+            "symbols": ["MSFT"],
+            "candles": {"MSFT": minute_bars(base, 3)},
+            "starting_cash": "1000000000001",
+            "strategy": {"kind": "buy_and_hold", "position_size": "1"}
+        }),
+    )
+    .await;
+    assert_eq!(rich["error"]["code"], "invalid_arguments", "{rich}");
+}
+
+#[tokio::test]
+async fn a_run_over_the_total_bar_cap_across_symbols_is_refused() {
+    let (server, _dir) = plain_server();
+    let base = 1_767_625_200_000_i64;
+    // Five symbols at 20 001 bars each: under the per-symbol cap, over the
+    // total.
+    let symbols = ["A", "B", "C", "D", "E"];
+    let bars = minute_bars(base, 20_001);
+    let candles: serde_json::Map<String, Value> = symbols
+        .iter()
+        .map(|s| ((*s).to_owned(), json!(bars)))
+        .collect();
+    let refused = call(
+        &server,
+        "run_backtest",
+        json!({
+            "symbols": symbols,
+            "candles": candles,
+            "strategy": {"kind": "buy_and_hold"}
+        }),
+    )
+    .await;
+    assert_eq!(refused["error"]["code"], "invalid_arguments", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("max is 100000"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn stream_wait_takes_one_cursor_and_a_bounded_key_list() {
+    let (server, _dir) = plain_server();
+    let first = call(
+        &server,
+        "stream_wait",
+        json!({"service": "LEVELONE_EQUITIES", "timeout_ms": 10}),
+    )
+    .await;
+    let revision = first["data"]["revision"].as_u64().expect("a revision");
+    let resumed = call(
+        &server,
+        "stream_wait",
+        json!({"service": "LEVELONE_EQUITIES", "timeout_ms": 10, "after_revision": revision}),
+    )
+    .await;
+    assert_eq!(resumed["data"]["timedOut"], true, "{resumed}");
+    assert_eq!(resumed["data"]["revision"], revision);
+
+    let both = call(
+        &server,
+        "stream_wait",
+        json!({"service": "LEVELONE_EQUITIES", "timeout_ms": 10,
+               "after_revision": 0, "after_timestamp_ms": 0}),
+    )
+    .await;
+    assert_eq!(both["error"]["code"], "invalid_arguments", "{both}");
+
+    let keys: Vec<String> = (0..1001).map(|i| format!("K{i}")).collect();
+    let too_many = call(
+        &server,
+        "stream_wait",
+        json!({"service": "LEVELONE_EQUITIES", "timeout_ms": 10, "keys": keys}),
+    )
+    .await;
+    assert_eq!(too_many["error"]["code"], "invalid_arguments", "{too_many}");
+}

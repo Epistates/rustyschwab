@@ -40,7 +40,7 @@ use crate::preflight;
 use crate::projection;
 use crate::query::{FlexibleTime, OrdersQuery, PriceHistoryQuery, TransactionsQuery};
 use crate::status::{self, SessionCalendar};
-use crate::stream_cache::{StreamCache, spawn_recovering_cache_feeder};
+use crate::stream_cache::{self, StreamCache, spawn_recovering_cache_feeder};
 
 mod hub;
 pub use hub::{
@@ -1429,9 +1429,14 @@ impl SchwabMcp {
     }
 
     /// Wait reactively (up to `timeout_ms`, default 5000, max 30000) for new
-    /// updates in `service` (`keys` optional). Pass `after_timestamp_ms` from
-    /// the previous `latestReceivedAt` so back-to-back calls never miss updates
-    /// between calls; returns immediately if matching updates already arrived.
+    /// updates in `service` (`keys` optional, at most 1000). Every result
+    /// carries `revision`; pass it back as `after_revision` so back-to-back
+    /// calls never miss or repeat an update. Without either cursor the wait
+    /// reports updates made after the call starts, and returns immediately
+    /// if matching updates already arrived. `after_timestamp_ms` (the
+    /// previous `latestReceivedAt`) still works but can miss an update
+    /// received in the same millisecond as the previous read; give one
+    /// cursor, not both.
     #[tool(
         read_only = true,
         destructive = false,
@@ -1444,6 +1449,7 @@ impl SchwabMcp {
         keys: Option<Vec<String>>,
         timeout_ms: Option<u64>,
         after_timestamp_ms: Option<i64>,
+        after_revision: Option<u64>,
     ) -> McpResult<ToolResult> {
         contract::run("stream_wait", async {
             let ms = timeout_ms.unwrap_or(5_000);
@@ -1453,6 +1459,28 @@ impl SchwabMcp {
                     order_status::MAX_WAIT_MS
                 )));
             }
+            if keys
+                .as_ref()
+                .is_some_and(|keys| keys.len() > stream_cache::MAX_WAIT_KEYS)
+            {
+                return Err(ToolFailure::invalid_arguments(format!(
+                    "keys lists at most {} entries",
+                    stream_cache::MAX_WAIT_KEYS
+                )));
+            }
+            let after = match (after_revision, after_timestamp_ms) {
+                (Some(_), Some(_)) => {
+                    return Err(ToolFailure::invalid_arguments(
+                        "give after_revision or after_timestamp_ms, not both; \
+                         after_revision never misses an update",
+                    ));
+                }
+                (Some(revision), None) => stream_cache::WaitAfter::Revision(revision),
+                (None, Some(ts)) => stream_cache::WaitAfter::ReceivedAfter(ts),
+                (None, None) => stream_cache::WaitAfter::Now,
+            };
+            let keys: Option<std::collections::HashSet<String>> =
+                keys.map(|keys| keys.into_iter().collect());
             if let Some(client) = self.stream.read().await.as_ref() {
                 self.cache.observe_live(&client.status());
             }
@@ -1460,8 +1488,8 @@ impl SchwabMcp {
                 .cache
                 .wait(
                     service.as_str(),
-                    keys.as_deref(),
-                    after_timestamp_ms,
+                    keys.as_ref(),
+                    after,
                     std::time::Duration::from_millis(ms),
                 )
                 .await;

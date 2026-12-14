@@ -18,8 +18,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
-use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use rust_decimal::{Decimal, RoundingStrategy};
 use rustyschwab::performance::{self, Fill, PerformanceOptions, PerformanceReport, Side};
 use rustyschwab_types::accounts::Position;
 use rustyschwab_types::common::{AssetType, parse_schwab_time};
@@ -187,6 +187,43 @@ struct Extraction {
     /// leg, an instruction that is neither a buy nor a sell, or an asset
     /// this tool does not value.
     skipped: usize,
+    /// Everything each order executed, by order id, whether or not its
+    /// executions became fills: what a fee Schwab charges the whole order
+    /// is apportioned against.
+    executed: HashMap<String, Volume>,
+}
+
+/// How much an order, or the part of it that became fills, executed.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Volume {
+    quantity: Decimal,
+    /// Quantity times price times multiplier (1 for an asset this tool
+    /// does not value).
+    notional: Decimal,
+    /// An execution had a quantity but no price, so `notional` is partial.
+    unpriced: bool,
+}
+
+impl Volume {
+    fn add(&mut self, quantity: Decimal, price: Option<Decimal>, multiplier: Decimal) {
+        self.quantity += quantity;
+        match price {
+            Some(price) => self.notional += quantity * price * multiplier,
+            None => self.unpriced = true,
+        }
+    }
+
+    /// The share of `whole` that `self` is: by notional when both are fully
+    /// priced, else by quantity; `None` when `whole` executed nothing.
+    fn share_of(&self, whole: &Volume) -> Option<Decimal> {
+        if !self.unpriced && !whole.unpriced && whole.notional > Decimal::ZERO {
+            Some(self.notional / whole.notional)
+        } else if whole.quantity > Decimal::ZERO {
+            Some(self.quantity / whole.quantity)
+        } else {
+            None
+        }
+    }
 }
 
 /// `order` and its children, each order once: Schwab lists the legs of a
@@ -301,7 +338,25 @@ fn extract(orders: &[Order], multipliers: &Multipliers, filter: &SymbolFilter) -
             })
             .flat_map(|activity| &activity.execution_legs);
         for execution in executions {
-            let Some(leg) = resolve_leg(order, execution.leg_id) else {
+            let leg = resolve_leg(order, execution.leg_id);
+            if let (Some(id), Some(quantity)) = (
+                order.order_id.as_ref(),
+                execution
+                    .quantity
+                    .and_then(decimal)
+                    .filter(|q| *q > Decimal::ZERO),
+            ) {
+                extraction.executed.entry(id.clone()).or_default().add(
+                    quantity,
+                    execution
+                        .price
+                        .and_then(decimal)
+                        .filter(|p| *p > Decimal::ZERO),
+                    leg.and_then(|leg| multiplier(leg, multipliers))
+                        .unwrap_or(Decimal::ONE),
+                );
+            }
+            let Some(leg) = leg else {
                 extraction.skipped += 1;
                 continue;
             };
@@ -560,19 +615,56 @@ fn payload(
     report_payload(report, equity_known, false)
 }
 
+/// The net fee on a transaction: its fee items' costs with the sign turned
+/// so a charge (negative cost) is positive and a credit (positive cost)
+/// reduces it.
+pub(crate) fn transaction_fee(tx: &rustyschwab_types::trading::Transaction) -> Option<Decimal> {
+    let mut any = false;
+    let fee = tx
+        .transfer_items
+        .iter()
+        .filter(|item| item.fee_type.is_some())
+        .filter_map(|item| item.cost.filter(|c| c.is_finite()).and_then(decimal))
+        .fold(Decimal::ZERO, |acc, cost| {
+            any = true;
+            acc - cost
+        });
+    any.then_some(fee)
+}
+
+/// Add Schwab's transaction fees to the live fills of `extraction`.
+///
+/// Transactions are read from the window's start to the later of its end
+/// and the last fill (orders entered in the window can fill after it). An
+/// order's fee is charged in the share of the order that became fills
+/// here (by notional, or by quantity when an execution has no price), so a
+/// symbols filter or an unvalued leg does not load the whole fee onto the
+/// rest; that share is spread over the order's fills by notional. An order
+/// whose fee items net to a credit adds no fee and is named in `warnings`.
 async fn apply_live_fees(
     backend: &Backend,
     account_hash: &str,
     window: &Window,
-    fills: &mut [Fill],
+    now: DateTime<Utc>,
+    extraction: &mut Extraction,
     warnings: &mut Vec<String>,
 ) -> bool {
+    let fills = &mut extraction.fills;
     if !matches!(backend, Backend::Live(_)) || fills.is_empty() {
         return false;
     }
+    let last_fill = fills
+        .iter()
+        .map(|fill| fill.at_ms)
+        .max()
+        .and_then(DateTime::<Utc>::from_timestamp_millis);
+    // A minute of slack for a transaction stamped just after its execution.
+    let end_date = last_fill
+        .map(|at| (at + Duration::minutes(1)).min(now.max(window.until)))
+        .map_or(window.until, |at| at.max(window.until));
     let params = TransactionsParams {
         start_date: window.since,
-        end_date: window.until,
+        end_date,
         types: vec![TransactionType::Trade],
         symbol: None,
     };
@@ -586,23 +678,15 @@ async fn apply_live_fees(
             return false;
         }
     };
-    let mut fees_by_order: HashMap<String, Decimal> = HashMap::new();
-    for tx in txs {
-        let Some(order_id) = tx.order_id.filter(|id| !id.is_empty()) else {
+    let mut fees_by_order: BTreeMap<String, Decimal> = BTreeMap::new();
+    for tx in &txs {
+        let Some(order_id) = tx.order_id.as_ref().filter(|id| !id.is_empty()) else {
             continue;
         };
-        let fee: Decimal = tx
-            .transfer_items
-            .iter()
-            .filter(|item| item.fee_type.is_some())
-            .filter_map(|item| {
-                item.cost
-                    .filter(|c| c.is_finite())
-                    .and_then(|c| decimal(c.abs()))
-            })
-            .fold(Decimal::ZERO, |acc, v| acc + v);
-        if !fee.is_zero() {
-            *fees_by_order.entry(order_id).or_insert(Decimal::ZERO) += fee;
+        if let Some(fee) = transaction_fee(tx) {
+            *fees_by_order
+                .entry(order_id.clone())
+                .or_insert(Decimal::ZERO) += fee;
         }
     }
     let mut indices_by_order: HashMap<String, Vec<usize>> = HashMap::new();
@@ -614,28 +698,51 @@ async fn apply_live_fees(
                 .push(idx);
         }
     }
-    for (order_id, total_fee) in fees_by_order {
+    let mut credited = Vec::new();
+    for (order_id, order_fee) in fees_by_order {
         let Some(indices) = indices_by_order.get(&order_id) else {
             continue;
         };
+        if order_fee < Decimal::ZERO {
+            credited.push(order_id);
+            continue;
+        }
+        let notionals: Vec<Decimal> = indices
+            .iter()
+            .map(|&i| (fills[i].quantity * fills[i].price * fills[i].multiplier).abs())
+            .collect();
+        let mut kept = Volume::default();
+        for &i in indices {
+            kept.add(fills[i].quantity, Some(fills[i].price), fills[i].multiplier);
+        }
+        let share = extraction
+            .executed
+            .get(&order_id)
+            .and_then(|whole| kept.share_of(whole))
+            .map_or(Decimal::ONE, |share| share.min(Decimal::ONE));
+        let total_fee = (order_fee * share).round_dp(6);
+        let total_notional: Decimal = notionals.iter().copied().sum();
         if let Some((first, rest)) = indices.split_first() {
-            let notionals: Vec<Decimal> = indices
-                .iter()
-                .map(|&i| (fills[i].quantity * fills[i].price * fills[i].multiplier).abs())
-                .collect();
-            let total_notional: Decimal = notionals.iter().copied().sum();
             let mut allocated = Decimal::ZERO;
             for (pos, &idx) in rest.iter().enumerate() {
-                let share = if total_notional > Decimal::ZERO {
-                    (total_fee * notionals[pos + 1] / total_notional).round_dp(6)
+                let part = if total_notional > Decimal::ZERO {
+                    total_fee * notionals[pos + 1] / total_notional
                 } else {
-                    (total_fee / Decimal::from(indices.len())).round_dp(6)
+                    total_fee / Decimal::from(indices.len())
                 };
-                fills[idx].fee += share;
-                allocated += share;
+                // Rounded down, so the first fill's remainder is never negative.
+                let part = part.round_dp_with_strategy(6, RoundingStrategy::ToZero);
+                fills[idx].fee += part;
+                allocated += part;
             }
             fills[*first].fee += total_fee - allocated;
         }
+    }
+    if !credited.is_empty() {
+        warnings.push(format!(
+            "The fee items of order(s) {} net to a credit; no fee is added for them",
+            credited.join(", ")
+        ));
     }
     true
 }
@@ -673,7 +780,8 @@ pub async fn collect(
             backend,
             &request.account_hash,
             &window,
-            &mut extraction.fills,
+            now,
+            &mut extraction,
             &mut warnings,
         )
         .await

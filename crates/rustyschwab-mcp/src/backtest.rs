@@ -34,6 +34,16 @@ use crate::query::{FlexibleTime, PriceHistoryQuery};
 const ACCOUNT: &str = "paper-backtest";
 const MAX_SYMBOLS: usize = 16;
 const MAX_BARS_PER_SYMBOL: usize = 25_000;
+/// Bars across every symbol of one run: the replay costs a venue snapshot
+/// per bar time and four synthetic quotes per bar, so this bounds the work.
+const MAX_TOTAL_BARS: usize = 100_000;
+/// Explicit `signals` orders in one run.
+const MAX_SIGNALS: usize = 10_000;
+/// Wall-clock time the replay may take before the run is refused. A bar time
+/// costs 2-3 ms (two durable SQLite commits), so this admits roughly 20,000
+/// bar times; it keeps one call from holding the server for minutes and returns
+/// a clear refusal before a typical client gives up on the call.
+const REPLAY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_REJECTIONS_RECORDED: usize = 20;
 const MAX_BATCH: usize = 10_000;
 
@@ -321,6 +331,12 @@ fn validate_strategy(strategy: &BacktestStrategy) -> Result<(), ToolFailure> {
             }
         }
         BacktestStrategy::Signals { orders } => {
+            if orders.len() > MAX_SIGNALS {
+                return Err(ToolFailure::invalid_arguments(format!(
+                    "signals has {} orders; max is {MAX_SIGNALS}",
+                    orders.len()
+                )));
+            }
             for signal in orders {
                 if signal.symbol.trim().is_empty() {
                     return Err(ToolFailure::invalid_arguments(
@@ -372,7 +388,7 @@ fn infer_candle_ms(
             h.candles
                 .windows(2)
                 .filter_map(|w| {
-                    let delta = w[1].datetime - w[0].datetime;
+                    let delta = w[1].datetime.checked_sub(w[0].datetime)?;
                     (delta > 0).then_some(delta)
                 })
                 .min()
@@ -381,26 +397,48 @@ fn infer_candle_ms(
         .unwrap_or(60_000)
 }
 
-fn rsi(closes: &[f64], period: usize) -> Option<Decimal> {
-    if closes.len() <= period {
-        return None;
+/// Wilder's RSI over a symbol's closes, updated one close at a time: the
+/// first `period` changes are averaged, then each later change is smoothed
+/// in with weight `1 / period`. Each update is constant time, and the value
+/// is bit-for-bit what recomputing over the whole history gives.
+#[derive(Debug, Default, Clone)]
+struct Rsi {
+    prev_close: Option<f64>,
+    /// Changes seen so far.
+    changes: usize,
+    /// The sum of gains and losses while warming up, then their averages.
+    gain: f64,
+    loss: f64,
+}
+
+impl Rsi {
+    /// Take the next close; the RSI once `period` changes have been seen.
+    fn push(&mut self, close: f64, period: usize) -> Option<Decimal> {
+        let prev = self.prev_close.replace(close)?;
+        let delta = close - prev;
+        let (up, down) = (delta.max(0.0), (-delta).max(0.0));
+        self.changes += 1;
+        let n = period as f64;
+        if self.changes < period {
+            self.gain += up;
+            self.loss += down;
+            return None;
+        }
+        if self.changes == period {
+            self.gain = (self.gain + up) / n;
+            self.loss = (self.loss + down) / n;
+        } else {
+            self.gain = (self.gain * (period - 1) as f64 + up) / n;
+            self.loss = (self.loss * (period - 1) as f64 + down) / n;
+        }
+        let val = if self.loss == 0.0 {
+            if self.gain == 0.0 { 50.0 } else { 100.0 }
+        } else {
+            let rs = self.gain / self.loss;
+            100.0 - (100.0 / (1.0 + rs))
+        };
+        decimal_f64(val)
     }
-    let deltas: Vec<f64> = closes.windows(2).map(|w| w[1] - w[0]).collect();
-    let mut avg_gain: f64 =
-        deltas[..period].iter().map(|d| d.max(0.0)).sum::<f64>() / period as f64;
-    let mut avg_loss: f64 =
-        deltas[..period].iter().map(|d| (-d).max(0.0)).sum::<f64>() / period as f64;
-    for &d in &deltas[period..] {
-        avg_gain = (avg_gain * (period - 1) as f64 + d.max(0.0)) / period as f64;
-        avg_loss = (avg_loss * (period - 1) as f64 + (-d).max(0.0)) / period as f64;
-    }
-    let val = if avg_loss == 0.0 {
-        if avg_gain == 0.0 { 50.0 } else { 100.0 }
-    } else {
-        let rs = avg_gain / avg_loss;
-        100.0 - (100.0 / (1.0 + rs))
-    };
-    decimal_f64(val)
 }
 
 #[derive(Default)]
@@ -408,17 +446,122 @@ struct SymbolHistory {
     closes: Vec<f64>,
     highs: Vec<f64>,
     lows: Vec<f64>,
+    rsi: Rsi,
+    /// The RSI as of the latest close, once warmed up.
+    rsi_value: Option<Decimal>,
+}
+
+/// Every signal must name one of the run's symbols; the strategy itself
+/// was checked by [`validate_strategy`].
+fn validate_signal_symbols(
+    strategy: &BacktestStrategy,
+    symbols: &[String],
+) -> Result<(), ToolFailure> {
+    let BacktestStrategy::Signals { orders } = strategy else {
+        return Ok(());
+    };
+    for (i, signal) in orders.iter().enumerate() {
+        let symbol = signal.symbol.trim().to_ascii_uppercase();
+        if !symbols.contains(&symbol) {
+            return Err(ToolFailure::invalid_arguments(format!(
+                "signals[{i}] names {symbol}, which is not among the run's symbols"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Every signal's `at_ms` must be the open time of one of its symbol's
+/// replayed bars (after any regular-hours filter); a signal that would
+/// never fire is refused rather than ignored.
+fn validate_signal_times(
+    strategy: &BacktestStrategy,
+    bar_times: &HashMap<&str, HashSet<i64>>,
+) -> Result<(), ToolFailure> {
+    let BacktestStrategy::Signals { orders } = strategy else {
+        return Ok(());
+    };
+    for (i, signal) in orders.iter().enumerate() {
+        let symbol = signal.symbol.trim().to_ascii_uppercase();
+        if !bar_times
+            .get(symbol.as_str())
+            .is_some_and(|times| times.contains(&signal.at_ms))
+        {
+            return Err(ToolFailure::invalid_arguments(format!(
+                "signals[{i}] ({symbol} at_ms {}) does not match the open time of any replayed \
+                 {symbol} bar; use a candle `datetime` (regular-hours bars only when \
+                 regular_hours_only applies)",
+                signal.at_ms
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The venue's bounds on the simulation knobs, checked here so a refusal
+/// names the field. [`PaperBroker::open`] enforces the same bounds.
+fn validate_simulation(sim: &BacktestSimulation) -> Result<(), ToolFailure> {
+    let within = |value: Option<Decimal>, name: &str, max: i64| -> Result<(), ToolFailure> {
+        match value {
+            Some(v) if v < Decimal::ZERO || v > Decimal::from(max) => {
+                Err(ToolFailure::invalid_arguments(format!(
+                    "simulation.{name} must be between 0 and {max}"
+                )))
+            }
+            _ => Ok(()),
+        }
+    };
+    within(sim.slippage_bps, "slippage_bps", 100)?;
+    within(sim.market_collar_bps, "market_collar_bps", 1000)?;
+    within(sim.fee_per_share, "fee_per_share", 1)?;
+    within(sim.fee_bps, "fee_bps", 1000)?;
+    within(sim.sell_fee_bps, "sell_fee_bps", 100)?;
+    within(sim.sell_fee_per_share, "sell_fee_per_share", 1)?;
+    if let Some(ms) = sim.execution_latency_ms
+        && !(0..=60_000).contains(&ms)
+    {
+        return Err(ToolFailure::invalid_arguments(
+            "simulation.execution_latency_ms must be between 0 and 60000",
+        ));
+    }
+    Ok(())
+}
+
+/// The largest starting cash the paper venue accepts.
+fn max_starting_cash() -> Decimal {
+    Decimal::from(1_000_000_000_000_i64)
 }
 
 pub async fn run(backend: &Backend, request: BacktestRequest) -> Result<Value, ToolFailure> {
+    run_within(backend, request, REPLAY_BUDGET).await
+}
+
+/// [`run`] with the replay refused once it has taken longer than `budget`.
+async fn run_within(
+    backend: &Backend,
+    request: BacktestRequest,
+    budget: std::time::Duration,
+) -> Result<Value, ToolFailure> {
     let symbols = normalize_symbols(&request.symbols)?;
     validate_strategy(&request.strategy)?;
-    let starting_cash = request.starting_cash.unwrap_or(Decimal::from(100_000));
-    if starting_cash <= Decimal::ZERO {
-        return Err(ToolFailure::invalid_arguments(
-            "starting_cash must be positive",
-        ));
+    validate_signal_symbols(&request.strategy, &symbols)?;
+    if let Some(sim) = &request.simulation {
+        validate_simulation(sim)?;
     }
+    let starting_cash = request.starting_cash.unwrap_or(Decimal::from(100_000));
+    if starting_cash <= Decimal::ZERO || starting_cash > max_starting_cash() {
+        return Err(ToolFailure::invalid_arguments(format!(
+            "starting_cash must be positive and at most {}",
+            max_starting_cash()
+        )));
+    }
+    let total_bars_exceeded = |total: usize| {
+        ToolFailure::invalid_arguments(format!(
+            "The run has {total} candles across its symbols; max is {MAX_TOTAL_BARS}. Use \
+             fewer symbols, a shorter window or a coarser frequency"
+        ))
+    };
+    let mut total_bars = 0_usize;
 
     let mut histories: Vec<PriceHistoryResponse> = Vec::with_capacity(symbols.len());
     if let Some(inline) = request.candles {
@@ -437,6 +580,10 @@ pub async fn run(backend: &Backend, request: BacktestRequest) -> Result<Value, T
                     "{symbol} has {} candles; max is {MAX_BARS_PER_SYMBOL}",
                     raw.len()
                 )));
+            }
+            total_bars += raw.len();
+            if total_bars > MAX_TOTAL_BARS {
+                return Err(total_bars_exceeded(total_bars));
             }
             let mut bars: Vec<Candle> = raw
                 .iter()
@@ -472,6 +619,10 @@ pub async fn run(backend: &Backend, request: BacktestRequest) -> Result<Value, T
                     resp.candles.len()
                 )));
             }
+            total_bars += resp.candles.len();
+            if total_bars > MAX_TOTAL_BARS {
+                return Err(total_bars_exceeded(total_bars));
+            }
             histories.push(resp);
         }
     }
@@ -505,6 +656,7 @@ pub async fn run(backend: &Backend, request: BacktestRequest) -> Result<Value, T
     // Index bars by timestamp so all symbols step through time together.
     let mut bars_by_time: BTreeMap<i64, Vec<(String, &Candle)>> = BTreeMap::new();
     let mut first_last: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
+    let mut bar_times: HashMap<&str, HashSet<i64>> = HashMap::new();
     let mut bar_count = 0_usize;
     for hist in &histories {
         let kept: Vec<&Candle> = hist
@@ -518,6 +670,10 @@ pub async fn run(backend: &Backend, request: BacktestRequest) -> Result<Value, T
             first_last.insert(hist.symbol.clone(), (o, c));
         }
         for c in kept {
+            bar_times
+                .entry(hist.symbol.as_str())
+                .or_default()
+                .insert(c.datetime);
             bars_by_time
                 .entry(c.datetime)
                 .or_default()
@@ -531,6 +687,8 @@ pub async fn run(backend: &Backend, request: BacktestRequest) -> Result<Value, T
         ));
     }
 
+    validate_signal_times(&request.strategy, &bar_times)?;
+    drop(bar_times);
     let mut signals_by_time: BTreeMap<i64, Vec<&BacktestSignal>> = BTreeMap::new();
     if let BacktestStrategy::Signals { orders } = &request.strategy {
         for sig in orders {
@@ -591,7 +749,15 @@ pub async fn run(backend: &Backend, request: BacktestRequest) -> Result<Value, T
             ToolFailure::internal("Temporary backtest directory creation failed", e)
         })?;
     }
-    let broker = PaperBroker::open(state_dir.join("backtest.sqlite3"), config).await?;
+    // A configuration the venue refuses came from the caller's settings.
+    let broker = PaperBroker::open(state_dir.join("backtest.sqlite3"), config)
+        .await
+        .map_err(|e| match e {
+            rustyschwab::Error::Config(message) => ToolFailure::invalid_arguments(format!(
+                "The paper venue refused the simulation settings: {message}"
+            )),
+            other => other.into(),
+        })?;
 
     let mut order_meta: HashMap<String, (String, Side)> = HashMap::new();
     let mut fills: Vec<Fill> = Vec::new();
@@ -626,7 +792,19 @@ pub async fn run(backend: &Backend, request: BacktestRequest) -> Result<Value, T
         }
     };
 
-    for at in &times {
+    let started = std::time::Instant::now();
+    let over_budget = |done: usize| {
+        ToolFailure::invalid_arguments(format!(
+            "The backtest exceeded its {} ms replay budget after {done} of {} bar times; use \
+             fewer symbols, a shorter window or a coarser frequency",
+            budget.as_millis(),
+            times.len()
+        ))
+    };
+    for (done, at) in times.iter().enumerate() {
+        if started.elapsed() > budget {
+            return Err(over_budget(done));
+        }
         let boundary = at.saturating_add(candle_ms);
         let batch_end = ev_cursor
             + events[ev_cursor..]
@@ -646,6 +824,9 @@ pub async fn run(backend: &Backend, request: BacktestRequest) -> Result<Value, T
             h.closes.push(candle.close);
             h.highs.push(candle.high);
             h.lows.push(candle.low);
+            if let BacktestStrategy::RsiMeanReversion { period, .. } = &request.strategy {
+                h.rsi_value = h.rsi.push(candle.close, *period);
+            }
             if let Some(close_dec) = decimal_f64(candle.close) {
                 marks.insert(symbol.clone(), close_dec);
             }
@@ -721,13 +902,13 @@ pub async fn run(backend: &Backend, request: BacktestRequest) -> Result<Value, T
                 }
             }
             BacktestStrategy::RsiMeanReversion {
-                period,
                 oversold,
                 overbought,
                 position_size,
+                ..
             } => {
                 for (symbol, _) in bar_list {
-                    let Some(val) = rsi(&series[symbol].closes, *period) else {
+                    let Some(val) = series[symbol].rsi_value else {
                         continue;
                     };
                     let current = open_qty_for(symbol);
@@ -840,6 +1021,9 @@ pub async fn run(backend: &Backend, request: BacktestRequest) -> Result<Value, T
     }
 
     for chunk in events[ev_cursor..].chunks(MAX_BATCH) {
+        if started.elapsed() > budget {
+            return Err(over_budget(times.len()));
+        }
         let results = broker.apply_batch(chunk.to_vec()).await?;
         collect_fills(results, &order_meta, &mut fills);
     }
@@ -860,7 +1044,10 @@ pub async fn run(backend: &Backend, request: BacktestRequest) -> Result<Value, T
     }
     out.insert("candleMs".into(), json!(candle_ms));
     out.insert("startMs".into(), json!(times[0]));
-    out.insert("endMs".into(), json!(times[times.len() - 1] + candle_ms));
+    out.insert(
+        "endMs".into(),
+        json!(times[times.len() - 1].saturating_add(candle_ms)),
+    );
     out.insert(
         "marks".into(),
         Value::Object(
@@ -893,6 +1080,143 @@ pub async fn run(backend: &Backend, request: BacktestRequest) -> Result<Value, T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The RSI as defined before it was made incremental: Wilder's
+    /// smoothing recomputed over the whole close history.
+    fn rsi_over_history(closes: &[f64], period: usize) -> Option<Decimal> {
+        if closes.len() <= period {
+            return None;
+        }
+        let deltas: Vec<f64> = closes.windows(2).map(|w| w[1] - w[0]).collect();
+        let mut avg_gain: f64 =
+            deltas[..period].iter().map(|d| d.max(0.0)).sum::<f64>() / period as f64;
+        let mut avg_loss: f64 =
+            deltas[..period].iter().map(|d| (-d).max(0.0)).sum::<f64>() / period as f64;
+        for &d in &deltas[period..] {
+            avg_gain = (avg_gain * (period - 1) as f64 + d.max(0.0)) / period as f64;
+            avg_loss = (avg_loss * (period - 1) as f64 + (-d).max(0.0)) / period as f64;
+        }
+        let val = if avg_loss == 0.0 {
+            if avg_gain == 0.0 { 50.0 } else { 100.0 }
+        } else {
+            100.0 - (100.0 / (1.0 + avg_gain / avg_loss))
+        };
+        decimal_f64(val)
+    }
+
+    #[test]
+    fn incremental_rsi_equals_the_full_history_recomputation_at_every_bar() {
+        let mut close = 100.0_f64;
+        let mut closes = Vec::new();
+        for i in 0..600_u32 {
+            // A deterministic walk with flat stretches, rallies and slides.
+            close += f64::from((i * 7919) % 13) / 4.0 - 1.5;
+            if i % 50 < 5 {
+                close = closes.last().copied().unwrap_or(close);
+            }
+            closes.push(close.max(1.0));
+        }
+        for period in [2, 3, 14, 200] {
+            let mut rsi = Rsi::default();
+            for n in 1..=closes.len() {
+                assert_eq!(
+                    rsi.push(closes[n - 1], period),
+                    rsi_over_history(&closes[..n], period),
+                    "period {period}, bar {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn candle_spacing_inference_survives_extreme_timestamps() {
+        let histories = vec![PriceHistoryResponse::new(
+            "AAPL",
+            vec![
+                Candle::new(i64::MIN, 1.0, 1.0, 1.0, 1.0, 1),
+                Candle::new(i64::MAX, 1.0, 1.0, 1.0, 1.0, 1),
+                Candle::new(-5, 1.0, 1.0, 1.0, 1.0, 1),
+                Candle::new(55, 1.0, 1.0, 1.0, 1.0, 1),
+            ],
+        )];
+        assert_eq!(infer_candle_ms(None, None, &histories), 60);
+    }
+
+    #[test]
+    fn more_signals_than_the_cap_are_refused() {
+        let signal = BacktestSignal {
+            symbol: "AAPL".into(),
+            at_ms: 0,
+            side: SignalSide::Buy,
+            quantity: Decimal::ONE,
+            limit_price: None,
+        };
+        let strategy = BacktestStrategy::Signals {
+            orders: vec![signal; MAX_SIGNALS + 1],
+        };
+        let failure = validate_strategy(&strategy).unwrap_err();
+        assert_eq!(failure.code, contract::FailureCode::InvalidArguments);
+        assert!(
+            failure.message.contains("max is 10000"),
+            "{}",
+            failure.message
+        );
+    }
+
+    fn offline_backend(dir: &std::path::Path) -> Backend {
+        let client = rustyschwab::SchwabClient::new(
+            rustyschwab::config::ConfigBuilder::new()
+                .oauth(rustyschwab::OAuthConfig {
+                    app_key: "x".repeat(32),
+                    app_secret: "y".repeat(16),
+                    tokens_file: dir.join("tokens.json"),
+                    ..rustyschwab::OAuthConfig::default()
+                })
+                .streaming(None)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        Backend::Live(std::sync::Arc::new(client))
+    }
+
+    #[tokio::test]
+    async fn a_replay_that_outruns_its_time_budget_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = offline_backend(dir.path());
+        let base = 1_767_625_200_000_i64;
+        let candles: Vec<BacktestCandle> = (0..30)
+            .map(|i| BacktestCandle {
+                datetime: base + i * 60_000,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 10_000,
+            })
+            .collect();
+        let request = || BacktestRequest {
+            symbols: vec!["AAPL".into()],
+            strategy: BacktestStrategy::BuyAndHold {
+                position_size: None,
+            },
+            history: None,
+            candles: Some(BTreeMap::from([("AAPL".to_owned(), candles.clone())])),
+            starting_cash: None,
+            simulation: None,
+        };
+        let failure = run_within(&backend, request(), std::time::Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, contract::FailureCode::InvalidArguments);
+        assert!(
+            failure.message.contains("replay budget"),
+            "{}",
+            failure.message
+        );
+        // The same run inside the default budget completes.
+        assert!(run(&backend, request()).await.is_ok());
+    }
 
     #[tokio::test]
     async fn direct_paper_broker_backtest_smoke() {

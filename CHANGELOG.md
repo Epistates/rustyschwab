@@ -68,6 +68,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in 0.3, instead of raising `TimeoutError`; `join(timeout)` still raises.
 - **Nautilus data client:** a failed stream reopen is logged and retried,
   where it ended market data silently.
+- **MCP `run_backtest`:** RSI is computed incrementally (it recomputed the
+  whole history per bar). A run is refused with `invalid_arguments` above
+  100,000 candles across its symbols, after 60 s of replay, above 10,000
+  signals, for a signal naming a symbol outside the run or a time that is
+  not a replayed bar's open (these were ignored silently), and for
+  simulation settings or `starting_cash` (max 1e12) the paper venue
+  refuses (these came back as internal errors).
+- **MCP `stream_wait`:** an update landing in the same millisecond as the
+  cursor could be missed. Every result and activity event now carries a
+  `revision`, and `after_revision` resumes from it without gaps; it may
+  not be given with `after_timestamp_ms`. `keys` is capped at 1,000.
+- **MCP `get_performance` with `include_fees`:** an order filling after
+  `until` lost its fee; an order partly excluded by `symbols` was charged
+  its whole fee; fee credits were added to fees. An order whose fees net to
+  a credit is reported in `warnings`.
+- **MCP `get_transactions_summary`:** `fees` is the signed net fee, summed
+  exactly (it summed absolute values as floats).
+- **MCP `get_orders_summary` / `get_transactions_summary`:** rows tied on
+  every sort key could be skipped or repeated across pages; the cursor now
+  ends with a content digest. Earlier cursors are still accepted.
 
 ### Added
 

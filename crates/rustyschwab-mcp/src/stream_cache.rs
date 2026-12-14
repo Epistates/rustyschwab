@@ -28,7 +28,7 @@ use rustyschwab::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
@@ -57,7 +57,8 @@ struct CacheState {
     /// this host's clock is behind Schwab's by at least that much, which
     /// would understate every lag; lags are judged with it added back.
     least_lag: Option<i64>,
-    /// Monotonic update sequence bumped on every mutation to snapshots/events.
+    /// Monotonic update sequence bumped on every mutation to snapshots/events:
+    /// the `revision` cursor `stream_wait` returns and accepts.
     seq: u64,
 }
 impl CacheState {
@@ -128,8 +129,31 @@ fn schwab_mcp_digest(value: &Value) -> String {
             .as_bytes(),
     )
 }
+/// Keys one `stream_wait` may name.
+pub const MAX_WAIT_KEYS: usize = 1000;
+
 /// Keys kept across all non-activity services before the oldest are evicted.
 const MAX_SNAPSHOTS: usize = 10_000;
+
+/// Where a [`StreamCache::wait`] starts looking for updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitAfter {
+    /// Updates made after the call starts.
+    Now,
+    /// Updates with a revision after this one: the cursor that never misses.
+    Revision(u64),
+    /// Updates received after this host time in epoch milliseconds. Kept
+    /// for compatibility: an update received later in the same millisecond
+    /// as the previous read is not reported.
+    ReceivedAfter(i64),
+}
+
+/// [`WaitAfter`] resolved against the cache at the start of a wait.
+#[derive(Clone, Copy)]
+enum After {
+    Revision(u64),
+    ReceivedAfter(i64),
+}
 
 #[derive(Clone)]
 struct Revision(Arc<watch::Sender<u64>>);
@@ -208,7 +232,9 @@ impl StreamCache {
                         cache.events_evicted += 1;
                     }
                     cache.seq = cache.seq.wrapping_add(1);
+                    let revision = cache.seq;
                     cache.events.push_back(json!({
+                        "revision": revision,
                         "digest": digest,
                         "receivedAt": now,
                         "brokerTimestamp": broker,
@@ -326,52 +352,56 @@ impl StreamCache {
             .collect()
     }
     /// Wait up to `timeout` for updates in `service` (optionally restricted to
-    /// `keys` or after `after_timestamp_ms`). Returns `(payload, timed_out)`.
+    /// `keys`) newer than `after`. Returns `(payload, timed_out)`.
+    ///
+    /// Every payload carries `revision`, the cache's update sequence as of
+    /// the read that produced it; passing it back as
+    /// [`WaitAfter::Revision`] reports exactly the updates made after that
+    /// read, so back-to-back waits never miss or repeat one.
     pub async fn wait(
         &self,
         service: &str,
-        keys: Option<&[String]>,
-        after_timestamp_ms: Option<i64>,
+        keys: Option<&HashSet<String>>,
+        after: WaitAfter,
         timeout: Duration,
     ) -> (Value, bool) {
         let mut rx = self.revision.0.subscribe();
         rx.borrow_and_update();
-        let (baseline_seq, baseline_events) = {
-            let cache = self.inner.read();
-            (cache.seq, cache.events_evicted + cache.events.len() as u64)
+        let current = self.inner.read().seq;
+        // A cursor ahead of the cache was issued before the cache was
+        // rebuilt (a server restart): everything held now is new to it.
+        let after = match after {
+            WaitAfter::Now => After::Revision(current),
+            WaitAfter::Revision(rev) if rev > current => After::Revision(0),
+            WaitAfter::Revision(rev) => After::Revision(rev),
+            WaitAfter::ReceivedAfter(ts) => After::ReceivedAfter(ts),
         };
-        let collect = || -> Option<Value> {
+        let activity = service == "ACCT_ACTIVITY";
+        // The sequence the last empty look saw: a wake that changed nothing
+        // is answered without scanning, and a timeout reports it.
+        let mut checked: Option<u64> = None;
+        let mut collect = || -> Option<Value> {
             let cache = self.inner.read();
-            if service == "ACCT_ACTIVITY" {
-                let matching: Vec<Value> = match after_timestamp_ms {
-                    Some(ts) => cache
-                        .events
-                        .iter()
-                        .filter(|ev| {
-                            ev.get("receivedAt")
-                                .and_then(Value::as_i64)
-                                .is_some_and(|at| at > ts)
-                        })
-                        .cloned()
-                        .collect(),
-                    None => {
-                        let total = cache.events_evicted + cache.events.len() as u64;
-                        let added = total
-                            .saturating_sub(baseline_events)
-                            .min(cache.events.len() as u64)
-                            as usize;
-                        if added == 0 {
-                            Vec::new()
-                        } else {
-                            cache
-                                .events
-                                .iter()
-                                .skip(cache.events.len() - added)
-                                .cloned()
-                                .collect()
-                        }
-                    }
-                };
+            if checked == Some(cache.seq) {
+                return None;
+            }
+            checked = Some(cache.seq);
+            if activity {
+                let matching: Vec<Value> = cache
+                    .events
+                    .iter()
+                    .filter(|ev| match after {
+                        After::Revision(rev) => ev
+                            .get("revision")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|at| at > rev),
+                        After::ReceivedAfter(ts) => ev
+                            .get("receivedAt")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|at| at > ts),
+                    })
+                    .cloned()
+                    .collect();
                 if matching.is_empty() {
                     return None;
                 }
@@ -386,39 +416,51 @@ impl StreamCache {
                     "lostMessages": cache.status.lost_messages,
                     "reconciliationRequired": cache.reconciled_generation != Some(cache.status.generation),
                     "latestReceivedAt": latest,
+                    "revision": cache.seq,
                     "timedOut": false,
                 }));
             }
+            let newer = |entry: &Entry| match after {
+                After::Revision(rev) => entry.updated_seq > rev,
+                After::ReceivedAfter(ts) => entry.received > ts,
+            };
+            // With `keys`, look each one up instead of scanning every
+            // service's snapshots under the lock.
+            let matched: Vec<(&String, &Entry)> = match keys {
+                Some(keys) => keys
+                    .iter()
+                    .filter_map(|key| {
+                        cache
+                            .snapshots
+                            .get_key_value(&(service.to_owned(), key.clone()))
+                            .map(|((_, key), entry)| (key, entry))
+                    })
+                    .filter(|(_, entry)| newer(entry))
+                    .collect(),
+                None => cache
+                    .snapshots
+                    .iter()
+                    .filter(|((svc, _), entry)| svc == service && newer(entry))
+                    .map(|((_, key), entry)| (key, entry))
+                    .collect(),
+            };
+            if matched.is_empty() {
+                return None;
+            }
             let now = chrono::Utc::now().timestamp_millis();
-            let mut entries = HashMap::new();
-            let mut latest: Option<i64> = None;
-            for ((svc, key), entry) in &cache.snapshots {
-                if svc != service || !keys.is_none_or(|ks| ks.contains(key)) {
-                    continue;
-                }
-                let newer = match after_timestamp_ms {
-                    Some(ts) => entry.received > ts,
-                    None => entry.updated_seq > baseline_seq,
-                };
-                if newer {
-                    latest = Some(latest.map_or(entry.received, |prev| prev.max(entry.received)));
-                    entries.insert(
-                        key.clone(),
-                        Self::snapshot_value(&cache, service, key, entry, now),
-                    );
-                }
-            }
-            if entries.is_empty() {
-                None
-            } else {
-                Some(json!({
-                    "service": service,
-                    "count": entries.len(),
-                    "entries": entries,
-                    "latestReceivedAt": latest,
-                    "timedOut": false,
-                }))
-            }
+            let latest = matched.iter().map(|(_, entry)| entry.received).max();
+            let entries: HashMap<&String, Value> = matched
+                .into_iter()
+                .map(|(key, entry)| (key, Self::snapshot_value(&cache, service, key, entry, now)))
+                .collect();
+            Some(json!({
+                "service": service,
+                "count": entries.len(),
+                "entries": entries,
+                "latestReceivedAt": latest,
+                "revision": cache.seq,
+                "timedOut": false,
+            }))
         };
 
         let deadline = tokio::time::Instant::now() + timeout;
@@ -431,7 +473,14 @@ impl StreamCache {
                 _ => break,
             }
         }
-        let empty = if service == "ACCT_ACTIVITY" {
+        // Nothing matched up to the last look, so resuming from it misses
+        // nothing; an update since then has a later revision.
+        let revision = checked.unwrap_or(current);
+        let latest = match after {
+            After::ReceivedAfter(ts) => Some(ts),
+            After::Revision(_) => None,
+        };
+        let empty = if activity {
             let cache = self.inner.read();
             json!({
                 "service": service,
@@ -439,7 +488,8 @@ impl StreamCache {
                 "evicted": cache.events_evicted,
                 "lostMessages": cache.status.lost_messages,
                 "reconciliationRequired": cache.reconciled_generation != Some(cache.status.generation),
-                "latestReceivedAt": after_timestamp_ms,
+                "latestReceivedAt": latest,
+                "revision": revision,
                 "timedOut": true,
             })
         } else {
@@ -447,7 +497,8 @@ impl StreamCache {
                 "service": service,
                 "count": 0,
                 "entries": {},
-                "latestReceivedAt": after_timestamp_ms,
+                "latestReceivedAt": latest,
+                "revision": revision,
                 "timedOut": true,
             })
         };
@@ -1177,6 +1228,163 @@ mod tests {
         assert_eq!(events["reconciliationRequired"], true);
     }
 
+    /// An update received in the same millisecond as the read before it is
+    /// invisible to the timestamp cursor but not to the revision cursor.
+    #[tokio::test]
+    async fn the_revision_cursor_reports_an_update_in_the_same_millisecond() {
+        let cache = StreamCache::new();
+        cache.update_status(StreamStatus {
+            ready: true,
+            generation: 1,
+            ..Default::default()
+        });
+        let now = chrono::Utc::now().timestamp_millis();
+        cache.put(
+            "LEVELONE_EQUITIES".into(),
+            "AAPL".into(),
+            json!({"bidPrice": 1}),
+            now,
+        );
+        let (first, _) = cache
+            .wait(
+                "LEVELONE_EQUITIES",
+                None,
+                WaitAfter::Revision(0),
+                Duration::from_millis(10),
+            )
+            .await;
+        let ts = first["latestReceivedAt"].as_i64().unwrap();
+        let revision = first["revision"].as_u64().unwrap();
+        assert_eq!(first["count"], 1);
+
+        cache.put(
+            "LEVELONE_EQUITIES".into(),
+            "MSFT".into(),
+            json!({"bidPrice": 2}),
+            now,
+        );
+        // Pin the receipt to the first read's millisecond.
+        cache
+            .inner
+            .write()
+            .snapshots
+            .get_mut(&("LEVELONE_EQUITIES".into(), "MSFT".into()))
+            .unwrap()
+            .received = ts;
+        let (by_time, timed_out) = cache
+            .wait(
+                "LEVELONE_EQUITIES",
+                None,
+                WaitAfter::ReceivedAfter(ts),
+                Duration::from_millis(10),
+            )
+            .await;
+        assert!(timed_out, "{by_time}");
+        let (by_revision, timed_out) = cache
+            .wait(
+                "LEVELONE_EQUITIES",
+                None,
+                WaitAfter::Revision(revision),
+                Duration::from_millis(10),
+            )
+            .await;
+        assert!(!timed_out);
+        assert_eq!(by_revision["count"], 1);
+        assert_eq!(by_revision["entries"]["MSFT"]["content"]["bidPrice"], 2);
+        let next = by_revision["revision"].as_u64().unwrap();
+        assert!(next > revision);
+
+        // Resuming from the latest revision repeats nothing, and a timeout
+        // hands back a cursor that still misses nothing.
+        let (quiet, timed_out) = cache
+            .wait(
+                "LEVELONE_EQUITIES",
+                None,
+                WaitAfter::Revision(next),
+                Duration::from_millis(10),
+            )
+            .await;
+        assert!(timed_out);
+        assert_eq!(quiet["revision"], next);
+    }
+
+    /// Keys narrow the wait, activity events carry their revision, and a
+    /// cursor from before a restart (ahead of the cache) reports everything.
+    #[tokio::test]
+    async fn waits_filter_by_key_and_resume_activity_by_revision() {
+        let cache = StreamCache::new();
+        cache.update_status(StreamStatus {
+            ready: true,
+            generation: 1,
+            ..Default::default()
+        });
+        let now = chrono::Utc::now().timestamp_millis();
+        for key in ["AAPL", "MSFT", "NVDA"] {
+            cache.put(
+                "LEVELONE_EQUITIES".into(),
+                key.into(),
+                json!({"bidPrice": 1}),
+                now,
+            );
+        }
+        let keys: HashSet<String> = ["MSFT".to_owned(), "ZZZZ".to_owned()].into();
+        let (narrow, _) = cache
+            .wait(
+                "LEVELONE_EQUITIES",
+                Some(&keys),
+                WaitAfter::Revision(0),
+                Duration::from_millis(10),
+            )
+            .await;
+        assert_eq!(narrow["count"], 1, "{narrow}");
+        assert!(narrow["entries"]["MSFT"].is_object());
+
+        let (restarted, _) = cache
+            .wait(
+                "LEVELONE_EQUITIES",
+                None,
+                WaitAfter::Revision(u64::MAX),
+                Duration::from_millis(10),
+            )
+            .await;
+        assert_eq!(restarted["count"], 3, "{restarted}");
+
+        cache.put(
+            "ACCT_ACTIVITY".into(),
+            "Account Activity".into(),
+            json!({"seq": 1}),
+            1,
+        );
+        let (first, _) = cache
+            .wait(
+                "ACCT_ACTIVITY",
+                None,
+                WaitAfter::Revision(0),
+                Duration::from_millis(10),
+            )
+            .await;
+        let events = first["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["revision"], first["revision"]);
+        cache.put(
+            "ACCT_ACTIVITY".into(),
+            "Account Activity".into(),
+            json!({"seq": 2}),
+            2,
+        );
+        let (second, _) = cache
+            .wait(
+                "ACCT_ACTIVITY",
+                None,
+                WaitAfter::Revision(first["revision"].as_u64().unwrap()),
+                Duration::from_millis(10),
+            )
+            .await;
+        let events = second["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1, "{second}");
+        assert_eq!(events[0]["content"]["seq"], 2);
+    }
+
     #[tokio::test]
     async fn stream_wait_wakes_on_revision_without_polling() {
         let cache = StreamCache::new();
@@ -1198,7 +1406,12 @@ mod tests {
             );
         });
         let (payload, timed_out) = cache
-            .wait("LEVELONE_EQUITIES", None, None, Duration::from_millis(500))
+            .wait(
+                "LEVELONE_EQUITIES",
+                None,
+                WaitAfter::Now,
+                Duration::from_millis(500),
+            )
             .await;
         assert!(!timed_out);
         assert_eq!(payload["count"], 1);
@@ -1209,7 +1422,7 @@ mod tests {
             .wait(
                 "LEVELONE_EQUITIES",
                 None,
-                Some(ts),
+                WaitAfter::ReceivedAfter(ts),
                 Duration::from_millis(20),
             )
             .await;
@@ -1227,7 +1440,12 @@ mod tests {
             );
         });
         let (act, act_timeout) = cache
-            .wait("ACCT_ACTIVITY", None, None, Duration::from_millis(500))
+            .wait(
+                "ACCT_ACTIVITY",
+                None,
+                WaitAfter::Now,
+                Duration::from_millis(500),
+            )
             .await;
         assert!(!act_timeout);
         assert_eq!(act["events"].as_array().unwrap().len(), 1);

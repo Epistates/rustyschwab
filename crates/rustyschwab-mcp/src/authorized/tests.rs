@@ -479,10 +479,9 @@ async fn the_status_judges_a_delegation_by_the_clients_clock() {
     .unwrap();
     for (at, needs_approval) in [(until - 1, false), (until, true), (until + 1, true)] {
         clock.set(chrono::DateTime::from_timestamp_millis(at).unwrap());
-        let result =
-            crate::testing::call_tool(&server, "get_server_status", serde_json::json!({}))
-                .await
-                .unwrap();
+        let result = crate::testing::call_tool(&server, "get_server_status", serde_json::json!({}))
+            .await
+            .unwrap();
         let status: Value =
             serde_json::from_str(crate::contract::first_text(&result).unwrap()).unwrap();
         assert_eq!(status["serverTime"]["epochMs"], at, "at {at}");
