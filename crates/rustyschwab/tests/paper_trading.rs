@@ -604,6 +604,21 @@ async fn day_expiry_market_collar_and_unsupported_features_are_explicit() {
     let mut unsupported = order("unsupported", "BUY", "1", "11");
     unsupported.tax_lot_method = Some(rustyschwab::types::trading::TaxLotMethod::Fifo);
     assert!(b.place_order("paper-test", &unsupported).await.is_err());
+    // A scheduled release, timed cancel or activation trigger is refused,
+    // not ignored: the venue would otherwise fill such an order at once.
+    for (name, field, value) in [
+        ("release", "releaseTime", json!("2030-01-02T15:00:00+0000")),
+        ("cancel", "cancelTime", json!("2030-01-02T15:00:00+0000")),
+        ("activation", "activationPrice", json!(12.5)),
+    ] {
+        let mut scheduled = serde_json::to_value(order(name, "BUY", "1", "11")).unwrap();
+        scheduled[field] = value;
+        let scheduled: OrderRequest = serde_json::from_value(scheduled).unwrap();
+        assert!(
+            b.place_order("paper-test", &scheduled).await.is_err(),
+            "{field}"
+        );
+    }
     assert!(
         b.place_order("paper-test", &order("short", "SELL", "1", "11"))
             .await

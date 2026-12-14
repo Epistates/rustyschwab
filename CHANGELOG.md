@@ -7,6 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+- **Breaking (Rust, `rustyschwab-types`):** `OrderSettings` has five new
+  public fields (`release_time`, `cancel_time`, `activation_price`,
+  `price_link_basis`, `price_link_type`). A struct literal that names every
+  field no longer compiles; add `..Default::default()` or use the builders.
+- **Behaviour changes callers can see:**
+  - `Error::Http`'s `ErrorEnvelope` message is "HTTP request failed with
+    status …" and no longer carries Schwab's response body.
+  - A stream whose first connection fails without a login denial reports
+    `StreamError::ConnectionFailed`, where it reported
+    `AuthenticationFailed`.
+  - `SchwabClientBuilder::build()` returns `from_env()`'s error when any
+    `SCHWAB_*` variable is set and the environment's configuration is bad,
+    rather than falling back silently.
+  - `unsubscribe` with no keys is refused with `InvalidParameter`.
+  - A transfer without `netAmount` makes the day's transfer baseline stale
+    (fail closed), where it counted as zero.
+  - The paper venue refuses orders with `releaseTime`, `cancelTime` or
+    `activationPrice`: it has none of those, and filled such orders at
+    once as if they were absent.
+
+### Security
+
+- `serde_json` 1.0.157 is the minimum, fixing RUSTSEC-2026-0650 (a crafted
+  message nesting `RawValue` wrappers overflowed the stack and aborted the
+  process; `turbomcp` enables `raw_value`) and RUSTSEC-2026-0649.
+- `turbomcp` 4.0.0-beta.4, which requires the fixed `serde_json`.
+
+### Dependencies
+
+- `rusqlite` 0.44, `metrics` 0.25 with `metrics-exporter-prometheus` 0.19,
+  `metrics-util` 0.21 and `metrics-opentelemetry` 0.25033, `rustls`
+  0.23.49, and every semver-compatible update; the Python bindings' lock,
+  the Python CI requirement locks and the pinned GitHub Actions likewise.
+
+### Fixed — found auditing the changes below
+
+- **Request budget:** callers racing for the last slot of the minute each
+  took a slot of the durable quota shared with other processes on the
+  credential, though only one was admitted. The in-process slot is now
+  reserved first and given back if the quota says to wait.
+- **Rejected submissions:** a failure to release the risk reserved for an
+  order the broker rejected was only logged; it is returned again.
+- **`HistoryStore::invalidate`** matches the symbol as the cached requests
+  named it (it trimmed it, so a series cached under an untrimmed name was
+  missed) and refuses a symbol containing `|`.
+- **Python `rustyschwab.trader`:** an order adopted with
+  `sync_existing_orders` no longer has the fills it had before the session
+  reported again (a half-filled order came out fully filled, with a
+  duplicate `on_fill`); an order reported FILLED waits up to 10 s for
+  execution legs Schwab has not published yet, even when some arrived; a
+  failed read of the open orders is retried on the next sync; the
+  account's valuation no longer overwrites marks from candles and trades.
+- **Python `schedule.run_periodic_during_market_hours`:** with
+  `before_close`, one trading session was counted twice toward
+  `max_sessions`; a tick due after a window's end no longer sleeps past it.
+- **Python `sync.Schedule.stop(timeout)`** returns once `timeout` passes, as
+  in 0.3, instead of raising `TimeoutError`; `join(timeout)` still raises.
+- **Nautilus data client:** a failed stream reopen is logged and retried,
+  where it ended market data silently.
+
 ### Added
 
 - **MCP paged projections, streaming wakeups, live fee attribution, and sandboxed backtesting (`rustyschwab-mcp`):** Added `get_quotes_summary`, `get_orders_summary`, and `get_transactions_summary` cursor-paged table projections (filtering and mask-respecting text/account redaction); added zero-polling `stream_wait` backed by cache revisions; added opt-in `include_fees` on `get_performance` to attribute live `TRADE` transaction fees across fills; and added `run_backtest` for offline replay (`sma_crossover`, `rsi_mean_reversion`, `breakout`, `buy_and_hold`, `signals`) on cached or inline candles using isolated `PaperBroker` state.

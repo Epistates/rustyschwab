@@ -659,13 +659,9 @@ impl StreamClient {
         self.inner.message_tx.end(StreamEnd::Disconnected);
     }
 
-    /// Subscribe to `service` for the given keys.
-    ///
-    /// Uses the streamer `ADD` command (additive), matching the reference
-    /// client — `SUBS` would *replace* the service's entire key list
-    /// server-side, silently dropping earlier subscriptions while the
-    /// local tracker still believed they were active. Account activity,
-    /// which has one fixed key, uses `SUBS` as Schwab documents.
+    /// The keys sorted with duplicates removed, refused if there are none or
+    /// one is blank or holds a comma (the streamer's key separator). Keys
+    /// are otherwise passed as given: Schwab's keys are case-sensitive.
     fn normalize_stream_keys(mut symbols: Vec<String>) -> Result<Vec<String>> {
         symbols.sort();
         symbols.dedup();
@@ -681,6 +677,13 @@ impl StreamClient {
         Ok(symbols)
     }
 
+    /// Subscribe to `service` for the given keys.
+    ///
+    /// Uses the streamer `ADD` command (additive), matching the reference
+    /// client — `SUBS` would *replace* the service's entire key list
+    /// server-side, silently dropping earlier subscriptions while the
+    /// local tracker still believed they were active. Account activity,
+    /// which has one fixed key, uses `SUBS` as Schwab documents.
     pub async fn subscribe(&self, service: StreamService, symbols: Vec<String>) -> Result<()> {
         let _subscription = self.inner.subscription_lock.lock().await;
         let symbols = Self::normalize_stream_keys(symbols)?;

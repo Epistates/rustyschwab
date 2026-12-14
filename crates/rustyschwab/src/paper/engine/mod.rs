@@ -458,6 +458,11 @@ fn validate_order(order: &OrderRequest) -> Result<()> {
         || order.stop_price_offset.is_some()
         || order.stop_price_link_type.is_some()
         || order.stop_price_link_basis.is_some()
+        // The venue has no scheduled release, timed cancel or activation
+        // trigger: an order carrying one would fill as if it had none.
+        || order.release_time.is_some()
+        || order.cancel_time.is_some()
+        || order.activation_price.is_some()
     {
         return Err(invalid(
             "Paper v2 supports single-leg NORMAL DAY/GTC equity \

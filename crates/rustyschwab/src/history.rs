@@ -421,9 +421,13 @@ impl HistoryStore {
     /// Drop every cached candle and complete-span marker for `symbol` across all
     /// bar sizes and session modes (e.g. after a stock split invalidates unadjusted
     /// historical bars). Recorded stream payloads are untouched.
+    ///
+    /// `symbol` is matched as given, as the requests that cached it named
+    /// it. A load already in flight when this runs may store what it
+    /// fetched before the call: invalidate once such loads are done.
     pub async fn invalidate(&self, symbol: &str) -> Result<()> {
-        let symbol = symbol.trim().to_owned();
-        if symbol.is_empty() || symbol.len() > 64 {
+        let symbol = symbol.to_owned();
+        if symbol.trim().is_empty() || symbol.len() > 64 || symbol.contains('|') {
             return Err(Error::InvalidParameter(
                 "history symbol must be 1 to 64 characters".into(),
             ));

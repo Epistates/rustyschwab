@@ -676,26 +676,30 @@ impl SchwabClient {
             }
             Err(error) => {
                 // A definite rejection or failure before transmission resolves
-                // the intent. Attempt risk release regardless of whether
-                // recording the rejection succeeded; if recording failed, the
-                // intent stays pending and the caller must see the storage
-                // failure rather than assuming a clean rejection.
-                let finish_res = self
+                // the intent. Its risk is released whether or not recording
+                // the rejection succeeded, since nothing reached the broker.
+                // Either failure is the caller's to see, the recording one
+                // first: a reservation left held counts against the caps
+                // until an operator or reconciliation releases it.
+                let finished = self
                     .inner
                     .execution
                     .finish(&attempt_id, crate::execution::SubmissionOutcome::Rejected)
                     .await
                     .map_err(after_work);
-                if let Some(risk) = &self.inner.risk
-                    && let Err(release_err) = risk.release(&attempt_id).await.map_err(after_work)
-                {
+                let released = match &self.inner.risk {
+                    Some(risk) => risk.release(&attempt_id).await.map_err(after_work),
+                    None => Ok(()),
+                };
+                if let (Err(_), Err(release_error)) = (&finished, &released) {
                     tracing::warn!(
                         attempt_id = %attempt_id,
-                        error = %release_err,
+                        error = %release_error,
                         "Failed to release risk reservation after broker rejection"
                     );
                 }
-                finish_res?;
+                finished?;
+                released?;
                 return Err(error);
             }
         };
