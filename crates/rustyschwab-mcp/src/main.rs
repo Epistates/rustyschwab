@@ -281,7 +281,7 @@ async fn main() -> anyhow::Result<()> {
         server.run_stdio().await?;
         tokio::select! {
             () = watching.outlive_client() => {}
-            () = shutdown_signal() => {}
+            () = rustyschwab_mcp::shutdown_signal() => {}
         }
     } else {
         anyhow::ensure!(
@@ -327,7 +327,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::pin!(serving);
         tokio::select! {
             result = &mut serving => result?,
-            _ = shutdown_signal() => {
+            _ = rustyschwab_mcp::shutdown_signal() => {
                 backend.trading().begin_drain();
                 stop.cancel();
                 // Long-lived transports must not prevent bounded process exit.
@@ -454,20 +454,6 @@ async fn paper_backend(config: PathBuf) -> anyhow::Result<Backend> {
         broker,
         market_data,
     }))
-}
-
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("Install SIGTERM handler");
-        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
 
 #[cfg(test)]

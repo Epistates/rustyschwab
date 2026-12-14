@@ -23,16 +23,14 @@ from nautilus_trader.model.instruments import Instrument
 from nautilus_trader.persistence.catalog import ParquetDataCatalog
 
 from .._native import Client, HistoryStore
+from .._time import epoch_ms
 from ..trader import DEFAULT_CACHE
-from ..trader._backtest import epoch_ms
 from .parsing import parse_candles, schwab_frequency
 
 __all__ = ["load_bars", "write_catalog"]
 
 
 def _epoch_ms(moment: datetime | date) -> int:
-    if not isinstance(moment, datetime):
-        moment = datetime(moment.year, moment.month, moment.day, tzinfo=timezone.utc)
     return epoch_ms(moment)
 
 

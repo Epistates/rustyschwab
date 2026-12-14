@@ -326,3 +326,24 @@ def test_orders_the_adapter_does_not_model_are_left_out() -> None:
     mutual = schwab_order(1, symbol="VFIAX", asset_type="MUTUAL_FUND")
     assert parse_order(mutual) is None
     assert parse_order({"status": "WORKING"}) is None
+
+
+def test_long_order_and_activity_ids_keep_distinct_leg_trade_ids() -> None:
+    order_id = "1234567890123456789012345"
+    multi_leg_activity = {
+        "activityType": "EXECUTION",
+        "executionType": "FILL",
+        "activityId": 98765432109876543210,
+        "executionLegs": [
+            {"quantity": 2, "price": 100.0, "time": "2026-10-12T14:31:00+0000"},
+            {"quantity": 2, "price": 100.5, "time": "2026-10-12T14:31:00+0000"},
+        ],
+    }
+    view = parse_order(
+        schwab_order(order_id, filled=2, status="WORKING", activities=[multi_leg_activity])
+    )
+    assert view is not None and len(view.fills) == 2
+    ids = [fill.trade_id for fill in view.fills]
+    assert all(len(tid) <= 36 for tid in ids)
+    assert ids[0].endswith(".0") and ids[1].endswith(".1")
+    assert ids[0] != ids[1]

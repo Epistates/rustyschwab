@@ -759,3 +759,69 @@ def test_schedule_rejects_coroutine_receivers(blocking: sync.Client) -> None:
 def test_json_round_trips_through_the_loop(blocking: sync.Client, server: MockSchwab) -> None:
     server.on("GET", "/marketdata/v1/anything", {"ok": [1, 2, {"a": None}]})
     assert json.dumps(blocking.get_json("/marketdata/v1/anything")) == '{"ok": [1, 2, {"a": null}]}'
+
+
+def test_schedule_stop_raises_timeout_if_unfinished() -> None:
+    import threading
+
+    from rustyschwab.sync import Schedule, _runner
+
+    runner = _runner()
+    started = threading.Event()
+    release = threading.Event()
+
+    async def slow_cleanup() -> int:
+        started.set()
+        try:
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+        except asyncio.CancelledError:
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+        return 0
+
+    schedule: Schedule | None = None
+    try:
+        task = runner.spawn(slow_cleanup(), lambda _t: None)
+        schedule = Schedule(runner, task)
+        assert started.wait(2)
+        with pytest.raises(TimeoutError):
+            schedule.stop(0.02)
+    finally:
+        release.set()
+        if schedule is not None:
+            schedule.join(2)
+
+
+def test_stream_error_stays_readable_after_join(
+    blocking: sync.Client, server: MockSchwab, streamer: StreamerThread
+) -> None:
+    advertise(server, streamer.url)
+    stream = blocking.open_stream()
+
+    def boom(_message: dict[str, Any]) -> None:
+        raise RuntimeError("callback boom")
+
+    stream.start(boom, on_error="raise")
+    streamer.push({"data": [{"service": "LEVELONE_EQUITIES", "content": [{"key": "AAPL"}]}]})
+    with pytest.raises(RuntimeError, match="callback boom"):
+        stream.join(5)
+    assert isinstance(stream.error, RuntimeError)
+    stream.join(5)  # raised once only
+    stream.close()
+
+
+def test_sync_periodic_market_hours_schedule(
+    blocking: sync.Client, server: MockSchwab
+) -> None:
+    hours_around_now(server, seconds=600)
+    calls: list[str] = []
+
+    def tick(_client: sync.Client, _window: Any) -> None:
+        calls.append("ran")
+
+    sched = blocking.run_periodic_during_market_hours(
+        tick, interval=0.05, max_runs=2
+    )
+    assert sched.join(10) == 2
+    assert calls == ["ran", "ran"]

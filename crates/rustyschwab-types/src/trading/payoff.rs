@@ -78,6 +78,13 @@ pub fn defined_risk(
                 "Option contract requires an operator-verified multiplier",
             );
         };
+        if !size.fract().is_zero() {
+            return refuse(
+                K::NotWhole,
+                None,
+                "Option contract multiplier must be a whole number",
+            );
+        }
         if *contract.get_or_insert(size) != size {
             return refuse(
                 K::Structure,
@@ -168,8 +175,10 @@ pub fn defined_risk(
     let call_slope: Decimal = parsed
         .iter()
         .filter(|(s, _, _)| s.put_call() == PutCall::Call)
-        .map(|(_, sign, q)| sign * q)
-        .sum();
+        .try_fold(Decimal::ZERO, |sum, (_, sign, q)| {
+            sign.checked_mul(*q).and_then(|v| sum.checked_add(v))
+        })
+        .ok_or_else(overflow)?;
     if call_slope < Decimal::ZERO {
         return refuse(
             K::Unsupported,
@@ -197,9 +206,13 @@ pub fn defined_risk(
         let loss = premium.checked_sub(payoff(price)?).ok_or_else(overflow)?;
         worst = worst.max(loss);
     }
+    let contracts = parsed
+        .iter()
+        .try_fold(Decimal::ZERO, |sum, (_, _, q)| sum.checked_add(*q))
+        .ok_or_else(overflow)?;
     Ok(DefinedRisk {
         underlying: first.underlying().to_owned(),
-        contracts: parsed.iter().map(|(_, _, q)| *q).sum(),
+        contracts,
         max_loss: worst,
     })
 }
@@ -377,5 +390,24 @@ mod tests {
         );
         assert!(defined_risk(&vertical, mixed).is_err());
         assert!(defined_risk(&vertical, |_| None).is_err());
+    }
+
+    #[test]
+    fn fractional_option_leg_quantity_is_refused_as_not_whole() {
+        let mut fractional = spread("NET_DEBIT", Some("1"), &[("BUY_TO_OPEN", C100, 1)]);
+        fractional.order_leg_collection[0].quantity = Decimal::new(15, 1);
+        let err = defined_risk(&fractional, hundred).unwrap_err();
+        assert_eq!(err.kind(), K::NotWhole);
+    }
+
+    #[test]
+    fn fractional_option_contract_multiplier_is_refused_as_not_whole() {
+        let vertical = spread(
+            "NET_DEBIT",
+            Some("1"),
+            &[("BUY_TO_OPEN", C100, 1), ("SELL_TO_OPEN", C105, 1)],
+        );
+        let err = defined_risk(&vertical, |_| Some(Decimal::new(105, 1))).unwrap_err();
+        assert_eq!(err.kind(), K::NotWhole);
     }
 }

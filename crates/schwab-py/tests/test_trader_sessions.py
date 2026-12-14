@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from conftest import ACCOUNT_HASH, MockSchwab
+from conftest import ACCOUNT_HASH, MockSchwab, Reply
 from test_stream import Streamer, advertise, streamer  # noqa: F401  (fixture)
 
 import rustyschwab
@@ -247,3 +247,74 @@ async def test_the_recorder_writes_quotes_and_candles(
     await asyncio.gather(task, return_exceptions=True)
     assert recorded[0]["payload"]["bidPrice"] == 10.0
     assert candles[0]["close"] == 10.0
+
+
+async def test_live_session_waits_grace_polls_for_delayed_order_activity(
+    client: rustyschwab.Client, server: MockSchwab, streamer: Streamer, tmp_path: Path
+) -> None:
+    advertise(server, streamer.url)
+    server.on("GET", "/marketdata/v1/markets", hours_around_now())
+    server.on(
+        "GET",
+        ACCOUNT_PATH,
+        {
+            "securitiesAccount": {
+                "type": "CASH",
+                "accountNumber": "123",
+                "currentBalances": {"cashAvailableForTrading": 5000, "cashBalance": 5000},
+                "positions": [],
+            }
+        },
+    )
+    server.on(
+        "POST",
+        f"{ACCOUNT_PATH}/orders",
+        status=201,
+        headers={"Location": f"{server.url}{ACCOUNT_PATH}/orders/778"},
+    )
+    filled_at = datetime.now(timezone.utc).isoformat()
+    polls = 0
+
+    def delayed_order(_request: Any) -> Reply:
+        nonlocal polls
+        polls += 1
+        activities = (
+            []
+            if polls == 1
+            else [
+                {
+                    "activityType": "EXECUTION",
+                    "executionType": "FILL",
+                    "activityId": 9,
+                    "executionLegs": [{"quantity": 5, "price": 191.25, "time": filled_at}],
+                }
+            ]
+        )
+        return Reply(
+            body={
+                "orderId": 778,
+                "status": "FILLED",
+                "filledQuantity": 5,
+                "orderLegCollection": [
+                    {"instruction": "BUY", "quantity": 5, "instrument": {"symbol": "AAPL"}}
+                ],
+                "orderActivityCollection": activities,
+            }
+        )
+
+    # First poll sees FILLED without orderActivityCollection; second poll carries the execution leg.
+    server.on_call("GET", f"{ACCOUNT_PATH}/orders/778", delayed_order)
+    strategy = BuyOnFirstCandle()
+    session = Trader(client, cache=tmp_path / "history.sqlite3").live(
+        strategy, ["AAPL"], account_hash=ACCOUNT_HASH, poll_seconds=0.1
+    )
+    task = asyncio.create_task(session.run())
+    await until(lambda: len(streamer.sent("ADD")) + len(streamer.sent("SUBS")) >= 2)
+    await streamer.push(candle(191.0))
+    await until(lambda: session.tc is not None and session.tc.orders.get("buy") is not None)
+    await until(lambda: session.tc is not None and session.tc.orders["buy"].status == "FILLED")
+
+    session.stop()
+    result = await asyncio.wait_for(task, 10)
+    (fill,) = result.fills
+    assert str(fill["price"]) == "191.25" and fill["order_id"] == "778"

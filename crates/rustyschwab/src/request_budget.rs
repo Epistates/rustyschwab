@@ -104,12 +104,15 @@ impl RequestBudget {
     /// coordinator shares with every other process on this credential. Both
     /// count the attempt only once it is admitted.
     pub async fn admit(&self, coordinator: &dyn Coordinator, priority: Priority) -> Result<()> {
-        self.acquire(priority).await;
         let (rps, burst) = self.configuration;
         loop {
+            self.wait_for_window(priority).await;
             let wait = coordinator.quota(&self.key, rps, burst).await?;
             if wait.is_zero() {
-                return Ok(());
+                if self.try_record(priority) {
+                    return Ok(());
+                }
+                continue;
             }
             tokio::time::sleep(wait).await;
         }
@@ -124,7 +127,7 @@ impl RequestBudget {
             remaining: self.per_minute.saturating_sub(recent.len()),
         }
     }
-    async fn acquire(&self, priority: Priority) {
+    async fn wait_for_window(&self, priority: Priority) {
         let ceiling = priority.ceiling(self.per_minute);
         loop {
             let wake = {
@@ -143,16 +146,29 @@ impl RequestBudget {
                 Some(wake) => tokio::time::sleep_until(wake).await,
                 None => {
                     self.limiter.until_ready().await;
-                    let now = Instant::now();
-                    let mut recent = self.recent.lock();
-                    prune(&mut recent, now);
-                    // Re-checked: others may have been admitted while this
-                    // one waited on the per-second limiter.
-                    if recent.len() < ceiling {
-                        recent.push_back(now);
-                        return;
-                    }
+                    return;
                 }
+            }
+        }
+    }
+    fn try_record(&self, priority: Priority) -> bool {
+        let ceiling = priority.ceiling(self.per_minute);
+        let now = Instant::now();
+        let mut recent = self.recent.lock();
+        prune(&mut recent, now);
+        if recent.len() < ceiling {
+            recent.push_back(now);
+            true
+        } else {
+            false
+        }
+    }
+    #[cfg(test)]
+    async fn acquire(&self, priority: Priority) {
+        loop {
+            self.wait_for_window(priority).await;
+            if self.try_record(priority) {
+                return;
             }
         }
     }

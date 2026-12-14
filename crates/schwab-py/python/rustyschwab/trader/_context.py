@@ -20,6 +20,8 @@ from typing import (
     Union,
 )
 
+from .. import _native
+
 if TYPE_CHECKING:
     from typing_extensions import TypeAlias
 
@@ -27,27 +29,7 @@ Mode = Literal["backtest", "paper", "live"]
 
 #: Order statuses as Schwab spells them, plus ``PENDING`` (placed by the
 #: strategy, not yet sent) and ``UNKNOWN`` (sent, outcome not yet known).
-OPEN_STATUSES = frozenset(
-    {
-        "PENDING",
-        "UNKNOWN",
-        "WORKING",
-        "PENDING_CANCEL",
-        "QUEUED",
-        "ACCEPTED",
-        "AWAITING_PARENT_ORDER",
-        "AWAITING_CONDITION",
-        "AWAITING_STOP_CONDITION",
-        "AWAITING_MANUAL_REVIEW",
-        "AWAITING_UR_OUT",
-        "AWAITING_RELEASE_TIME",
-        "PENDING_ACTIVATION",
-        "PENDING_ACKNOWLEDGEMENT",
-        "PENDING_REPLACE",
-        "PENDING_RECALL",
-        "NEW",
-    }
-)
+OPEN_STATUSES = frozenset(_native.open_order_statuses()) | {"PENDING", "UNKNOWN"}
 
 _BUYS = frozenset({"BUY", "BUY_TO_COVER", "BUY_TO_OPEN", "BUY_TO_CLOSE"})
 
@@ -151,9 +133,13 @@ class TrackedOrder:
         return self.quantity - self.filled_quantity
 
     def record_fill(self, fill: Fill) -> None:
+        qty = fill["quantity"]
+        if qty <= 0:
+            return
         cost = (self.average_price or Decimal(0)) * self.filled_quantity
-        self.filled_quantity += fill["quantity"]
-        self.average_price = (cost + fill["price"] * fill["quantity"]) / self.filled_quantity
+        self.filled_quantity += qty
+        if self.filled_quantity > 0:
+            self.average_price = (cost + fill["price"] * qty) / self.filled_quantity
         self.fees += fill["fee"]
         self.updated_at = fill["time"]
         self.fills.append(fill)

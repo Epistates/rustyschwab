@@ -436,6 +436,14 @@ class SchwabExecutionClient(LiveExecutionClient):
                 f"{error.attempt_id}); it will not be sent again. The replacement is looked for "
                 "by its tag."
             )
+            self._ledger.record(
+                order.client_order_id,
+                LedgerEntry(
+                    tag=body["tag"],
+                    revision=revision,
+                    attempt_id=error.attempt_id,
+                ),
+            )
             self._wake.set()
             return
         except (UnsupportedOrder, SchwabError, KeyError, IndexError) as error:
@@ -648,9 +656,25 @@ class SchwabExecutionClient(LiveExecutionClient):
         changed = False
         if progress.venue_order_id not in (None, view.order_id):
             ledger = self._ledger.get(order.client_order_id)
-            if split_tag(view.tag or "")[1] <= (ledger.revision if ledger else 0):
+            confirmed_rev = (
+                ledger.revision
+                if ledger is not None and ledger.venue_order_id is not None
+                else max((ledger.revision - 1) if ledger is not None else 0, 0)
+            )
+            _, view_rev = split_tag(view.tag or "")
+            if view_rev <= confirmed_rev:
                 return False  # the superseded original
             self._emit_replaced(order, view, ts)
+            if ledger is not None and view_rev == ledger.revision and ledger.venue_order_id is None:
+                self._ledger.record(
+                    order.client_order_id,
+                    LedgerEntry(
+                        tag=ledger.tag,
+                        revision=ledger.revision,
+                        attempt_id=ledger.attempt_id,
+                        venue_order_id=view.order_id,
+                    ),
+                )
             progress.venue_order_id = view.order_id
             changed = True
         if not progress.accepted:
@@ -661,10 +685,11 @@ class SchwabExecutionClient(LiveExecutionClient):
             self._emit_accepted(order, view.order_id, view.entered_ns or ts)
             changed = True
         progress.venue_order_id = view.order_id
+        effective_qty = view.quantity if view.quantity > Decimal(0) else order.quantity.as_decimal()
         for fill in view.fills:
             if fill.trade_id in progress.fills:
                 continue
-            if progress.filled + fill.quantity > order.quantity.as_decimal():
+            if progress.filled + fill.quantity > effective_qty:
                 self._log.error(
                     f"Ignoring fill {fill.trade_id} that would overfill {order.client_order_id!r}"
                 )

@@ -1,6 +1,8 @@
 //! Views built from the JSON Schwab (or the paper venue) reports, read by
 //! field so a missing or added field never hides the rest.
 
+use rust_decimal::{Decimal, prelude::ToPrimitive};
+use rustyschwab::types::trading::OrderStatus;
 use serde_json::Value;
 
 use crate::snapshot::{AccountView, OrderView, PositionView, QuoteView};
@@ -12,6 +14,15 @@ fn number(value: &Value, pointer: &str) -> Option<f64> {
         .or_else(|| field.as_str().and_then(|s| s.parse().ok()))
 }
 
+fn decimal(value: &Value, pointer: &str) -> Option<Decimal> {
+    let field = value.pointer(pointer)?;
+    match field {
+        Value::String(s) => s.parse().ok(),
+        Value::Number(n) => n.to_string().parse().ok(),
+        _ => None,
+    }
+}
+
 fn text(value: &Value, pointer: &str) -> Option<String> {
     let field = value.pointer(pointer)?;
     field
@@ -20,19 +31,21 @@ fn text(value: &Value, pointer: &str) -> Option<String> {
         .or_else(|| field.as_i64().map(|n| n.to_string()))
 }
 
-/// The sum of `values`, rounded to cents; `None` when none is present.
-fn sum(values: impl Iterator<Item = Option<f64>>) -> Option<f64> {
+/// The sum of `values` in exact `Decimal`, rounded to cents; `None` when none is present.
+fn sum(values: impl Iterator<Item = Option<Decimal>>) -> Option<f64> {
     values
         .flatten()
-        .fold(None, |total: Option<f64>, v| Some(total.unwrap_or(0.0) + v))
-        .map(|total| (total * 100.0).round() / 100.0)
+        .fold(None, |total: Option<Decimal>, v| {
+            Some(total.unwrap_or(Decimal::ZERO) + v)
+        })
+        .and_then(|total| total.round_dp(2).to_f64())
 }
 
 /// An account from Schwab's account JSON (`{"securitiesAccount": ...}`).
 pub(crate) fn account(hash: &str, account: &Value) -> AccountView {
     let securities = &account["securitiesAccount"];
-    let positions: Vec<PositionView> = securities["positions"]
-        .as_array()
+    let raw_positions = securities["positions"].as_array();
+    let positions: Vec<PositionView> = raw_positions
         .map(|positions| positions.iter().map(position).collect())
         .unwrap_or_default();
     let balance = |field: &str| number(securities, &format!("/currentBalances/{field}"));
@@ -55,8 +68,19 @@ pub(crate) fn account(hash: &str, account: &Value) -> AccountView {
         liquidation_value: balance("liquidationValue"),
         cash: balance("cashBalance"),
         buying_power: balance("buyingPower").or_else(|| balance("cashAvailableForTrading")),
-        day_pnl: sum(positions.iter().map(|p| p.day_pnl)),
-        open_pnl: sum(positions.iter().map(|p| p.open_pnl)),
+        day_pnl: raw_positions
+            .and_then(|ps| sum(ps.iter().map(|p| decimal(p, "/currentDayProfitLoss")))),
+        open_pnl: raw_positions.and_then(|ps| {
+            sum(ps.iter().map(|p| {
+                match (
+                    decimal(p, "/longOpenProfitLoss"),
+                    decimal(p, "/shortOpenProfitLoss"),
+                ) {
+                    (None, None) => None,
+                    (l, s) => Some(l.unwrap_or(Decimal::ZERO) + s.unwrap_or(Decimal::ZERO)),
+                }
+            }))
+        }),
         positions,
         observed_at: None,
     }
@@ -66,8 +90,8 @@ fn position(position: &Value) -> PositionView {
     let long = number(position, "/longQuantity").unwrap_or(0.0);
     let short = number(position, "/shortQuantity").unwrap_or(0.0);
     let open = sum([
-        number(position, "/longOpenProfitLoss"),
-        number(position, "/shortOpenProfitLoss"),
+        decimal(position, "/longOpenProfitLoss"),
+        decimal(position, "/shortOpenProfitLoss"),
     ]
     .into_iter());
     PositionView {
@@ -82,15 +106,14 @@ fn position(position: &Value) -> PositionView {
 
 /// Whether Schwab may still change an order in `status`.
 pub(crate) fn working(status: &str) -> bool {
-    !matches!(
-        status,
-        "FILLED" | "CANCELED" | "REJECTED" | "EXPIRED" | "REPLACED" | "UNKNOWN"
-    )
+    serde_json::from_value::<OrderStatus>(Value::String(status.to_owned()))
+        .is_ok_and(|s| s.is_working())
 }
 
 /// `order` and the children of its strategy, flattened, in that order.
 pub(crate) fn orders(account: &str, order: &Value, into: &mut Vec<OrderView>) {
     if let Some(id) = text(order, "/orderId") {
+        let mut leg_symbols = Vec::new();
         let legs = order["orderLegCollection"]
             .as_array()
             .map(|legs| {
@@ -99,10 +122,13 @@ pub(crate) fn orders(account: &str, order: &Value, into: &mut Vec<OrderView>) {
                         let quantity = number(leg, "/quantity")
                             .map(|q| format!(" {q}"))
                             .unwrap_or_default();
+                        let symbol = text(leg, "/instrument/symbol").unwrap_or_default();
+                        if !symbol.is_empty() && !leg_symbols.contains(&symbol) {
+                            leg_symbols.push(symbol.clone());
+                        }
                         format!(
-                            "{}{quantity} {}",
+                            "{}{quantity} {symbol}",
                             text(leg, "/instruction").unwrap_or_default(),
-                            text(leg, "/instrument/symbol").unwrap_or_default()
                         )
                     })
                     .collect::<Vec<_>>()
@@ -117,6 +143,7 @@ pub(crate) fn orders(account: &str, order: &Value, into: &mut Vec<OrderView>) {
             working: working(&status),
             status,
             legs,
+            leg_symbols,
             order_type: text(order, "/orderType").unwrap_or_default(),
             price: number(order, "/price"),
             stop_price: number(order, "/stopPrice"),
@@ -185,8 +212,12 @@ mod tests {
         );
         assert_eq!(views.len(), 2);
         assert_eq!(views[0].legs, "BUY 10 AAPL");
+        assert_eq!(views[0].leg_symbols, vec!["AAPL"]);
         assert!(!views[0].working);
         assert!(views[1].working);
         assert_eq!(views[1].stop_price, Some(150.0));
+        assert!(!working("?"));
+        assert!(!working("UNKNOWN"));
+        assert!(working("WORKING"));
     }
 }

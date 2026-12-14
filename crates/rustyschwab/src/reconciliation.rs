@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const INVALIDATE_ACCOUNT: &str = "INSERT INTO accounts VALUES(?1,?2,0,0,'{}') \
-     ON CONFLICT(account) DO UPDATE SET valid=0,generation=MAX(generation,excluded.generation)";
+     ON CONFLICT(account) DO UPDATE SET \
+     valid=CASE WHEN excluded.generation>=accounts.generation THEN 0 ELSE accounts.valid END,\
+     generation=MAX(generation,excluded.generation)";
 const SELECT_ACCOUNT_STATE: &str =
     "SELECT generation,observed_at,valid,snapshot FROM accounts WHERE account=?1";
 const SELECT_ACCOUNT_GENERATION: &str =
@@ -616,9 +618,45 @@ impl SchwabClient {
             // One type per request: Schwab documents `types` as a single value.
             for kind in TRANSFER_TYPES {
                 let params = crate::types::trading::TransactionsParams::new(midnight, now, [kind]);
-                for transaction in self.get_transactions(account, &params).await.ok()? {
-                    let amount = transaction.net_amount.unwrap_or(0.0);
-                    net = net.checked_add(rust_decimal::Decimal::try_from(amount).ok()?)?;
+                let transactions = match self.get_transactions_for_recovery(account, &params).await
+                {
+                    Ok(transactions) => transactions,
+                    Err(error) => {
+                        tracing::warn!(
+                            account = %account,
+                            kind = ?kind,
+                            %error,
+                            "could not read daily cash transfers for daily-loss baseline"
+                        );
+                        return None;
+                    }
+                };
+                for transaction in transactions {
+                    let Some(amount) = transaction.net_amount.filter(|v| v.is_finite()) else {
+                        tracing::warn!(
+                            account = %account,
+                            kind = ?kind,
+                            "transfer transaction lacks finite netAmount for daily-loss baseline"
+                        );
+                        return None;
+                    };
+                    let Ok(decimal) = amount.to_string().parse::<rust_decimal::Decimal>() else {
+                        tracing::warn!(
+                            account = %account,
+                            kind = ?kind,
+                            "transfer netAmount could not parse as decimal"
+                        );
+                        return None;
+                    };
+                    let Some(sum) = net.checked_add(decimal) else {
+                        tracing::warn!(
+                            account = %account,
+                            kind = ?kind,
+                            "daily cash transfer sum overflowed decimal bounds"
+                        );
+                        return None;
+                    };
+                    net = sum;
                 }
             }
             Some(net)
@@ -817,7 +855,9 @@ impl SchwabClient {
         // unless one that began after it has already replaced it.
         if result.is_err()
             && database.account_state(account).await?.is_none_or(|state| {
-                state.generation != generation || state.observed_at <= started.timestamp_millis()
+                state.generation < generation
+                    || (state.generation == generation
+                        && state.observed_at <= started.timestamp_millis())
             })
         {
             database.invalidate_account(account, generation).await?;
@@ -861,5 +901,29 @@ mod tests {
             let in_sql = SELECT_TERMINAL_SUBMISSIONS.contains(&wire.replace('"', "'"));
             assert_eq!(in_sql, status.is_terminal(), "{status:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn stale_invalidation_never_clobbers_newer_valid_generation() {
+        use crate::execution::ExecutionStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = crate::execution::OrderJournal::new(dir.path().join("orders.json"));
+        let account = "HASH1";
+        journal
+            .reconcile_snapshot(
+                account,
+                5,
+                1_000,
+                serde_json::json!({"securitiesAccount": {"accountId": account}}),
+                vec![],
+            )
+            .await
+            .unwrap();
+        // Stale older generation invalidation must leave generation 5 reconciled.
+        journal.invalidate_account(account, 4).await.unwrap();
+        let state = journal.account_state(account).await.unwrap().unwrap();
+        assert_eq!(state.generation, 5);
+        assert!(state.reconciled);
     }
 }

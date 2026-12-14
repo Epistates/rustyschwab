@@ -66,7 +66,7 @@ pub struct SyntheticBbo {
 }
 
 /// Whether `at_ms` falls in New York's regular equity session.
-fn regular_hours(at_ms: i64) -> bool {
+pub fn regular_hours(at_ms: i64) -> bool {
     use chrono::Timelike;
     New_York
         .timestamp_millis_opt(at_ms)

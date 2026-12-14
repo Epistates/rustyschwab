@@ -25,6 +25,10 @@ use tokio::sync::RwLock as AsyncRwLock;
 use turbomcp::prelude::*;
 
 use crate::backend::Backend;
+use crate::backtest::{
+    self, BacktestCandle, BacktestHistoryOptions, BacktestRequest, BacktestSimulation,
+    BacktestStrategy, DecimalParam,
+};
 use crate::contract::{self, Source, ToolFailure, ToolResult};
 use crate::guidance;
 use crate::journal;
@@ -38,135 +42,12 @@ use crate::query::{FlexibleTime, OrdersQuery, PriceHistoryQuery, TransactionsQue
 use crate::status::{self, SessionCalendar};
 use crate::stream_cache::{StreamCache, spawn_recovering_cache_feeder};
 
-/// Env var that unlocks the write-side order tools
-/// (`place_order`, `cancel_order`, `replace_order`).
-///
-/// Set to `1` / `true` to allow real trades. Unset or any other value keeps
-/// them disabled — an LLM can still call `preview_order` to see the effect.
-pub const ALLOW_TRADING_ENV: &str = "SCHWAB_MCP_ALLOW_TRADING";
-
-/// Env var that unlocks `cancel_order` on its own; absent, it follows
-/// [`ALLOW_TRADING_ENV`].
-pub const ALLOW_CANCEL_ENV: &str = "SCHWAB_MCP_ALLOW_CANCEL";
-
-/// The operator's write switches, read once at startup and fixed for the
-/// server's life. Both are off unless the operator turns them on, so a
-/// server built without consulting the environment cannot trade.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Switches {
-    /// `place_order` and `replace_order`.
-    pub trading: bool,
-    /// `cancel_order`.
-    pub cancel: bool,
-}
-
-impl Switches {
-    /// The switches as the environment sets them.
-    pub fn from_env() -> Self {
-        let on = |value: Result<String, std::env::VarError>| {
-            matches!(value.as_deref(), Ok("1" | "true" | "TRUE" | "yes" | "YES"))
-        };
-        let trading = on(std::env::var(ALLOW_TRADING_ENV));
-        let cancel = std::env::var(ALLOW_CANCEL_ENV)
-            .map(|v| on(Ok(v)))
-            .unwrap_or(trading);
-        Self { trading, cancel }
-    }
-
-    /// Whether `op`, one of the write tools, is unlocked.
-    pub fn allows(self, op: &str) -> bool {
-        if op == "cancel_order" {
-            self.cancel
-        } else {
-            self.trading
-        }
-    }
-
-    pub(crate) fn require(self, op: &str) -> Result<(), ToolFailure> {
-        if self.allows(op) {
-            Ok(())
-        } else {
-            Err(ToolFailure::not_permitted(format!(
-                "{op} is disabled on this server. The operator must set {ALLOW_TRADING_ENV}=1 to \
-                 enable order submission."
-            )))
-        }
-    }
-}
-
-/// Env var naming the account hashes whose baselines the recovery worker
-/// maintains and readiness requires (comma-separated).
-pub const RECOVERY_ACCOUNTS_ENV: &str = "SCHWAB_RECOVERY_ACCOUNTS";
-
-/// How often the recovery worker reconciles each trading account, in
-/// milliseconds (1000–60000, default 2000). Each pass costs about two
-/// requests per account; see [`rustyschwab::recovery::RecoveryWorker::start`].
-pub const RECOVERY_INTERVAL_ENV: &str = "SCHWAB_RECOVERY_INTERVAL_MS";
-
-/// Parse [`RECOVERY_INTERVAL_ENV`]; unset is two seconds.
-pub fn parse_recovery_interval(raw: Option<&str>) -> Result<std::time::Duration, String> {
-    match raw.map(str::trim) {
-        None | Some("") => Ok(std::time::Duration::from_secs(2)),
-        Some(raw) => raw
-            .parse::<u64>()
-            .ok()
-            .filter(|ms| (1_000..=60_000).contains(ms))
-            .map(std::time::Duration::from_millis)
-            .ok_or_else(|| format!("{RECOVERY_INTERVAL_ENV} must be 1000-60000 ms, got {raw:?}")),
-    }
-}
-
-/// The accounts readiness is judged against; empty when trading is off and
-/// no recovery worker runs.
-pub fn recovery_accounts() -> Vec<String> {
-    std::env::var(RECOVERY_ACCOUNTS_ENV)
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-/// The process's streaming state: the Schwab login's one stream, its
-/// snapshot cache and the task feeding it.
-///
-/// Every server built over the same backend shares one hub, so a policy
-/// reload that rebuilds the per-principal servers keeps the live stream
-/// (and its lease on the login's streamer slot) rather than orphaning it,
-/// and every principal's status reports the same stream.
-#[derive(Clone, Default)]
-pub struct StreamHub {
-    stream: Arc<AsyncRwLock<Option<StreamClient>>>,
-    /// Held for the whole of a connect or disconnect, so the slow steps of
-    /// one (the handshake runs up to tens of seconds) do not hold `stream`,
-    /// which every status and snapshot read needs.
-    connecting: Arc<tokio::sync::Mutex<()>>,
-    cache: StreamCache,
-    feeder: Arc<AsyncRwLock<Option<tokio::task::JoinHandle<()>>>>,
-}
-impl std::fmt::Debug for StreamHub {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StreamHub").finish_non_exhaustive()
-    }
-}
-impl StreamHub {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    /// Disconnect the stream and stop its feeder. Idempotent.
-    pub async fn shutdown(&self) {
-        let _connecting = self.connecting.lock().await;
-        let taken = self.stream.write().await.take();
-        if let Some(client) = taken {
-            client.disconnect().await;
-        }
-        if let Some(handle) = self.feeder.write().await.take() {
-            handle.abort();
-        }
-        self.cache.clear();
-    }
-}
+mod hub;
+pub use hub::{
+    ALLOW_CANCEL_ENV, ALLOW_TRADING_ENV, RECOVERY_ACCOUNTS_ENV, RECOVERY_INTERVAL_ENV, StreamHub,
+    Switches, parse_recovery_interval, recovery_accounts,
+};
+use hub::{not_connected, teardown_stream_slots};
 
 /// MCP server over an execution [`Backend`].
 ///
@@ -322,6 +203,55 @@ impl SchwabMcp {
                 .quote(&symbol, fields.as_deref().unwrap_or(&[]))
                 .await?;
             Ok(contract::envelope(self.backend.source(), resp))
+        })
+        .await
+    }
+
+    /// Quotes for several symbols as one compact paged row per symbol
+    /// (`bid`, `ask`, `last`, `mark`, `bidSize`, `askSize`, `totalVolume`,
+    /// `netChange`, `quoteTime`, `fresh`, `staleReason`). Pass `nextCursor`
+    /// back as `cursor` to continue.
+    #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = true
+    )]
+    async fn get_quotes_summary(
+        &self,
+        symbols: Vec<String>,
+        indicative: Option<bool>,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    ) -> McpResult<ToolResult> {
+        contract::run("get_quotes_summary", async {
+            let refs: Vec<&str> = symbols.iter().map(String::as_str).collect();
+            let resp = self
+                .backend
+                .quotes(
+                    &refs,
+                    &[
+                        QuoteField::Quote,
+                        QuoteField::Reference,
+                        QuoteField::Regular,
+                        QuoteField::Extended,
+                    ],
+                    indicative,
+                )
+                .await?;
+            let (header, rows) = projection::quotes_summary(resp);
+            let page = projection::page(
+                rows,
+                projection::QUOTE_COLUMNS,
+                header,
+                cursor.as_deref(),
+                limit,
+                projection::budget(),
+            )?;
+            Ok(contract::envelope(
+                self.backend.source(),
+                page.into_payload()?,
+            ))
         })
         .await
     }
@@ -798,6 +728,7 @@ impl SchwabMcp {
                 .unwrap_or_default()
                 .into_params(self.backend.now().await?)
                 .map_err(ToolFailure::invalid_arguments)?;
+            params.validate().map_err(ToolFailure::from)?;
             let resp = self.backend.account_orders(&account_hash, &params).await?;
             Ok(contract::envelope(self.backend.source(), resp))
         })
@@ -821,8 +752,52 @@ impl SchwabMcp {
                 .unwrap_or_default()
                 .into_params(self.backend.now().await?)
                 .map_err(ToolFailure::invalid_arguments)?;
+            params.validate().map_err(ToolFailure::from)?;
             let resp = self.backend.all_orders(&params).await?;
             Ok(contract::envelope(self.backend.source(), resp))
+        })
+        .await
+    }
+
+    /// Orders as one compact row per order (children of triggers and OCOs
+    /// flattened beside their parent), ordered by entry time and id, and
+    /// paged by response budget. Omit `account_hash` to list across all
+    /// linked accounts (requires `all_accounts` permission).
+    #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = true
+    )]
+    async fn get_orders_summary(
+        &self,
+        account_hash: Option<String>,
+        params: Option<OrdersQuery>,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    ) -> McpResult<ToolResult> {
+        contract::run("get_orders_summary", async {
+            let params = params
+                .unwrap_or_default()
+                .into_params(self.backend.now().await?)
+                .map_err(ToolFailure::invalid_arguments)?;
+            params.validate().map_err(ToolFailure::from)?;
+            let orders = match account_hash.as_deref() {
+                Some(hash) => self.backend.account_orders(hash, &params).await?,
+                None => self.backend.all_orders(&params).await?,
+            };
+            let page = projection::page(
+                projection::orders_summary(orders),
+                projection::ORDER_COLUMNS,
+                serde_json::Map::new(),
+                cursor.as_deref(),
+                limit,
+                projection::budget(),
+            )?;
+            Ok(contract::envelope(
+                self.backend.source(),
+                page.into_payload()?,
+            ))
         })
         .await
     }
@@ -893,6 +868,7 @@ impl SchwabMcp {
         since: Option<FlexibleTime>,
         until: Option<FlexibleTime>,
         symbols: Option<Vec<String>>,
+        include_fees: Option<bool>,
     ) -> McpResult<ToolResult> {
         contract::run("get_performance", async {
             let request = performance::Request {
@@ -900,11 +876,46 @@ impl SchwabMcp {
                 since,
                 until,
                 symbols,
+                include_fees: include_fees.unwrap_or(false),
             };
             // Only reached on the unauthorized stdio transport, which has no
             // policy of verified option multipliers; `AuthorizedServer` passes
             // its principal's.
             performance::collect(&self.backend, request, &Default::default()).await
+        })
+        .await
+    }
+
+    /// Backtest a declarative strategy (`sma_crossover`, `rsi_mean_reversion`,
+    /// `breakout`, `buy_and_hold`, or explicit `signals`) over either inline
+    /// `candles` or Schwab price `history`, replayed through an isolated
+    /// paper venue with the `candle-bbo-v1` quote model. Never touches any
+    /// live account or durable paper store.
+    #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = true
+    )]
+    async fn run_backtest(
+        &self,
+        symbols: Vec<String>,
+        strategy: BacktestStrategy,
+        candles: Option<std::collections::BTreeMap<String, Vec<BacktestCandle>>>,
+        history: Option<BacktestHistoryOptions>,
+        starting_cash: Option<DecimalParam>,
+        simulation: Option<BacktestSimulation>,
+    ) -> McpResult<ToolResult> {
+        contract::run("run_backtest", async {
+            let request = BacktestRequest {
+                symbols,
+                strategy,
+                history,
+                candles,
+                starting_cash: starting_cash.map(|d| d.0),
+                simulation,
+            };
+            backtest::run(&self.backend, request).await
         })
         .await
     }
@@ -939,6 +950,41 @@ impl SchwabMcp {
                 .map_err(ToolFailure::invalid_arguments)?;
             let resp = self.backend.transactions(&account_hash, &params).await?;
             Ok(contract::rest(resp))
+        })
+        .await
+    }
+
+    /// Account transactions as compact bounded rows, summarizing the primary
+    /// security/cash leg and total fee items while omitting personal identity.
+    /// Pass `nextCursor` back as `cursor` to page. Not available in paper mode.
+    #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = true
+    )]
+    async fn get_transactions_summary(
+        &self,
+        account_hash: String,
+        params: Option<TransactionsQuery>,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    ) -> McpResult<ToolResult> {
+        contract::run("get_transactions_summary", async {
+            let params = params
+                .unwrap_or_default()
+                .into_params(self.backend.now().await?)
+                .map_err(ToolFailure::invalid_arguments)?;
+            let resp = self.backend.transactions(&account_hash, &params).await?;
+            let page = projection::page(
+                projection::transactions_summary(resp),
+                projection::TRANSACTION_COLUMNS,
+                serde_json::Map::new(),
+                cursor.as_deref(),
+                limit,
+                projection::budget(),
+            )?;
+            Ok(contract::rest(page.into_payload()?))
         })
         .await
     }
@@ -1218,21 +1264,8 @@ impl SchwabMcp {
     )]
     async fn stream_disconnect(&self) -> McpResult<ToolResult> {
         contract::run("stream_disconnect", async {
-            // Take the client out of the slot first and call its explicit
-            // `disconnect()` so the reconnect loop stops and the inner
-            // tokio tasks are aborted — previously we just dropped the
-            // Arc, leaving the background connection loop running until
-            // the process exited.
             let _connecting = self.connecting.lock().await;
-            let taken = self.stream.write().await.take();
-            let existed = taken.is_some();
-            if let Some(client) = taken {
-                client.disconnect().await;
-            }
-            if let Some(handle) = self.feeder.write().await.take() {
-                handle.abort();
-            }
-            self.cache.clear();
+            let existed = teardown_stream_slots(&self.stream, &self.feeder, &self.cache).await;
             Ok(contract::local(json!({
                 "status": if existed { "disconnected" } else { "was_not_connected" },
             })))
@@ -1264,7 +1297,13 @@ impl SchwabMcp {
                      does not have; read paper orders with get_account_orders",
                 ));
             }
-            if self.stream.read().await.is_none() {
+            if !self
+                .stream
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|s| s.is_running())
+            {
                 self.connect_stream().await?;
             }
             let guard = self.stream.read().await;
@@ -1389,6 +1428,48 @@ impl SchwabMcp {
         .await
     }
 
+    /// Wait reactively (up to `timeout_ms`, default 5000, max 30000) for new
+    /// updates in `service` (`keys` optional). Pass `after_timestamp_ms` from
+    /// the previous `latestReceivedAt` so back-to-back calls never miss updates
+    /// between calls; returns immediately if matching updates already arrived.
+    #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false
+    )]
+    async fn stream_wait(
+        &self,
+        service: StreamService,
+        keys: Option<Vec<String>>,
+        timeout_ms: Option<u64>,
+        after_timestamp_ms: Option<i64>,
+    ) -> McpResult<ToolResult> {
+        contract::run("stream_wait", async {
+            let ms = timeout_ms.unwrap_or(5_000);
+            if ms > order_status::MAX_WAIT_MS {
+                return Err(ToolFailure::invalid_arguments(format!(
+                    "timeout_ms is at most {}; call again to keep waiting",
+                    order_status::MAX_WAIT_MS
+                )));
+            }
+            if let Some(client) = self.stream.read().await.as_ref() {
+                self.cache.observe_live(&client.status());
+            }
+            let (payload, _) = self
+                .cache
+                .wait(
+                    service.as_str(),
+                    keys.as_deref(),
+                    after_timestamp_ms,
+                    std::time::Duration::from_millis(ms),
+                )
+                .await;
+            Ok(contract::envelope(Source::StreamCache, payload))
+        })
+        .await
+    }
+
     /// Report whether the stream is currently connected.
     #[tool(
         read_only = true,
@@ -1471,10 +1552,6 @@ impl SchwabMcp {
         let proposal = guidance::Proposal::new(account_hash, symbol, thesis)?;
         Ok(guidance::propose_trade(&self.audience(), &proposal))
     }
-}
-
-fn not_connected() -> ToolFailure {
-    ToolFailure::invalid_arguments("Stream is not connected; call stream_connect first")
 }
 
 impl SchwabMcp {

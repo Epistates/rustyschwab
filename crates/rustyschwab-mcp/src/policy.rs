@@ -222,7 +222,8 @@ impl PrincipalPolicy {
         let aggregate = matches!(
             name,
             "get_accounts" | "get_account_numbers" | "get_user_preferences" | "get_all_orders"
-        );
+        ) || (name == "get_orders_summary"
+            && args.get("account_hash").is_none_or(Value::is_null));
         let activity = args.get("service").and_then(Value::as_str) == Some("ACCT_ACTIVITY");
         if !self.all_accounts && (aggregate || activity) {
             review.denials.push(ToolFailure::not_permitted(

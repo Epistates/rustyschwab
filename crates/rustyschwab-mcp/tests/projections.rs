@@ -179,3 +179,115 @@ async fn positions_are_tabulated_and_the_account_number_is_masked() {
         .collect();
     assert_eq!(query, ["fields=positions"]);
 }
+
+#[tokio::test]
+async fn quotes_orders_and_transactions_summaries_page_and_redact() {
+    let rest = MockServer::start().await;
+    Mock::given(path("/marketdata/v1/quotes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "MSFT": {"symbol": "MSFT", "assetMainType": "EQUITY",
+                "quote": {"bidPrice": 400.0, "askPrice": 400.2, "lastPrice": 400.1, "mark": 400.1,
+                    "bidSize": 10, "askSize": 12, "totalVolume": 1000, "netChange": 2.5,
+                    "quoteTime": 1700000000000_i64, "securityStatus": "Normal"}},
+            "AAPL": {"symbol": "AAPL", "assetMainType": "EQUITY",
+                "quote": {"bidPrice": 200.0, "askPrice": 200.1, "lastPrice": 200.05, "mark": 200.05}}
+        })))
+        .mount(&rest)
+        .await;
+    Mock::given(path("/trader/v1/orders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "orderId": 10,
+                "accountNumber": "123456789",
+                "status": "WORKING",
+                "orderStrategyType": "TRIGGER",
+                "orderType": "LIMIT",
+                "duration": "DAY",
+                "session": "NORMAL",
+                "price": 195.0,
+                "quantity": 5.0,
+                "enteredTime": "2025-01-15T14:30:00+0000",
+                "orderLegCollection": [{"instruction": "BUY", "quantity": 5.0, "instrument": {"assetType": "EQUITY", "symbol": "AAPL"}}],
+                "childOrderStrategies": [
+                    {
+                        "orderId": 11,
+                        "accountNumber": "123456789",
+                        "status": "AWAITING_PARENT_ORDER",
+                        "orderStrategyType": "SINGLE",
+                        "orderType": "LIMIT",
+                        "price": 210.0,
+                        "quantity": 5.0,
+                        "enteredTime": "2025-01-15T14:30:00+0000",
+                        "orderLegCollection": [{"instruction": "SELL", "quantity": 5.0, "instrument": {"assetType": "EQUITY", "symbol": "AAPL"}}]
+                    }
+                ]
+            }
+        ])))
+        .mount(&rest)
+        .await;
+    Mock::given(path("/trader/v1/accounts/A/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "activityId": 9001,
+                "time": "2025-01-15T15:00:00+0000",
+                "type": "TRADE",
+                "status": "VALID",
+                "subAccount": "MARGIN",
+                "orderId": "10",
+                "netAmount": -975.65,
+                "description": "Transfer from account 123456789",
+                "user": {"login": "secretuser", "firstName": "Alice"},
+                "transferItems": [
+                    {"instrument": {"assetType": "CURRENCY", "symbol": "CURRENCY_USD"}, "cost": -0.50, "feeType": "COMMISSION"},
+                    {"instrument": {"assetType": "CURRENCY", "symbol": "CURRENCY_USD"}, "cost": -0.15, "feeType": "TAF_FEE"},
+                    {"instrument": {"assetType": "EQUITY", "symbol": "AAPL"}, "amount": 5.0, "price": 195.0, "cost": -975.0}
+                ]
+            }
+        ])))
+        .mount(&rest)
+        .await;
+    let (server, _dir) = server(&rest).await;
+
+    let q1 = call(
+        &server,
+        "get_quotes_summary",
+        json!({"symbols": ["MSFT", "AAPL"], "limit": 1}),
+    )
+    .await;
+    assert_eq!(q1["data"]["count"], 1, "{q1}");
+    assert_eq!(q1["data"]["total"], 2);
+    assert_eq!(q1["data"]["rows"][0][0], "AAPL");
+    let q2 = call(
+        &server,
+        "get_quotes_summary",
+        json!({"symbols": ["MSFT", "AAPL"], "cursor": q1["data"]["nextCursor"]}),
+    )
+    .await;
+    assert_eq!(q2["data"]["rows"][0][0], "MSFT");
+
+    let ord1 = call(&server, "get_orders_summary", json!({"limit": 1})).await;
+    assert_eq!(ord1["data"]["total"], 2, "{ord1}");
+    assert_eq!(ord1["data"]["rows"][0][0], "***6789");
+    assert_eq!(ord1["data"]["rows"][0][1], "10");
+    let ord2 = call(
+        &server,
+        "get_orders_summary",
+        json!({"cursor": ord1["data"]["nextCursor"]}),
+    )
+    .await;
+    assert_eq!(ord2["data"]["rows"][0][1], "11");
+    assert_eq!(ord2["data"]["rows"][0][2], "10");
+
+    let txs = call(
+        &server,
+        "get_transactions_summary",
+        json!({"account_hash": "A"}),
+    )
+    .await;
+    assert_eq!(txs["data"]["count"], 1, "{txs}");
+    assert_eq!(txs["data"]["rows"][0][0], 9001);
+    assert_eq!(txs["data"]["rows"][0][7], "AAPL");
+    assert_eq!(txs["data"]["rows"][0][12], 0.65);
+    let desc = txs["data"]["rows"][0][13].as_str().unwrap();
+    assert!(!desc.contains("123456789"), "{desc}");
+}

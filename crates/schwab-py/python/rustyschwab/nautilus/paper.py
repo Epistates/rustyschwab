@@ -240,6 +240,7 @@ class PaperBackend:
         self.venue = venue
         self.account_hash: str | None = venue.config.account
         self._fills: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+        self._orders_lock = asyncio.Lock()
         # Orders before this ID are all closed; later polls start after it.
         self._settled_through = 0
 
@@ -273,8 +274,9 @@ class PaperBackend:
         return to_schwab_order(order, fills)
 
     async def order(self, order_id: str) -> JsonObject:
-        order = await self.venue.broker.order(self.venue.config.account, order_id)
-        return await self._with_fills(order)
+        async with self._orders_lock:
+            order = await self.venue.broker.order(self.venue.config.account, order_id)
+            return await self._with_fills(order)
 
     async def orders(
         self, start: datetime, end: datetime, *, recent: bool = False
@@ -287,22 +289,50 @@ class PaperBackend:
         session; any other read pages from the first order.
         """
         del start, end
-        collected: list[Mapping[str, Any]] = []
-        after = self._settled_through if recent else 0
-        while True:
-            page = await self.venue.broker.orders(self.venue.config.account, after_id=after, limit=500)
-            collected.extend(page)
-            if len(page) < 500:
-                break
-            after = int(page[-1]["order_id"])
-        settled = self._settled_through
-        for order in collected:
-            if order["status"] in ("WORKING", "PENDING_CANCEL"):
-                break
-            settled = int(order["order_id"])
-        result = [await self._with_fills(order) for order in collected]
-        self._settled_through = settled
-        return result
+        async with self._orders_lock:
+            collected: list[Mapping[str, Any]] = []
+            after = self._settled_through if recent else 0
+            while True:
+                page = await self.venue.broker.orders(
+                    self.venue.config.account, after_id=after, limit=500
+                )
+                collected.extend(page)
+                if len(page) < 500:
+                    break
+                after = int(page[-1]["order_id"])
+            settled = self._settled_through
+            for order in collected:
+                if order["status"] in ("WORKING", "PENDING_CANCEL"):
+                    break
+                settled = int(order["order_id"])
+            missing_ids: list[str] = []
+            fills_by_order: dict[str, list[dict[str, Any]]] = {}
+            for order in collected:
+                order_id = str(order["order_id"])
+                filled = str(order["filled_quantity"])
+                cached = self._fills.get(order_id)
+                if cached is not None and cached[0] == filled:
+                    fills_by_order[order_id] = cached[1]
+                elif Decimal(filled) > 0:
+                    missing_ids.append(order_id)
+                else:
+                    fills_by_order[order_id] = []
+            if missing_ids:
+                fetched = await self.venue.broker.fills_for_orders(
+                    self.venue.config.account, missing_ids
+                )
+                for order in collected:
+                    order_id = str(order["order_id"])
+                    if order_id in missing_ids:
+                        order_fills = fetched.get(order_id, [])
+                        self._fills[order_id] = (str(order["filled_quantity"]), order_fills)
+                        fills_by_order[order_id] = order_fills
+            result = [
+                to_schwab_order(order, fills_by_order[str(order["order_id"])])
+                for order in collected
+            ]
+            self._settled_through = settled
+            return result
 
     async def account(self) -> JsonObject:
         snapshot = await self.venue.broker.snapshot(self.venue.config.account)

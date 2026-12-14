@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **MCP paged projections, streaming wakeups, live fee attribution, and sandboxed backtesting (`rustyschwab-mcp`):** Added `get_quotes_summary`, `get_orders_summary`, and `get_transactions_summary` cursor-paged table projections (filtering and mask-respecting text/account redaction); added zero-polling `stream_wait` backed by cache revisions; added opt-in `include_fees` on `get_performance` to attribute live `TRADE` transaction fees across fills; and added `run_backtest` for offline replay (`sma_crossover`, `rsi_mean_reversion`, `breakout`, `buy_and_hold`, `signals`) on cached or inline candles using isolated `PaperBroker` state.
+- **Extended `OrderSpec` and `OrderRequest` schedules (`rustyschwab-types`):** Added `market_on_close` / `limit_on_close` constructors (`OrderSpec::MarketOnClose` / `OrderSpec::LimitOnClose`) plus `release_time`, `cancel_time`, `activation_price`, `price_link_basis`, and `price_link_type` builders/settings and MCP grammar docs.
+- **Targeted cache invalidation and Python strategy scheduling (`rustyschwab`, `schwab-py`):** Added `HistoryStore::invalidate(&str)` (`HistoryStore.invalidate(symbol)` in Python); added `daily`/`weekly`/`monthly` backtesting support and `Simulation.quote_max_age_ms` in `rustyschwab.trader`; added `schedule.run_periodic_during_market_hours`, `schedule.run_at_session_times`, and blocking `sync.Client.run_periodic_during_market_hours`.
+
+### Fixed
+
+- **Python runtime, Nautilus, and sync fixes (`schwab-py`):** Normalized compact `[+-]HHMM` offsets and exact pre-1970 timestamps in `_time.py`; serialized `PaperBackend.order()`, decimalized and protected newer live deltas in `LevelOneDecoder.seed()`, and serialized subscribe/resubscribe/reopen ops in `nautilus.data`; serialized `Client.authorize()` with `RLock` and preserved `Stream.error` across `join()` until `stop()` clears it in `sync.py`; added delayed-`orderActivityCollection` grace polls, `sync_existing_orders` opt-in, synchronous initial paper sync, updated position marks, and atomic `Session.snapshot()` in `rustyschwab.trader`.
+- **Workspace build, SBOM, example, and CI hygiene:** Fixed `examples/streaming` to use `subscribe_account_activity()`, updated `.github/workflows` (`scheduled.yml`, `qualification.yml`, `release.yml`), extended `tools/sbom.py` to accept repeatable `--package` targets (`rustyschwab-mcp` + `rustyschwab-dash`), and added audit/lock/sqlite temp patterns to `.gitignore`.
+
+### Changed — audit fixes and decimal precision
+
+- **Breaking (MCP JSON):** `PaperLedger::realized_pnl` and `PaperLedger::fees`
+  (the `paper.realizedPnl` and `paper.fees` fields in `get_portfolio_summary`)
+  are now `rust_decimal::Decimal` and serialize as decimal strings rather than
+  `f64`, matching the SDK and the rest of the MCP money schema.
+- Added `OrderStatus::is_working()` / `OrderStatus::OPEN_API_NAMES` in
+  `rustyschwab-types`, `OrderJournal::recent_activity()` in `rustyschwab`, and
+  `PaperBroker::fills_for_orders()` (also exposed on Python `PaperBroker`) to
+  keep order-status rules canonical across crates and eliminate N+1 SQLite fill
+  queries.
+- Hardened reconciliation stale-generation invalidation, paper partial-sell and
+  reverse-split basis/cash rounding (`verify_integrity` conservation), auth
+  refresh deduplication and read-only `TokenStore::load()`, stream `end()` /
+  `initial_auth_tx` / key normalization / bounded metric labels, `submit_detached`
+  risk release on finish failure, `CredentialBudget::admit` rollback/limiter
+  re-check, MCP `await_approval` live delegation re-evaluation, Nautilus
+  replacement tracking (`order_id=None`, `SubmissionUnknown`, upsize overfill
+  guard, hash-suffixed `TradeId`), Python `trader.Session` concurrency locking
+  and candle batching, and `Console`/`rustyschwab-dash` startup, PnL summation,
+  countdown, and multi-account rendering.
+
 ### Changed — a timeout names the failure behind it
 
 A call's deadline covers all of its retries. When it fell while an attempt

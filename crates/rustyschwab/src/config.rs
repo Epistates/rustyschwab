@@ -20,7 +20,7 @@ const ALLOWED_API_DOMAINS: &[&str] = &[
 ];
 /// Loopback hosts for tests and development, matched exactly: no
 /// `*.localhost` name inherits their trust (or their plain `http`/`ws`).
-const LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost"];
+const LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "[::1]", "localhost"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SchwabConfig {

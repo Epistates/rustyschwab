@@ -286,3 +286,68 @@ async fn a_principals_verified_option_multiplier_and_accounts_apply() {
     let refused = call(&ungranted, "get_performance", json!({"account_hash": "A"})).await;
     assert_eq!(refused["error"]["code"], "not_permitted", "{refused}");
 }
+
+#[tokio::test]
+async fn performance_with_include_fees_reads_live_transaction_fees() {
+    let rest = MockServer::start().await;
+    Mock::given(path("/trader/v1/accounts/A/orders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            filled(
+                1,
+                "2026-01-05T14:00:00+0000",
+                leg("BUY", 10, "EQUITY", "ABC"),
+                10,
+                10.0
+            ),
+            filled(
+                2,
+                "2026-01-06T14:00:00+0000",
+                leg("SELL", 10, "EQUITY", "ABC"),
+                10,
+                12.0
+            ),
+        ])))
+        .mount(&rest)
+        .await;
+    Mock::given(path("/trader/v1/accounts/A"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"securitiesAccount": {
+                "accountNumber": "123456789", "type": "MARGIN",
+                "currentBalances": {"liquidationValue": 1020.0}
+            }})),
+        )
+        .mount(&rest)
+        .await;
+    Mock::given(path("/trader/v1/accounts/A/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "activityId": 11, "orderId": "1", "type": "TRADE",
+                "transferItems": [
+                    {"cost": -0.65, "feeType": "COMMISSION"},
+                    {"cost": -100.0, "amount": 10.0, "price": 10.0}
+                ]
+            },
+            {
+                "activityId": 12, "orderId": "2", "type": "TRADE",
+                "transferItems": [
+                    {"cost": -0.35, "feeType": "TAF_FEE"},
+                    {"cost": 120.0, "amount": -10.0, "price": 12.0}
+                ]
+            }
+        ])))
+        .mount(&rest)
+        .await;
+    let (server, _dir) = mocked_server(&rest).await;
+
+    let report = call(
+        &server,
+        "get_performance",
+        json!({"account_hash": "A", "include_fees": true}),
+    )
+    .await;
+    let data = &report["data"];
+    assert_eq!(data["feesIncluded"], true, "{report}");
+    assert_eq!(money(&data["fees"]), d("1"));
+    assert_eq!(money(&data["realizedPnl"]), d("20"));
+    assert_eq!(money(&data["netPnl"]), d("19"));
+}

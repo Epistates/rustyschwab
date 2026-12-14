@@ -206,6 +206,16 @@ impl PyHistoryStore {
             ))
         })
     }
+
+    /// Drop every cached candle and complete-span marker for `symbol` across
+    /// all bar sizes and sessions (e.g., after a corporate split).
+    fn invalidate<'py>(&self, py: Python<'py>, symbol: String) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.store.clone();
+        awaitable(py, async move {
+            store.invalidate(&symbol).await?;
+            Ok(())
+        })
+    }
 }
 
 /// Paper events for a replay-mode venue from price histories, under the

@@ -170,7 +170,7 @@ impl TradingBackend for SchwabClient {
         let price = |value: Option<f64>| {
             value
                 .filter(|v| v.is_finite())
-                .and_then(|v| Decimal::try_from(v).ok())
+                .and_then(|v| v.to_string().parse::<Decimal>().ok())
         };
         Ok(item.quote.map(|quote| Touch {
             bid: price(quote.bid_price),
@@ -282,11 +282,15 @@ impl TradingBackend for PaperBroker {
         self.cancel_order(account, id).await
     }
     async fn touch(&self, symbol: &str) -> Result<Option<Touch>> {
-        Ok(self.quote(symbol).await?.map(|quote| Touch {
-            bid: Some(quote.bid),
-            ask: Some(quote.ask),
-            ..Touch::default()
-        }))
+        Ok(self
+            .quote(symbol)
+            .await?
+            .filter(|quote| quote.fresh)
+            .map(|quote| Touch {
+                bid: Some(quote.bid),
+                ask: Some(quote.ask),
+                ..Touch::default()
+            }))
     }
     async fn working_orders(&self, account: &str) -> Result<Vec<String>> {
         let mut ids = Vec::new();

@@ -28,6 +28,7 @@ session does, reopens it with a backoff.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
@@ -58,8 +59,10 @@ __all__ = [
     "Subscriptions",
     "WindowSource",
     "parse_windows",
+    "run_at_session_times",
     "run_during_hours",
     "run_during_market_hours",
+    "run_periodic_during_market_hours",
     "run_scheduled",
 ]
 
@@ -121,15 +124,11 @@ class SessionWindow:
         return self.start <= at < self.end
 
 
+from ._time import parse_iso as _parse_iso
+
+
 def _instant(text: object) -> datetime | None:
-    if not isinstance(text, str):
-        return None
-    try:
-        # `fromisoformat` takes an offset but, before Python 3.11, not "Z".
-        parsed = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else None
+    return _parse_iso(text, assume_utc=False)
 
 
 def normalize_sessions(sessions: str | Iterable[str]) -> tuple[str, ...]:
@@ -715,3 +714,212 @@ async def run_during_hours(
         retry_max=retry_max,
         drain_timeout=drain_timeout,
     )
+
+
+ScheduledTask = Callable[[Any, SessionWindow], Awaitable[None] | None]
+
+
+async def _invoke_task(task: ScheduledTask, client: Any, window: SessionWindow) -> None:
+    result = task(client, window)
+    if inspect.isawaitable(result):
+        await result
+
+
+async def _sleep_step(sleep: Sleep, clock: Callable[[], datetime], target: datetime) -> None:
+    while True:
+        remaining = (target - clock()).total_seconds()
+        if remaining <= 0:
+            return
+        await sleep(min(remaining, MAX_SLEEP))
+
+
+async def _next_source_window(
+    source: WindowSource, tz_info: tzinfo, lookahead_days: int, now: datetime
+) -> SessionWindow | None:
+    today = now.astimezone(tz_info).date()
+    for offset in range(-source.lookback, lookahead_days + 1):
+        pending = [
+            window
+            for window in await source.windows(today + timedelta(days=offset))
+            if window.end > now
+        ]
+        if pending:
+            return min(pending)
+    return None
+
+
+async def run_periodic_during_market_hours(
+    client: _H,
+    task: ScheduledTask,
+    *,
+    interval: timedelta | float = timedelta(minutes=1),
+    market: str = "equity",
+    sessions: str | Iterable[str] = ("regularMarket",),
+    product: str | None = None,
+    after_open: timedelta = timedelta(0),
+    before_close: timedelta = timedelta(0),
+    tz: str | tzinfo = "America/New_York",
+    clock: Clock | None = None,
+    sleep: Sleep | None = None,
+    on_error: OnError = "log",
+    max_runs: int | None = None,
+    max_sessions: int | None = None,
+    lookahead_days: int = 10,
+    retry_initial: float = 5.0,
+    retry_max: float = 300.0,
+) -> int:
+    """Invoke ``task(client, window)`` every ``interval`` while the market is open.
+
+    Honors holidays and early closes from ``client.market_hours``. When
+    ``after_open`` or ``before_close`` are positive, ticks are confined to
+    ``[window.start + after_open, window.end - before_close)``. Returns the total
+    number of invocations completed once ``max_runs`` or ``max_sessions`` stops
+    the scheduler.
+    """
+    check_on_error(on_error)
+    step = timedelta(seconds=interval) if isinstance(interval, (int, float)) else interval
+    if step <= timedelta(0):
+        raise ValueError("interval must be positive")
+    if after_open < timedelta(0) or before_close < timedelta(0):
+        raise ValueError("after_open and before_close must not be negative")
+    if lookahead_days < 0 or retry_initial <= 0 or retry_max < retry_initial:
+        raise ValueError("lookahead_days and the retry delays are out of range")
+
+    zone = _zone(tz)
+    now_fn = clock if clock is not None else _utc_now
+    sleep_fn: Sleep = sleep if sleep is not None else asyncio.sleep
+    calendar = MarketCalendar(client, market, sessions=sessions, product=product)
+    retry = _Backoff(retry_initial, retry_max)
+    runs = 0
+    sessions_done = 0
+
+    def checked_now() -> datetime:
+        at = now_fn()
+        if at.tzinfo is None:
+            raise ValueError("the clock must return timezone-aware datetimes")
+        return at
+
+    while (max_runs is None or runs < max_runs) and (
+        max_sessions is None or sessions_done < max_sessions
+    ):
+        now = checked_now()
+        try:
+            window = await _next_source_window(calendar, zone, lookahead_days, now)
+        except Exception as error:
+            delay = retry.next()
+            _log.warning("market hours unavailable (%s); retrying in %.0fs", error, delay)
+            await sleep_fn(delay)
+            continue
+        retry.reset()
+        if window is None:
+            await sleep_fn(IDLE_RECHECK)
+            continue
+        active_start = window.start + after_open
+        active_end = window.end - before_close
+        if active_end <= active_start or active_end <= now:
+            await _sleep_step(sleep_fn, checked_now, window.end)
+            sessions_done += 1
+            continue
+        if now < active_start:
+            await _sleep_step(sleep_fn, checked_now, active_start)
+        next_tick = max(checked_now(), active_start)
+        while checked_now() < active_end and (max_runs is None or runs < max_runs):
+            await _sleep_step(sleep_fn, checked_now, next_tick)
+            if checked_now() >= active_end:
+                break
+            try:
+                await _invoke_task(task, client, window)
+            except Exception as error:
+                if on_error == "raise":
+                    raise
+                _log.exception("periodic scheduled task failed: %s", error)
+            runs += 1
+            next_tick += step
+            while next_tick <= checked_now() and next_tick < active_end:
+                next_tick += step
+        if checked_now() >= active_end:
+            sessions_done += 1
+    return runs
+
+
+async def run_at_session_times(
+    client: _H,
+    *,
+    on_open: ScheduledTask | None = None,
+    on_close: ScheduledTask | None = None,
+    open_offset: timedelta = timedelta(0),
+    close_offset: timedelta = timedelta(0),
+    market: str = "equity",
+    sessions: str | Iterable[str] = ("regularMarket",),
+    product: str | None = None,
+    tz: str | tzinfo = "America/New_York",
+    clock: Clock | None = None,
+    sleep: Sleep | None = None,
+    on_error: OnError = "log",
+    max_sessions: int | None = None,
+    lookahead_days: int = 10,
+    retry_initial: float = 5.0,
+    retry_max: float = 300.0,
+) -> int:
+    """Run callbacks relative to each market session's real open and close.
+
+    ``open_offset`` shifts ``window.start`` (e.g. ``timedelta(minutes=5)`` after
+    the open) and ``close_offset`` shifts ``window.end`` (e.g.
+    ``timedelta(minutes=-10)`` ten minutes before the close). Returns the
+    number of sessions completed.
+    """
+    if on_open is None and on_close is None:
+        raise ValueError("provide on_open, on_close, or both")
+    check_on_error(on_error)
+    if lookahead_days < 0 or retry_initial <= 0 or retry_max < retry_initial:
+        raise ValueError("lookahead_days and the retry delays are out of range")
+
+    zone = _zone(tz)
+    now_fn = clock if clock is not None else _utc_now
+    sleep_fn: Sleep = sleep if sleep is not None else asyncio.sleep
+    calendar = MarketCalendar(client, market, sessions=sessions, product=product)
+    retry = _Backoff(retry_initial, retry_max)
+    completed = 0
+
+    def checked_now() -> datetime:
+        at = now_fn()
+        if at.tzinfo is None:
+            raise ValueError("the clock must return timezone-aware datetimes")
+        return at
+
+    while max_sessions is None or completed < max_sessions:
+        now = checked_now()
+        try:
+            window = await _next_source_window(calendar, zone, lookahead_days, now)
+        except Exception as error:
+            delay = retry.next()
+            _log.warning("market hours unavailable (%s); retrying in %.0fs", error, delay)
+            await sleep_fn(delay)
+            continue
+        retry.reset()
+        if window is None:
+            await sleep_fn(IDLE_RECHECK)
+            continue
+
+        triggers: list[tuple[datetime, ScheduledTask]] = []
+        if on_open is not None:
+            t_open = window.start + open_offset
+            if t_open > now:
+                triggers.append((t_open, on_open))
+        if on_close is not None:
+            t_close = window.end + close_offset
+            if t_close > now:
+                triggers.append((t_close, on_close))
+        triggers.sort(key=lambda item: item[0])
+        for fire_at, callback in triggers:
+            await _sleep_step(sleep_fn, checked_now, fire_at)
+            try:
+                await _invoke_task(callback, client, window)
+            except Exception as error:
+                if on_error == "raise":
+                    raise
+                _log.exception("session-edge callback failed: %s", error)
+        if checked_now() < window.end:
+            await _sleep_step(sleep_fn, checked_now, window.end)
+        completed += 1
+    return completed

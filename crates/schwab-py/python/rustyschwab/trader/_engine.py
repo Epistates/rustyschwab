@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Protocol
 
 from ..errors import PendingSubmissionError, SchwabError
-from ._context import Context, Event, Fill, Strategy, TrackedOrder, call_hook, call_strategy, log
+from ._context import OPEN_STATUSES, Context, Event, Fill, Strategy, TrackedOrder, call_hook, call_strategy, log
 
 if TYPE_CHECKING:
     from .._native import Client, PaperBroker
@@ -171,12 +171,21 @@ class Runner:
 class PaperVenue:
     """The SDK's paper venue: backtests and paper trading on live data."""
 
-    def __init__(self, broker: PaperBroker, account: str) -> None:
+    def __init__(
+        self, broker: PaperBroker, account: str, *, carry_day_orders: bool = False
+    ) -> None:
         self.broker = broker
         self.account = account
+        self._carry_day_orders = carry_day_orders
 
     async def submit(self, order: Mapping[str, Any]) -> str | None:
-        submitted = await self.broker.place_order(self.account, order)
+        payload: Mapping[str, Any] = order
+        if self._carry_day_orders and order.get("duration") in (None, "DAY"):
+            # Multi-bar daily/weekly/monthly replays open a new session per bar;
+            # carrying DAY orders as GOOD_TILL_CANCEL allows orders placed at
+            # bar close to execute against the next bar rather than expiring.
+            payload = {**order, "duration": "GOOD_TILL_CANCEL"}
+        submitted = await self.broker.place_order(self.account, payload)
         return submitted["order_id"]
 
     async def cancel(self, order_id: str) -> None:
@@ -218,10 +227,21 @@ class PaperVenue:
 class LiveVenue:
     """A Schwab account, through the SDK's journaled order path."""
 
-    def __init__(self, client: Client, account_hash: str) -> None:
+    _MAX_FILL_GRACE_POLLS = 2
+
+    def __init__(
+        self,
+        client: Client,
+        account_hash: str,
+        *,
+        sync_existing_orders: bool = False,
+    ) -> None:
         self.client = client
         self.account_hash = account_hash
+        self._sync_existing_orders = sync_existing_orders
+        self._initialized = False
         self._seen: set[str] = set()
+        self._fill_grace: dict[str, int] = {}
 
     async def submit(self, order: Mapping[str, Any]) -> str | None:
         submitted = await self.client.place_order(self.account_hash, order)
@@ -230,9 +250,59 @@ class LiveVenue:
     async def cancel(self, order_id: str) -> None:
         await self.client.cancel_order(self.account_hash, order_id)
 
+    async def _discover_open_orders(self, tc: Context, runner: Runner) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        orders = await self.client.account_orders(
+            self.account_hash,
+            {
+                "fromEnteredTime": (now - timedelta(days=59)).isoformat(),
+                "toEnteredTime": now.isoformat(),
+            },
+        )
+        for order in orders:
+            status = str(order.get("status") or "")
+            order_id_raw = order.get("orderId")
+            if status not in OPEN_STATUSES or order_id_raw is None:
+                continue
+            order_id = str(order_id_raw)
+            if order_id in runner.by_order_id:
+                continue
+            legs = list(order.get("orderLegCollection") or ())
+            if len(legs) != 1:
+                continue
+            leg = legs[0]
+            symbol = str((leg.get("instrument") or {}).get("symbol") or "")
+            instruction = str(leg.get("instruction") or "")
+            qty = leg.get("quantity")
+            if not symbol or not instruction or qty is None:
+                continue
+            tag = str(order.get("tag") or f"broker-{order_id}")
+            if tag in tc.orders:
+                continue
+            tracked = TrackedOrder(
+                tag=tag,
+                symbol=symbol,
+                instruction=instruction,
+                quantity=dec(qty),
+                order=dict(order),
+                placed_at=_epoch_ms(order.get("enteredTime")),
+                status=status,
+                order_id=order_id,
+                filled_quantity=dec(order.get("filledQuantity") or 0),
+                updated_at=_epoch_ms(order.get("enteredTime")),
+            )
+            tc.orders[tag] = tracked
+            runner.bind(tracked, order_id)
+
     async def sync(self, tc: Context, runner: Runner) -> None:
         account = await self.client.account(self.account_hash, include_positions=True)
         apply_account(tc, account)
+        if not self._initialized:
+            self._initialized = True
+            if self._sync_existing_orders:
+                await self._discover_open_orders(tc, runner)
         for tracked in list(tc.orders.values()):
             if not tracked.is_open or tracked.status == "PENDING":
                 continue
@@ -244,10 +314,26 @@ class LiveVenue:
             fills = self._new_fills(runner, tracked.order_id, order)
             fills.sort(key=lambda fill: fill["time"])
             await runner.record_fills(fills)
-            # Schwab's status is the outcome, even when an execution's legs
-            # were not in the order's activity list.
+            status = str(order.get("status") or tracked.status)
+            reported_filled = (
+                dec(order["filledQuantity"])
+                if order.get("filledQuantity") is not None
+                else Decimal(0)
+            )
+            # Schwab occasionally reports status == FILLED briefly before populating
+            # orderActivityCollection; give execution legs up to _MAX_FILL_GRACE_POLLS
+            # before settling the order without them.
+            if (
+                status == "FILLED"
+                and not fills
+                and reported_filled > tracked.filled_quantity
+                and self._fill_grace.get(tracked.order_id, 0) < self._MAX_FILL_GRACE_POLLS
+            ):
+                self._fill_grace[tracked.order_id] = self._fill_grace.get(tracked.order_id, 0) + 1
+                continue
+            self._fill_grace.pop(tracked.order_id, None)
             tracked.reason = order.get("statusDescription") or tracked.reason
-            runner.settle(tracked, str(order.get("status") or tracked.status), tc.now)
+            runner.settle(tracked, status, tc.now)
 
     async def _find(self, tracked: TrackedOrder, runner: Runner) -> None:
         """Look an order whose ID never came back up by its tag."""
@@ -288,21 +374,11 @@ class LiveVenue:
         return out
 
 
-def _epoch_ms(value: Any) -> int:
-    from datetime import datetime, timezone
+from .._time import epoch_ms as _shared_epoch_ms
 
-    if isinstance(value, (int, float)):
-        return int(value)
-    if isinstance(value, str):
-        try:
-            moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            pass
-        else:
-            if moment.tzinfo is None:
-                moment = moment.replace(tzinfo=timezone.utc)
-            return int(moment.timestamp() * 1000)
-    return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+def _epoch_ms(value: Any) -> int:
+    return _shared_epoch_ms(value, default_now=True)
 
 
 def apply_account(tc: Context, account: Mapping[str, Any]) -> None:
@@ -337,5 +413,5 @@ def apply_account(tc: Context, account: Mapping[str, Any]) -> None:
         if quantity:
             positions[str(symbol)] = positions.get(str(symbol), Decimal(0)) + quantity
         if position.get("marketValue") is not None and quantity:
-            tc._marks.setdefault(str(symbol), abs(dec(position["marketValue"]) / quantity))
+            tc._marks[str(symbol)] = abs(dec(position["marketValue"]) / quantity)
     tc.positions = positions

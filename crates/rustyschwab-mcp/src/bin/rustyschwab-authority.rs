@@ -70,6 +70,7 @@ async fn main() -> anyhow::Result<()> {
             rustyschwab_mcp::authority::Authority::new_paper(paper.clone(), identity, args.policy)
                 .with_approval_notifier(notifier),
         );
+        authority.validate()?;
         client = paper;
         _recovery = None;
     } else {
@@ -109,7 +110,6 @@ async fn main() -> anyhow::Result<()> {
         _recovery = Some(RecoveryWorker::start(live.clone(), accounts, 0, interval));
         client = live;
     }
-    authority.validate()?;
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let serve = axum::serve(listener, rustyschwab_mcp::authority::router(authority))
@@ -120,7 +120,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::pin!(serving);
     tokio::select! {
         result = &mut serving => result?,
-        _ = shutdown() => {
+        _ = rustyschwab_mcp::shutdown_signal() => {
             client.begin_drain();
             let _ = stop.send(());
             if let Ok(result) = tokio::time::timeout(Duration::from_secs(30), &mut serving).await {
@@ -129,16 +129,4 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-async fn shutdown() {
-    #[cfg(unix)]
-    {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("SIGTERM handler");
-        tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }

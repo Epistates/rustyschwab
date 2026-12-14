@@ -16,11 +16,14 @@ use std::str::FromStr;
 use rustyschwab_types::accounts::{Account, Position};
 use rustyschwab_types::market_data::{
     OptionChainParams, OptionChainResponse, OptionContract, OptionStrategy, PriceHistoryResponse,
+    QuotesResponse,
 };
+use rustyschwab_types::trading::{Order, Transaction};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::contract::ToolFailure;
+use crate::{order_status, redact};
 
 /// Env var bounding the encoded rows of one projected page, in bytes.
 pub const BUDGET_ENV: &str = "SCHWAB_MCP_RESPONSE_BUDGET_BYTES";
@@ -454,6 +457,313 @@ fn symbol_of(position: &Position) -> &str {
         .instrument
         .as_ref()
         .map_or("", |i| i.symbol.as_str())
+}
+
+// ----------------------------------------------------------------- quotes
+
+pub const QUOTE_COLUMNS: &[&str] = &[
+    "symbol",
+    "assetMainType",
+    "bid",
+    "ask",
+    "last",
+    "mark",
+    "bidSize",
+    "askSize",
+    "totalVolume",
+    "netChange",
+    "netPercentChange",
+    "quoteTime",
+    "fresh",
+    "staleReason",
+    "securityStatus",
+];
+
+/// Compact tabular rows per quoted symbol, sorted deterministically by symbol.
+/// Partial quote errors (`invalidSymbols`, etc.) are preserved in the header.
+pub fn quotes_summary(response: QuotesResponse) -> (Map<String, Value>, Vec<Row<String>>) {
+    let mut header = Map::new();
+    if let Some(errors) = response.errors {
+        header.insert("errors".into(), json!(errors));
+    }
+    let rows = response
+        .quotes
+        .into_iter()
+        .map(|(symbol, item)| {
+            let quote = item.quote.as_ref();
+            let pct = quote
+                .and_then(|q| q.extra.get("netPercentChange"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let fresh = item.extra.get("fresh").cloned().unwrap_or(Value::Null);
+            let stale_reason = item
+                .extra
+                .get("staleReason")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let key = item.symbol.clone().unwrap_or(symbol);
+            Row {
+                key: key.clone(),
+                value: json!([
+                    key,
+                    item.asset_main_type,
+                    quote.and_then(|q| q.bid_price),
+                    quote.and_then(|q| q.ask_price),
+                    quote.and_then(|q| q.last_price),
+                    quote.and_then(|q| q.mark),
+                    quote.and_then(|q| q.bid_size),
+                    quote.and_then(|q| q.ask_size),
+                    quote.and_then(|q| q.total_volume),
+                    quote.and_then(|q| q.net_change),
+                    pct,
+                    quote.and_then(|q| q.quote_time),
+                    fresh,
+                    stale_reason,
+                    quote.and_then(|q| q.security_status.as_deref()),
+                ]),
+            }
+        })
+        .collect();
+    (header, rows)
+}
+
+// ----------------------------------------------------------------- orders
+
+pub const ORDER_COLUMNS: &[&str] = &[
+    "accountNumber",
+    "orderId",
+    "parentOrderId",
+    "status",
+    "strategy",
+    "orderType",
+    "duration",
+    "session",
+    "price",
+    "stopPrice",
+    "quantity",
+    "filledQuantity",
+    "remainingQuantity",
+    "enteredTime",
+    "legs",
+];
+
+/// Orders flattened rows by Schwab's entry time, then id (`enteredTime|orderId`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OrderKey {
+    entered: String,
+    id: String,
+}
+
+impl Display for OrderKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}|{}", self.entered, self.id)
+    }
+}
+
+impl FromStr for OrderKey {
+    type Err = ();
+    fn from_str(text: &str) -> Result<Self, ()> {
+        let (entered, id) = text.rsplit_once('|').ok_or(())?;
+        Ok(Self {
+            entered: entered.to_owned(),
+            id: id.to_owned(),
+        })
+    }
+}
+
+/// Flatten `orders` (including children of trigger/OCO orders) into tabular rows.
+pub(crate) fn flatten_order_rows(
+    orders: Vec<Order>,
+    only_working: bool,
+    include_account: bool,
+) -> Vec<Row<OrderKey>> {
+    fn collect(
+        mut order: Order,
+        parent: Option<&str>,
+        only_working: bool,
+        include_account: bool,
+        rows: &mut Vec<Row<OrderKey>>,
+    ) {
+        let children = std::mem::take(&mut order.child_order_strategies);
+        let include = !only_working || order.status.is_none_or(|status| !status.is_terminal());
+        if include {
+            let masked_account = order
+                .account_number
+                .as_deref()
+                .map(redact::maybe_mask_account);
+            let legs: Vec<Value> = order
+                .order_leg_collection
+                .iter()
+                .map(|leg| Value::Object(order_status::leg(leg)))
+                .collect();
+            let value = if include_account {
+                json!([
+                    masked_account,
+                    order.order_id,
+                    parent,
+                    order.status,
+                    order.order_strategy_type,
+                    order.order_type,
+                    order.duration,
+                    order.session,
+                    order.price,
+                    order.stop_price,
+                    order.quantity,
+                    order.filled_quantity,
+                    order.remaining_quantity,
+                    order.entered_time,
+                    legs,
+                ])
+            } else {
+                json!([
+                    order.order_id,
+                    parent,
+                    order.status,
+                    order.order_strategy_type,
+                    order.order_type,
+                    order.duration,
+                    order.session,
+                    order.price,
+                    order.stop_price,
+                    order.quantity,
+                    order.filled_quantity,
+                    order.remaining_quantity,
+                    order.entered_time,
+                    legs,
+                ])
+            };
+            rows.push(Row {
+                key: OrderKey {
+                    entered: order.entered_time.clone().unwrap_or_default(),
+                    id: order.order_id.clone().unwrap_or_default(),
+                },
+                value,
+            });
+        }
+        for child in children {
+            collect(
+                child,
+                order.order_id.as_deref(),
+                only_working,
+                include_account,
+                rows,
+            );
+        }
+    }
+    let mut rows = Vec::new();
+    for order in orders {
+        collect(order, None, only_working, include_account, &mut rows);
+    }
+    rows
+}
+
+/// Compact projected rows across all statuses (children flattened alongside their parent).
+pub fn orders_summary(orders: Vec<Order>) -> Vec<Row<OrderKey>> {
+    flatten_order_rows(orders, false, true)
+}
+
+// ----------------------------------------------------------- transactions
+
+pub const TRANSACTION_COLUMNS: &[&str] = &[
+    "activityId",
+    "time",
+    "type",
+    "status",
+    "subAccount",
+    "orderId",
+    "netAmount",
+    "symbol",
+    "assetType",
+    "amount",
+    "price",
+    "cost",
+    "fees",
+    "description",
+];
+
+/// Orders transactions chronologically by `time`, then `activityId` (`time|id`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TransactionKey {
+    time: String,
+    activity_id: i64,
+    ordinal: usize,
+}
+
+impl Display for TransactionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}|{}|{}", self.time, self.activity_id, self.ordinal)
+    }
+}
+
+impl FromStr for TransactionKey {
+    type Err = ();
+    fn from_str(text: &str) -> Result<Self, ()> {
+        let (head, ordinal) = text.rsplit_once('|').ok_or(())?;
+        let (time, activity_id) = head.rsplit_once('|').ok_or(())?;
+        Ok(Self {
+            time: time.to_owned(),
+            activity_id: activity_id.parse().map_err(|_| ())?,
+            ordinal: ordinal.parse().map_err(|_| ())?,
+        })
+    }
+}
+
+/// One row per transaction, summarizing its primary security/cash leg and total
+/// fee charges while omitting personal user identity and masking numbers in text.
+pub fn transactions_summary(transactions: Vec<Transaction>) -> Vec<Row<TransactionKey>> {
+    transactions
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, tx)| {
+            let primary = tx
+                .transfer_items
+                .iter()
+                .find(|item| item.fee_type.is_none());
+            let mut fees = 0.0_f64;
+            let mut has_fee = false;
+            for item in tx
+                .transfer_items
+                .iter()
+                .filter(|item| item.fee_type.is_some())
+            {
+                if let Some(cost) = item.cost.filter(|c| c.is_finite()) {
+                    fees += cost.abs();
+                    has_fee = true;
+                }
+            }
+            let fees_value = has_fee
+                .then(|| (fees * 1_000_000.0).round() / 1_000_000.0)
+                .map(Value::from)
+                .unwrap_or(Value::Null);
+            let instrument = primary.and_then(|item| item.instrument.as_ref());
+            let description = tx.description.as_deref().map(redact::maybe_mask_text);
+            let time = tx.time.clone().unwrap_or_default();
+            let activity_id = tx.activity_id.unwrap_or(0);
+            Row {
+                key: TransactionKey {
+                    time,
+                    activity_id,
+                    ordinal,
+                },
+                value: json!([
+                    tx.activity_id,
+                    tx.time,
+                    tx.type_,
+                    tx.status,
+                    tx.sub_account,
+                    tx.order_id,
+                    tx.net_amount,
+                    instrument.map(|i| i.symbol.as_str()),
+                    instrument.map(|i| i.asset_type),
+                    primary.and_then(|item| item.amount),
+                    primary.and_then(|item| item.price),
+                    primary.and_then(|item| item.cost),
+                    fees_value,
+                    description,
+                ]),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

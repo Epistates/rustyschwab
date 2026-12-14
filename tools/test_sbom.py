@@ -49,6 +49,17 @@ class ShippedTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             shipped(metadata(), "missing")
 
+    def test_multiple_roots_collect_distinct_graphs(self):
+        app_root, _, app_ids, _ = shipped(metadata(), "app")
+        bench_root, _, bench_ids, bench_edges = shipped(metadata(), "bench")
+        self.assertEqual(app_root, "app 1.0.0")
+        self.assertEqual(bench_root, "bench 1.0.0")
+        self.assertEqual(
+            app_ids | bench_ids,
+            {"app 1.0.0", "bench 1.0.0", "sdk 1.0.0", "serde 1.0.0", "cc 1.0.0"},
+        )
+        self.assertEqual(bench_edges["bench 1.0.0"], ["app 1.0.0"])
+
 
 if __name__ == "__main__":
     unittest.main()

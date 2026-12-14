@@ -49,6 +49,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --bin rustyschwab-mcp --locked
       - run: python3 -m unittest discover -s tools -p 'test_*.py'
       - run: cargo build -p enterprise-bench --release --locked
       - name: Run bounded synthetic soak

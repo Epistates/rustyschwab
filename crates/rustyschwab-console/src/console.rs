@@ -68,6 +68,11 @@ pub enum Command {
     Kill {
         reason: String,
     },
+    /// Cancel one working order on `account`.
+    CancelOrder {
+        account: String,
+        order_id: String,
+    },
 }
 
 /// A principal the console follows.
@@ -300,15 +305,25 @@ impl Console {
             Ok(records) => view.pending_submissions = records.len(),
             Err(e) => warn("pending submissions", &e),
         }
-        let cursor = self.cursors.entry(name.clone()).or_insert(0);
-        match journal.activity_page(*cursor, 500).await {
-            Ok(page) => {
-                for entry in page {
-                    *cursor = entry.sequence;
-                    fresh.push(activity(&name, entry));
+        use std::collections::hash_map::Entry;
+        match self.cursors.entry(name.clone()) {
+            Entry::Vacant(slot) => match journal.recent_activity(ACTIVITY_SHOWN as u32).await {
+                Ok(page) => {
+                    let tail = page.last().map_or(0, |e| e.sequence);
+                    slot.insert(tail);
+                    fresh.extend(page.into_iter().map(|entry| activity(&name, entry)));
                 }
-            }
-            Err(e) => warn("activity", &e),
+                Err(e) => warn("activity", &e),
+            },
+            Entry::Occupied(mut slot) => match journal.activity_page(*slot.get(), 500).await {
+                Ok(page) => {
+                    for entry in page {
+                        *slot.get_mut() = entry.sequence;
+                        fresh.push(activity(&name, entry));
+                    }
+                }
+                Err(e) => warn("activity", &e),
+            },
         }
         let since = now_ms - 24 * 3_600_000;
         match journal.intents(None, since, 200).await {
@@ -350,9 +365,15 @@ impl Console {
                         _ => None,
                     };
                     let key = id.or_else(|| {
-                        arguments["order"]["tag"]
+                        let tag = arguments["order"]["tag"]
                             .as_str()
-                            .map(|tag| format!("tag:{tag}"))
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                record.request["intentDigest"]
+                                    .as_str()
+                                    .map(rustyschwab_mcp::policy::intent_tag)
+                            })?;
+                        Some(format!("tag:{tag}"))
                     });
                     if let Some(key) = key {
                         placed.insert((account.to_owned(), key), name.clone());
@@ -392,13 +413,18 @@ impl Console {
     ) {
         let (account, observed_at, orders) = match &self.backend {
             Backend::Paper(_) => {
+                let venue_now = self.backend.now().await.unwrap_or(now);
                 let account = self
                     .backend
                     .account(hash, true)
                     .await
                     .map_err(|e| e.message)
                     .and_then(|a| serde_json::to_value(a).map_err(|e| e.to_string()));
-                let params = OrdersParams::new(now - chrono::Duration::days(2), now);
+                let params = OrdersParams::new(
+                    venue_now
+                        - chrono::Duration::days(rustyschwab_mcp::portfolio::ORDER_LOOKBACK_DAYS),
+                    venue_now,
+                );
                 let orders = self
                     .backend
                     .account_orders(hash, &params)
@@ -410,7 +436,7 @@ impl Console {
                             .filter_map(|o| serde_json::to_value(o).ok())
                             .collect::<Vec<_>>()
                     });
-                (account, Some(now), orders)
+                (account, Some(venue_now), orders)
             }
             Backend::Live(_) => {
                 let state = self.state.account_state(hash).await;
@@ -487,9 +513,7 @@ impl Console {
             symbols.extend(account.positions.iter().map(|p| p.symbol.clone()));
         }
         for order in snapshot.orders.iter().filter(|o| o.working) {
-            if let Some(symbol) = order.legs.split_whitespace().nth(2) {
-                symbols.insert(symbol.to_owned());
-            }
+            symbols.extend(order.leg_symbols.iter().cloned());
         }
         if symbols.is_empty() {
             self.quotes.clear();
@@ -675,6 +699,17 @@ impl Console {
                         String::new()
                     }
                 ))
+            }
+            Command::CancelOrder { account, order_id } => {
+                anyhow::ensure!(
+                    self.ensure_login().await,
+                    "The console could not log in to Schwab to cancel the order"
+                );
+                self.backend
+                    .trading()
+                    .cancel_order(&account, &order_id)
+                    .await?;
+                Ok(format!("Canceled order {order_id}"))
             }
         }
     }

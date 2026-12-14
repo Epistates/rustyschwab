@@ -164,6 +164,9 @@ impl TokenSet {
     ) -> Self {
         // `chrono` panics on a duration or sum out of range, and the lifetime
         // comes from the token endpoint: bound it. Schwab's is 30 minutes.
+        // Normalize `issued_at` to whole seconds so in-memory equality checks
+        // never drift against `ts_seconds`-persisted copies.
+        let issued_at = DateTime::from_timestamp(issued_at.timestamp(), 0).unwrap_or(issued_at);
         let expires_in = expires_in.min(MAX_ACCESS_TOKEN_LIFETIME_SECS);
         Self {
             access_token: Some(access_token),
@@ -330,14 +333,14 @@ impl EncryptedFileTokenStore {
         Self { path, key_path }
     }
 
-    fn load_or_generate_key(&self) -> AuthResult<Zeroizing<[u8; 32]>> {
+    fn acquire_key_lock(&self) -> AuthResult<std::fs::File> {
         let key_lock = open_lock_file(&self.key_path.with_extension("key.lock"))?;
         // Holders only read or write one small file, so one still holding
         // the lock after this is wedged; see REFRESH_LOCK_WAIT.
         let deadline = std::time::Instant::now() + KEY_LOCK_WAIT;
         loop {
             match key_lock.try_lock() {
-                Ok(()) => break,
+                Ok(()) => return Ok(key_lock),
                 Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(10))
                 }
@@ -350,31 +353,50 @@ impl EncryptedFileTokenStore {
                 Err(std::fs::TryLockError::Error(e)) => return Err(AuthError::TokenStorage(e)),
             }
         }
-        // Read, or generate when there is none: no separate existence check
-        // for the file to change under.
+    }
+
+    fn read_existing_key(&self) -> AuthResult<Option<Zeroizing<[u8; 32]>>> {
         let read = match read_private_file(&self.key_path) {
             Err(crate::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
             other => Some(to_auth_result(other)?),
         };
-        if let Some(key_bytes) = read {
-            if key_bytes.len() != 32 {
-                return Err(AuthError::TokenFileError(format!(
-                    "Invalid key length: expected 32, got {}",
-                    key_bytes.len()
-                )));
-            }
-
-            let mut key = Zeroizing::new([0u8; 32]);
-            key.copy_from_slice(&key_bytes);
-            tracing::debug!("Loaded encryption key from: {:?}", self.key_path);
-            Ok(key)
-        } else {
-            let key = to_auth_result(generate_random_key())?;
-            prepare_secret_directory(&self.key_path)?;
-            to_auth_result(secure_file_write(&self.key_path, &*key))?;
-            tracing::info!("Generated new encryption key: {:?}", self.key_path);
-            Ok(key)
+        let Some(key_bytes) = read else {
+            return Ok(None);
+        };
+        if key_bytes.len() != 32 {
+            return Err(AuthError::TokenFileError(format!(
+                "Invalid key length: expected 32, got {}",
+                key_bytes.len()
+            )));
         }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&key_bytes);
+        tracing::debug!("Loaded encryption key from: {:?}", self.key_path);
+        Ok(Some(key))
+    }
+
+    fn load_or_generate_key(&self) -> AuthResult<Zeroizing<[u8; 32]>> {
+        let _key_lock = self.acquire_key_lock()?;
+        // Read, or generate when there is none: no separate existence check
+        // for the file to change under.
+        if let Some(key) = self.read_existing_key()? {
+            return Ok(key);
+        }
+        let key = to_auth_result(generate_random_key())?;
+        prepare_secret_directory(&self.key_path)?;
+        to_auth_result(secure_file_write(&self.key_path, &*key))?;
+        tracing::info!("Generated new encryption key: {:?}", self.key_path);
+        Ok(key)
+    }
+
+    fn load_existing_key(&self) -> AuthResult<Zeroizing<[u8; 32]>> {
+        let _key_lock = self.acquire_key_lock()?;
+        self.read_existing_key()?.ok_or_else(|| {
+            AuthError::TokenFileError(format!(
+                "Encryption key not found at {:?}; cannot decrypt tokens without its key",
+                self.key_path
+            ))
+        })
     }
 }
 
@@ -398,9 +420,10 @@ impl TokenStore for EncryptedFileTokenStore {
     }
 
     fn load(&self) -> AuthResult<TokenSet> {
-        let key = self.load_or_generate_key()?;
-
+        // Read the ciphertext token file first so a missing token or key file
+        // never creates a fresh key file as a side effect.
         let encrypted_json = to_auth_result(read_private_file(&self.path))?;
+        let key = self.load_existing_key()?;
 
         let encrypted: EncryptedToken = serde_json::from_slice(&encrypted_json).map_err(|e| {
             AuthError::DecryptionFailed(format!("Failed to parse encrypted data: {}", e))
@@ -806,5 +829,29 @@ mod tests {
 
         let result = store.load();
         assert!(result.is_err(), "Tampered data should fail to decrypt");
+    }
+
+    #[test]
+    fn load_missing_file_or_missing_key_never_creates_key_side_effect() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens_path = dir.path().join("schwab_tokens.json");
+        let key_path = dir.path().join("schwab_tokens.key");
+        let store = EncryptedFileTokenStore::new(tokens_path.clone());
+
+        assert!(store.load().is_err());
+        assert!(
+            !key_path.exists(),
+            "load() must not create .key on missing token file"
+        );
+
+        store.save(&create_test_tokens()).unwrap();
+        assert!(key_path.exists());
+        std::fs::remove_file(&key_path).unwrap();
+
+        assert!(store.load().is_err());
+        assert!(
+            !key_path.exists(),
+            "load() must not synthesize a fresh .key when decrypting"
+        );
     }
 }

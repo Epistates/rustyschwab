@@ -224,6 +224,19 @@ impl PyPaperBroker {
         })
     }
 
+    /// Every fill for any order in `order_ids`, keyed by order ID, in execution order.
+    fn fills_for_orders<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+        order_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let broker = self.broker.clone();
+        awaitable(py, async move {
+            Ok(Json(broker.fills_for_orders(&account, &order_ids).await?))
+        })
+    }
+
     /// The venue's latest quote for `symbol`, or `None`. `fresh` says whether
     /// an order would fill against it now.
     fn quote<'py>(&self, py: Python<'py>, symbol: String) -> PyResult<Bound<'py, PyAny>> {

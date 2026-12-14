@@ -26,7 +26,7 @@ from ._backtest import (
     regular_hours,
     to_candle,
 )
-from ._context import Candle, Context, Event, Mode, Strategy, log
+from ._context import Candle, Context, Event, Fill, Mode, Strategy, log
 from ._engine import LiveVenue, PaperVenue, Runner, Venue, dec
 
 if TYPE_CHECKING:
@@ -155,6 +155,7 @@ class Session:
         max_candles: int | None = None,
         warmup_days: float = 0,
         history: Callable[[], Awaitable[HistoryStore]] | None = None,
+        sync_existing_orders: bool = False,
     ) -> None:
         if mode == "live" and not account_hash:
             raise ValueError("live trading needs the account_hash of the account to trade")
@@ -175,6 +176,7 @@ class Session:
         self.max_candles = max_candles
         self.warmup_days = warmup_days
         self.history = history
+        self.sync_existing_orders = sync_existing_orders
         self._stop = asyncio.Event()
         self._started = 0
         self.tc: Context | None = None
@@ -188,14 +190,27 @@ class Session:
         """The session so far, for a report or a chart while it runs."""
         if self.tc is None or self.runner is None:
             raise RuntimeError("the session has not started")
-        return _result(
+        tc = self.tc
+        runner = self.runner
+        fills = sorted(list(runner.fills), key=lambda fill: fill["time"])
+        orders = dict(tc.orders)
+        equity = list(runner.equity)
+        plots = {k: list(v) for k, v in tc.plots.items()}
+        candles = {k: list(v) for k, v in tc.candles.items()}
+        marks = dict(tc._marks)
+        return _result_from_parts(
             self.mode,
             self.symbols,
-            self.tc,
-            self.runner,
-            self._started,
-            self.simulation,
-            self.state,
+            started=self._started,
+            starting_cash=tc.starting_cash,
+            simulation=self.simulation,
+            state=self.state,
+            fills=fills,
+            orders=orders,
+            equity=equity,
+            plots=plots,
+            candles=candles,
+            marks=marks,
         )
 
     async def _warm_up(self, tc: Context) -> None:
@@ -225,16 +240,25 @@ class Session:
             if self.state is not None:
                 self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
             cash = self.cash if self.cash is not None else Decimal(10_000)
+            quote_age = (
+                self.simulation.quote_max_age_ms
+                if self.simulation.quote_max_age_ms is not None
+                else 5_000
+            )
             broker = await PaperBroker.open(
                 directory / "venue.sqlite3",
                 self.simulation.paper_config(
-                    cash, clock="wall", quote_max_age_ms=5_000, limits=self.limits
+                    cash, clock="wall", quote_max_age_ms=quote_age, limits=self.limits
                 ),
             )
             venue = PaperVenue(broker, ACCOUNT)
         else:
             assert self.account_hash is not None
-            venue = LiveVenue(self.client, self.account_hash)
+            venue = LiveVenue(
+                self.client,
+                self.account_hash,
+                sync_existing_orders=self.sync_existing_orders,
+            )
             cash = Decimal(0)
         tc = Context(self.mode, self.symbols, cash, max_candles=self.max_candles)
         runner = Runner(self.strategy, tc, venue)
@@ -247,15 +271,25 @@ class Session:
         self.tc, self.runner = tc, runner
         feed = _QuoteFeed(self.size_multiplier)
         calendar = MarketCalendar(self.client)
+        initial_session_open: bool | None = None
+        if broker is not None:
+            initial_session_open = await self._sync_paper_session(
+                broker, calendar, initial_session_open
+            )
         started = self._started = now_ms()
         stream = await self.client.open_stream(named_fields=True)
+        state_lock = asyncio.Lock()
         background: list[asyncio.Task[None]] = []
         try:
             await self._subscribe(stream)
             if broker is not None:
-                background.append(asyncio.create_task(self._sessions(broker, calendar)))
+                background.append(
+                    asyncio.create_task(
+                        self._sessions(broker, calendar, initial_open=initial_session_open)
+                    )
+                )
             if isinstance(venue, LiveVenue):
-                background.append(asyncio.create_task(self._poll(venue, tc, runner)))
+                background.append(asyncio.create_task(self._poll(venue, tc, runner, state_lock)))
             await runner.start()
             deadline = None if until is None else until.timestamp() * 1000
             messages = stream.__aiter__()
@@ -269,16 +303,17 @@ class Session:
                 except StopAsyncIteration:
                     log.warning("the stream ended; the session stops")
                     break
-                await self._handle(message, tc, runner, venue, broker, feed)
+                await self._handle(message, tc, runner, venue, broker, feed, state_lock)
         finally:
             for task in background:
                 task.cancel()
             await asyncio.gather(*background, return_exceptions=True)
             try:
                 await runner.stop()
-                if isinstance(venue, (PaperVenue, LiveVenue)):
-                    await venue.sync(tc, runner)
-                runner.mark_equity()
+                async with state_lock:
+                    if isinstance(venue, (PaperVenue, LiveVenue)):
+                        await venue.sync(tc, runner)
+                    runner.mark_equity()
             finally:
                 await stream.close()
                 if directory is not None and self.state is None:
@@ -305,76 +340,96 @@ class Session:
         venue: Venue,
         broker: PaperBroker | None,
         feed: _QuoteFeed,
+        state_lock: asyncio.Lock,
     ) -> None:
         parsed = parse(message)
-        tc.now = now_ms()
-        if broker is not None and isinstance(venue, PaperVenue):
-            results = []
-            for symbol, at, content in parsed.quotes:
-                quote = feed.update(symbol, at, content)
-                if quote is None:
-                    continue
-                try:
-                    results.append(await broker.append_live(quote))
-                except SchwabError as error:
-                    log.debug("paper venue refused a quote for %s: %s", symbol, error)
-            if await venue.fills_from(runner, results):
+        async with state_lock:
+            tc.now = now_ms()
+            if broker is not None and isinstance(venue, PaperVenue):
+                results = []
+                for symbol, at, content in parsed.quotes:
+                    quote = feed.update(symbol, at, content)
+                    if quote is None:
+                        continue
+                    try:
+                        results.append(await broker.append_live(quote))
+                    except SchwabError as error:
+                        log.debug("paper venue refused a quote for %s: %s", symbol, error)
+                if await venue.fills_from(runner, results):
+                    await venue.sync(tc, runner)
+            if parsed.activity and isinstance(venue, LiveVenue):
                 await venue.sync(tc, runner)
-        if parsed.activity and isinstance(venue, LiveVenue):
-            await venue.sync(tc, runner)
-        wanted: list[Event] = [
-            event
-            for event in parsed.events
-            if (event["type"] == "candle" and self.chart)
-            or (event["type"] == "quote" and self.level1)
-            or (event["type"] == "book" and self.level2)
-        ]
-        # Quotes the strategy did not ask for still mark its positions.
-        delivered = {id(event) for event in wanted}
-        tc._ingest([event for event in parsed.events if id(event) not in delivered])
-        if wanted or runner._unreported:
-            if await runner.wake(wanted) and isinstance(venue, PaperVenue):
-                await venue.sync(tc, runner)
-            runner.mark_equity()
+            wanted: list[Event] = [
+                event
+                for event in parsed.events
+                if (event["type"] == "candle" and self.chart)
+                or (event["type"] == "quote" and self.level1)
+                or (event["type"] == "book" and self.level2)
+            ]
+            # Quotes the strategy did not ask for still mark its positions.
+            delivered = {id(event) for event in wanted}
+            tc._ingest([event for event in parsed.events if id(event) not in delivered])
+            if wanted or runner._unreported:
+                if await runner.wake(wanted) and isinstance(venue, PaperVenue):
+                    await venue.sync(tc, runner)
+                runner.mark_equity()
 
-    async def _sessions(self, broker: PaperBroker, calendar: MarketCalendar) -> None:
-        """Open and close the paper venue's session with the market's."""
-        is_open: bool | None = None
-        while True:
-            moment = datetime.now(timezone.utc)
+    async def _sync_paper_session(
+        self, broker: PaperBroker, calendar: MarketCalendar, is_open: bool | None
+    ) -> bool | None:
+        moment = datetime.now(timezone.utc)
+        try:
+            windows = await calendar.windows(moment.astimezone(calendar_zone()).date())
+        except SchwabError as error:
+            log.warning("market hours unavailable (%s); keeping the session as it is", error)
+            return is_open
+        current = next((w for w in windows if w.contains(moment)), None)
+        wanted = current is not None
+        if wanted != is_open:
+            session_id = moment.astimezone(calendar_zone()).strftime("%Y-%m-%d")
             try:
-                windows = await calendar.windows(moment.astimezone(calendar_zone()).date())
-            except SchwabError as error:
-                log.warning("market hours unavailable (%s); keeping the session as it is", error)
-                await asyncio.sleep(30)
-                continue
-            current = next((w for w in windows if w.contains(moment)), None)
-            wanted = current is not None
-            if wanted != is_open:
-                session_id = moment.astimezone(calendar_zone()).strftime("%Y-%m-%d")
                 await broker.append_live(
                     {"kind": "session", "session_id": session_id, "open": wanted}
                 )
-                log.info("paper session %s %s", session_id, "open" if wanted else "closed")
-                is_open = wanted
-            await asyncio.sleep(15)
+            except SchwabError as error:
+                log.warning("failed to update paper session %s: %s", session_id, error)
+                return is_open
+            log.info("paper session %s %s", session_id, "open" if wanted else "closed")
+            return wanted
+        return is_open
 
-    async def _poll(self, venue: LiveVenue, tc: Context, runner: Runner) -> None:
+    async def _sessions(
+        self, broker: PaperBroker, calendar: MarketCalendar, *, initial_open: bool | None = None
+    ) -> None:
+        """Open and close the paper venue's session with the market's."""
+        is_open = initial_open
+        while True:
+            await asyncio.sleep(15)
+            is_open = await self._sync_paper_session(broker, calendar, is_open)
+
+    async def _poll(
+        self,
+        venue: LiveVenue,
+        tc: Context,
+        runner: Runner,
+        state_lock: asyncio.Lock,
+    ) -> None:
         """Read open orders and the account every ``poll_seconds``, in case an
         account-activity message was missed."""
         while True:
             await asyncio.sleep(self.poll_seconds)
-            if not runner.open and not any(o.status == "UNKNOWN" for o in tc.orders.values()):
-                continue
-            try:
-                await venue.sync(tc, runner)
-            except SchwabError as error:
-                log.warning("live order poll failed: %s", error)
-                continue
-            if runner._unreported:
-                tc.now = now_ms()
-                await runner.wake([])
-                runner.mark_equity()
+            async with state_lock:
+                if not runner.open and not any(o.status == "UNKNOWN" for o in tc.orders.values()):
+                    continue
+                try:
+                    await venue.sync(tc, runner)
+                except SchwabError as error:
+                    log.warning("live order poll failed: %s", error)
+                    continue
+                if runner._unreported:
+                    tc.now = now_ms()
+                    await runner.wake([])
+                    runner.mark_equity()
 
 
 def calendar_zone() -> Any:
@@ -383,16 +438,21 @@ def calendar_zone() -> Any:
     return ZoneInfo("America/New_York")
 
 
-def _result(
+def _result_from_parts(
     mode: Mode,
     symbols: tuple[str, ...],
-    tc: Context,
-    runner: Runner,
+    *,
     started: int,
+    starting_cash: Decimal,
     simulation: Simulation,
     state: Path | None,
+    fills: list[Fill],
+    orders: dict[str, Any],
+    equity: list[tuple[int, Decimal]],
+    plots: dict[str, list[tuple[int, float]]],
+    candles: dict[str, list[Candle]],
+    marks: dict[str, Decimal],
 ) -> RunResult:
-    fills = sorted(runner.fills, key=lambda fill: fill["time"])
     stats = performance.analyze(
         [
             {
@@ -405,25 +465,51 @@ def _result(
             }
             for fill in fills
         ],
-        [{"at_ms": at, "equity": value} for at, value in runner.equity] or None,
-        starting_equity=tc.starting_cash if tc.starting_cash > 0 else Decimal(1),
-        marks=dict(tc._marks),
+        [{"at_ms": at, "equity": value} for at, value in equity] or None,
+        starting_equity=starting_cash if starting_cash > 0 else Decimal(1),
+        marks=marks,
     )
     return RunResult(
         mode=mode,
         symbols=symbols,
         start_ms=started,
         end_ms=now_ms(),
-        starting_cash=tc.starting_cash,
+        starting_cash=starting_cash,
         simulation=simulation,
         stats=stats,
+        fills=fills,
+        orders=orders,
+        equity=equity,
+        plots=plots,
+        candles=candles,
+        state=state,
+        rejected=[o for o in orders.values() if o.status == "REJECTED"],
+    )
+
+
+def _result(
+    mode: Mode,
+    symbols: tuple[str, ...],
+    tc: Context,
+    runner: Runner,
+    started: int,
+    simulation: Simulation,
+    state: Path | None,
+) -> RunResult:
+    fills = sorted(runner.fills, key=lambda fill: fill["time"])
+    return _result_from_parts(
+        mode,
+        symbols,
+        started=started,
+        starting_cash=tc.starting_cash,
+        simulation=simulation,
+        state=state,
         fills=fills,
         orders=tc.orders,
         equity=runner.equity,
         plots=tc.plots,
         candles=tc.candles,
-        state=state,
-        rejected=[o for o in tc.orders.values() if o.status == "REJECTED"],
+        marks=dict(tc._marks),
     )
 
 
@@ -456,6 +542,7 @@ async def record(
         if message.get("type") != "data":
             return
         entries = []
+        candles_by_symbol: dict[str, list[dict[str, Any]]] = {}
         for item in message.get("data") or ():
             service = str(item.get("service"))
             stamp = int(item.get("timestamp") or now_ms())
@@ -466,25 +553,24 @@ async def record(
                 if service == "CHART_EQUITY":
                     candle = candle_event(content)
                     if candle is not None:
-                        await store.put_candles(
-                            symbol,
-                            [
-                                {
-                                    "datetime": candle["time"],
-                                    "open": candle["open"],
-                                    "high": candle["high"],
-                                    "low": candle["low"],
-                                    "close": candle["close"],
-                                    "volume": int(candle["volume"]),
-                                }
-                            ],
+                        candles_by_symbol.setdefault(symbol, []).append(
+                            {
+                                "datetime": candle["time"],
+                                "open": candle["open"],
+                                "high": candle["high"],
+                                "low": candle["low"],
+                                "close": candle["close"],
+                                "volume": int(candle["volume"]),
+                            }
                         )
-                        written += 1
                 else:
                     at = int(content.get("quoteTime") or content.get("marketSnapshotTime") or stamp)
                     entries.append(
                         {"kind": service, "symbol": symbol, "at_ms": at, "payload": dict(content)}
                     )
+        for symbol, candles in candles_by_symbol.items():
+            await store.put_candles(symbol, candles)
+            written += len(candles)
         if entries:
             await store.record(entries)
             written += len(entries)

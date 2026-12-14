@@ -15,6 +15,7 @@ const EXPECTED_TOOLS: &[&str] = &[
     // Market data
     "get_quotes",
     "get_quote",
+    "get_quotes_summary",
     "get_price_history",
     "get_candles",
     "get_option_chain",
@@ -37,8 +38,10 @@ const EXPECTED_TOOLS: &[&str] = &[
     "get_order_status",
     "get_account_orders",
     "get_all_orders",
+    "get_orders_summary",
     "get_trade_journal",
     "get_performance",
+    "run_backtest",
     // Orders (write)
     "build_order",
     "check_order",
@@ -49,6 +52,7 @@ const EXPECTED_TOOLS: &[&str] = &[
     // Transactions
     "get_transactions",
     "get_transaction",
+    "get_transactions_summary",
     // Streaming
     "stream_connect",
     "stream_disconnect",
@@ -57,6 +61,7 @@ const EXPECTED_TOOLS: &[&str] = &[
     "stream_unsubscribe",
     "stream_set_service_fields",
     "stream_snapshot",
+    "stream_wait",
     // Server
     "get_server_status",
 ];
@@ -120,7 +125,7 @@ async fn every_expected_tool_is_registered() {
             annotations.open_world_hint,
             Some(!matches!(
                 tool.name.as_str(),
-                "build_order" | "check_order" | "stream_status" | "stream_snapshot"
+                "build_order" | "check_order" | "stream_status" | "stream_snapshot" | "stream_wait"
             ))
         );
         assert!(tool.input_schema.is_object(), "{}", tool.name);

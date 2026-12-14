@@ -13,7 +13,7 @@ An unofficial Rust SDK, Python package and MCP server for the Charles Schwab Tra
 | --- | --- | --- |
 | [`rustyschwab`](crates/rustyschwab) | Rust applications: OAuth, REST, the streamer, the order journal, risk limits, paper venue, history cache, performance analytics | [crate guide](crates/rustyschwab/README.md) |
 | [`rustyschwab`](crates/schwab-py) (Python) | The same SDK from asyncio or blocking Python, order templates, one strategy for backtest, paper and live, a NautilusTrader adapter | [Python guide](docs/PYTHON.md) |
-| [`rustyschwab-mcp`](crates/rustyschwab-mcp) | LLM agents: an MCP server with 40 tools over the SDK, behind per-principal policy, approvals and a paper mode, plus operator and gateway commands | [MCP guide](docs/MCP_LLM_INTEGRATION.md) |
+| [`rustyschwab-mcp`](crates/rustyschwab-mcp) | LLM agents: an MCP server with 59 tools over the SDK, behind per-principal policy, approvals and a paper mode, plus operator and gateway commands | [MCP guide](docs/MCP_LLM_INTEGRATION.md) |
 | [`rustyschwab-dash`](crates/rustyschwab-dash) | You, watching the agents: a terminal dashboard of every tool call and the model's reasons, with approvals, delegation, halt and kill (on [`rustyschwab-console`](crates/rustyschwab-console), for other frontends) | [Dashboard guide](docs/DASHBOARD.md) |
 
 ## What it does differently

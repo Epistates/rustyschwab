@@ -56,11 +56,16 @@ auth_cache/
 # directory, refresh/init lock files).
 *.orders.json
 *.orders.store/
+*.orders.*.audit.json
+*.orders.*.audit.store/
 *.sqlite3
 *.sqlite3-*
+*.sqlite3.*.tmp
 *.refresh.lock
 *.init.lock
 *.key.lock
+*.write.lock
+*.alive
 
 # Cloudflared tunnel config
 .cloudflared/

@@ -122,6 +122,7 @@ class SchwabDataClient(LiveMarketDataClient):
         self._stream: Stream | None = None
         self._reader: asyncio.Task[None] | None = None
         self._stream_lock = asyncio.Lock()
+        self._ops_lock = asyncio.Lock()
         self._closing = False
         # Level One state per instrument, and what each is wanted for.
         self._decoders: dict[InstrumentId, LevelOneDecoder] = {}
@@ -145,14 +146,16 @@ class SchwabDataClient(LiveMarketDataClient):
             self._handle_data(instrument)
 
     async def _disconnect(self) -> None:
-        self._closing = True
-        reader, self._reader = self._reader, None
-        stream, self._stream = self._stream, None
-        if reader is not None:
+        async with self._stream_lock:
+            self._closing = True
+            reader, self._reader = self._reader, None
+            stream, self._stream = self._stream, None
+        current = asyncio.current_task()
+        if reader is not None and reader is not current:
             reader.cancel()
         if stream is not None:
             await stream.close()
-        if reader is not None:
+        if reader is not None and reader is not current:
             await asyncio.gather(reader, return_exceptions=True)
 
     # -- instruments -------------------------------------------------------------
@@ -222,43 +225,55 @@ class SchwabDataClient(LiveMarketDataClient):
         if instrument is None:
             self._log.error(f"Cannot subscribe to {kind} for {instrument_id}: instrument not found")
             return
-        stream = await self._ensure_stream()
-        wanted = self._wants.setdefault(instrument_id, set())
-        first = not wanted
-        wanted.add(kind)
-        if not first:
-            return
-        service, key = _service_of(instrument), instrument.raw_symbol.value
-        lot = self._config.streamer_lot_size if service == LEVELONE_EQUITIES else 1
-        self._decoders[instrument_id] = LevelOneDecoder(instrument, size_lot=lot)
-        self._keys[(service, key)] = instrument_id
-        await stream.subscribe(service, [key], fields=list(_FIELDS))
+        async with self._ops_lock:
+            stream = await self._ensure_stream()
+            wanted = self._wants.setdefault(instrument_id, set())
+            first = not wanted
+            wanted.add(kind)
+            if not first:
+                return
+            service, key = _service_of(instrument), instrument.raw_symbol.value
+            lot = self._config.streamer_lot_size if service == LEVELONE_EQUITIES else 1
+            self._decoders[instrument_id] = LevelOneDecoder(instrument, size_lot=lot)
+            self._keys[(service, key)] = instrument_id
+            try:
+                await stream.subscribe(service, [key], fields=list(_FIELDS))
+            except Exception:
+                self._keys.pop((service, key), None)
+                self._decoders.pop(instrument_id, None)
+                wanted.discard(kind)
+                if not wanted:
+                    self._wants.pop(instrument_id, None)
+                raise
 
     async def _unwant(self, instrument_id: InstrumentId, kind: str) -> None:
-        wanted = self._wants.get(instrument_id)
-        if not wanted:
-            return
-        wanted.discard(kind)
-        if wanted:
-            return
-        del self._wants[instrument_id]
-        self._decoders.pop(instrument_id, None)
-        instrument = self._cache.instrument(instrument_id) or self.instrument_provider.find(
-            instrument_id
-        )
-        if instrument is None or self._stream is None:
-            return
-        service, key = _service_of(instrument), instrument.raw_symbol.value
-        self._keys.pop((service, key), None)
-        try:
-            await self._stream.unsubscribe(service, [key])
-        except SchwabError as error:
-            self._log.warning(f"Unsubscribing {instrument_id} failed: {error}")
+        async with self._ops_lock:
+            wanted = self._wants.get(instrument_id)
+            if not wanted:
+                return
+            wanted.discard(kind)
+            if wanted:
+                return
+            del self._wants[instrument_id]
+            self._decoders.pop(instrument_id, None)
+            instrument = self._cache.instrument(instrument_id) or self.instrument_provider.find(
+                instrument_id
+            )
+            if instrument is None or self._stream is None:
+                return
+            service, key = _service_of(instrument), instrument.raw_symbol.value
+            self._keys.pop((service, key), None)
+            try:
+                await self._stream.unsubscribe(service, [key])
+            except SchwabError as error:
+                self._log.warning(f"Unsubscribing {instrument_id} failed: {error}")
 
     # -- the stream --------------------------------------------------------------
 
     async def _ensure_stream(self) -> Stream:
         async with self._stream_lock:
+            if self._closing:
+                raise RuntimeError("data client is disconnecting")
             if self._stream is None:
                 self._stream = await self._client.open_stream(self._config.stream)
                 self._reader = self._loop.create_task(
@@ -350,7 +365,11 @@ class SchwabDataClient(LiveMarketDataClient):
         symbols = {d.instrument.raw_symbol.value: d for d in wanted.values()}
         if not symbols:
             return
-        quotes = await self._client.quotes(list(symbols), fields=["quote"])
+        symbol_list = list(symbols)
+        quotes: dict[str, Any] = {}
+        for start in range(0, len(symbol_list), 100):
+            batch = symbol_list[start : start + 100]
+            quotes.update(await self._client.quotes(batch, fields=["quote"]))
         ts_init = self._clock.timestamp_ns()
         for symbol, decoder in symbols.items():
             snapshot = (quotes.get(symbol) or {}).get("quote") or {}
@@ -379,8 +398,12 @@ class SchwabDataClient(LiveMarketDataClient):
             delay = 2**attempt
             self._log.warning(f"The Schwab stream ended ({reason}); reopening in {delay}s")
             await asyncio.sleep(delay)
+            if self._closing:
+                return
             try:
                 await self._reopen()
+                return
+            except RuntimeError:
                 return
             except SchwabError as error:
                 self._log.error(f"Reopening the Schwab stream failed: {error}")
@@ -388,16 +411,17 @@ class SchwabDataClient(LiveMarketDataClient):
         self._set_connected(False)
 
     async def _reopen(self) -> None:
-        stream = await self._ensure_stream()
-        self._generation = None
-        by_service: dict[str, list[str]] = {}
-        for (service, key), instrument_id in self._keys.items():
-            if instrument_id in self._wants:
-                by_service.setdefault(service, []).append(key)
-        for service, keys in by_service.items():
-            await stream.subscribe(service, keys, fields=list(_FIELDS))
-        for decoder in self._decoders.values():
-            decoder.reset()
+        async with self._ops_lock:
+            stream = await self._ensure_stream()
+            self._generation = None
+            for decoder in self._decoders.values():
+                decoder.reset()
+            by_service: dict[str, list[str]] = {}
+            for (service, key), instrument_id in self._keys.items():
+                if instrument_id in self._wants:
+                    by_service.setdefault(service, []).append(key)
+            for service, keys in by_service.items():
+                await stream.subscribe(service, keys, fields=list(_FIELDS))
         await self._rebaseline()
 
     # -- bars and history --------------------------------------------------------

@@ -488,7 +488,7 @@ harness's own request → decode → diff → record cycle is still covered by a
 | Add or fix a REST endpoint | `crates/rustyschwab/src/client.rs` (one method per endpoint) and the response type in `crates/rustyschwab-types/src/` |
 | Change an order shape or add a constructor | `crates/rustyschwab-types/src/trading.rs`, `trading/builder.rs`, `trading/spec.rs`; `docs/ORDERS.md` |
 | Add a streaming service or field | `crates/rustyschwab-types/src/streaming/payload.rs` field tables, then `StreamClient::subscribe_*` |
-| Add an MCP tool | `crates/rustyschwab-mcp/src/server.rs`, then `tests/tool_inventory.rs`; policy-gated tools also need `policy.rs` (the policy) and `authorized.rs` (its dispatch) |
+| Add an MCP tool | `crates/rustyschwab-mcp/src/server/mod.rs`, then `tests/tool_inventory.rs`; policy-gated tools also need `policy.rs` (the policy) and `authorized/` (its dispatch) |
 | Change what a principal may do | `crates/rustyschwab-mcp/src/policy.rs`; runtime policy JSON documented in `docs/OPERATIONS.md` |
 | Durable state, migrations, backup | `crates/rustyschwab/src/storage.rs`, `execution.rs` |
 | Cached or recorded price history | `crates/rustyschwab/src/history.rs` |

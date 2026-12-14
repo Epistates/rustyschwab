@@ -10,7 +10,7 @@ use super::{
 };
 use crate::common::PutCall;
 use crate::validation::{ValidationError, ValidationErrorKind as K};
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
@@ -62,6 +62,21 @@ pub enum OrderSpec {
     },
     /// Fill at `price` or better.
     Limit {
+        leg: LegSpec,
+        #[serde(deserialize_with = "crate::common::exact_decimal::deserialize")]
+        #[cfg_attr(feature = "schemars", schemars(with = "crate::common::DecimalString"))]
+        price: Decimal,
+        #[serde(default)]
+        settings: OrderSettings,
+    },
+    /// Fill in the closing auction.
+    MarketOnClose {
+        leg: LegSpec,
+        #[serde(default)]
+        settings: OrderSettings,
+    },
+    /// Fill in the closing auction at `price` or better.
+    LimitOnClose {
         leg: LegSpec,
         #[serde(deserialize_with = "crate::common::exact_decimal::deserialize")]
         #[cfg_attr(feature = "schemars", schemars(with = "crate::common::DecimalString"))]
@@ -218,6 +233,21 @@ pub struct OrderSettings {
     pub destination: Option<RequestedDestination>,
     pub tax_lot_method: Option<TaxLotMethod>,
     pub stop_type: Option<StopType>,
+    /// Hold the order until this RFC 3339 timestamp (`AWAITING_RELEASE_TIME`).
+    pub release_time: Option<DateTime<Utc>>,
+    /// Cancel the order at this RFC 3339 timestamp if it has not filled.
+    pub cancel_time: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::common::exact_decimal::option::deserialize"
+    )]
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::common::DecimalString>")
+    )]
+    pub activation_price: Option<Decimal>,
+    pub price_link_basis: Option<PriceLinkBasis>,
+    pub price_link_type: Option<PriceLinkType>,
 }
 
 impl OrderSettings {
@@ -245,6 +275,21 @@ impl OrderSettings {
         }
         if let Some(stop_type) = self.stop_type {
             order = order.with_stop_type(stop_type);
+        }
+        if let Some(release_time) = self.release_time {
+            order = order.with_release_time(release_time);
+        }
+        if let Some(cancel_time) = self.cancel_time {
+            order = order.with_cancel_time(cancel_time);
+        }
+        if let Some(activation_price) = self.activation_price {
+            order = order.with_activation_price(activation_price);
+        }
+        if let Some(basis) = self.price_link_basis {
+            order.price_link_basis = Some(basis);
+        }
+        if let Some(link) = self.price_link_type {
+            order.price_link_type = Some(link);
         }
         order
     }
@@ -315,6 +360,14 @@ impl OrderSpec {
                 price,
                 settings,
             } => settings.apply(OrderRequest::limit(leg.build()?, price)),
+            Self::MarketOnClose { leg, settings } => {
+                settings.apply(OrderRequest::market_on_close(leg.build()?))
+            }
+            Self::LimitOnClose {
+                leg,
+                price,
+                settings,
+            } => settings.apply(OrderRequest::limit_on_close(leg.build()?, price)),
             Self::Stop {
                 leg,
                 stop_price,
@@ -575,5 +628,51 @@ mod tests {
         assert_eq!(json["entry"]["kind"], "limit");
         assert_eq!(json["entry"]["settings"]["duration"], "GOOD_TILL_CANCEL");
         assert_eq!(serde_json::from_value::<OrderSpec>(json).unwrap(), spec);
+    }
+
+    #[test]
+    fn on_close_orders_and_schedule_settings_expand_and_validate() {
+        let leg = json!({"instruction": "BUY", "quantity": "5",
+            "instrument": {"asset_type": "EQUITY", "symbol": "MSFT"}});
+        let moc = build(json!({"kind": "market_on_close", "leg": leg})).unwrap();
+        assert_eq!(moc["orderType"], "MARKET_ON_CLOSE");
+        assert_eq!(moc["session"], "NORMAL");
+        assert_eq!(moc["duration"], "DAY");
+
+        let loc = build(json!({
+            "kind": "limit_on_close",
+            "leg": leg,
+            "price": "410.50",
+            "settings": {
+                "release_time": "2026-01-05T19:00:00Z",
+                "cancel_time": "2026-01-05T20:00:00Z",
+                "activation_price": "409.00"
+            }
+        }))
+        .unwrap();
+        assert_eq!(loc["orderType"], "LIMIT_ON_CLOSE");
+        assert_eq!(loc["price"], "410.50");
+        assert_eq!(loc["releaseTime"], "2026-01-05T19:00:00.000Z");
+        assert_eq!(loc["cancelTime"], "2026-01-05T20:00:00.000Z");
+        assert_eq!(loc["activationPrice"], "409.00");
+
+        assert!(
+            build(json!({
+                "kind": "limit_on_close",
+                "leg": leg,
+                "price": "410.50",
+                "settings": {"duration": "GOOD_TILL_CANCEL"}
+            }))
+            .is_err()
+        );
+        assert!(
+            build(json!({
+                "kind": "limit",
+                "leg": leg,
+                "price": "410.50",
+                "settings": {"price_link_basis": "BID"}
+            }))
+            .is_err()
+        );
     }
 }

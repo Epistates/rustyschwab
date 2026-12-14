@@ -1276,6 +1276,21 @@ impl OptionChainParams {
                 "fromDate must not be after toDate",
             ));
         }
+        for (field, value) in [
+            ("interval", self.interval),
+            ("strike", self.strike),
+            ("volatility", self.volatility),
+            ("underlyingPrice", self.underlying_price),
+            ("interestRate", self.interest_rate),
+        ] {
+            if value.is_some_and(|v| !v.is_finite()) {
+                return Err(VE::new(
+                    K::OutOfRange,
+                    Some(field),
+                    format!("{field} must be finite"),
+                ));
+            }
+        }
         Ok(())
     }
 }

@@ -358,8 +358,8 @@ async fn orders_fill_and_cancel_inside_the_venue_and_never_reach_schwab() {
     assert_eq!(data["positions"]["rows"][0][0], "ABC");
     assert_eq!(data["workingOrders"]["rows"], json!([]));
     assert_eq!(data["pendingSubmissions"], 0);
-    assert_eq!(data["paper"]["fees"], 0.01);
-    assert_eq!(data["paper"]["realizedPnl"], 0.0);
+    assert_eq!(data["paper"]["fees"], "0.01");
+    assert_eq!(data["paper"]["realizedPnl"], "0");
     assert_eq!(data["paper"]["modelVersion"], MODEL_VERSION);
     assert_eq!(data["warnings"], json!([]), "{data}");
 
@@ -445,8 +445,8 @@ async fn get_performance_reports_the_round_trips_of_paper_fills() {
     );
     let ledger = call(&server, "get_portfolio_summary", performance.clone()).await;
     // The venue's own ledger agrees with the fills it rendered.
-    assert_eq!(ledger["data"]["paper"]["realizedPnl"], 3.94);
-    assert_eq!(ledger["data"]["paper"]["fees"], 0.04);
+    assert_eq!(ledger["data"]["paper"]["realizedPnl"], "3.94");
+    assert_eq!(ledger["data"]["paper"]["fees"], "0.04");
     // The starting equity is the account's value less the window's profit.
     let liquidation = ledger["data"]["balances"]["liquidationValue"]
         .as_f64()

@@ -584,3 +584,58 @@ def test_fixed_schedule_validates() -> None:
         schedule.FixedSchedule(time(9), time(9))
     with pytest.raises(ValueError, match="weekday"):
         schedule.FixedSchedule(on_days=(7,))
+
+
+async def test_periodic_and_session_edge_tasks_honor_calendar() -> None:
+    # Wednesday 2026-11-25 regular session is 09:30-16:00; Thursday is closed (Thanksgiving);
+    # Friday 2026-11-27 has an early close at 13:00.
+    harness = Harness("2026-11-25 09:00")
+    ticks: list[datetime] = []
+
+    def tick(_client: Any, _window: SessionWindow) -> None:
+        ticks.append(harness.clock())
+
+    runs = await asyncio.wait_for(
+        schedule.run_periodic_during_market_hours(
+            harness.client,
+            tick,
+            interval=timedelta(minutes=60),
+            after_open=timedelta(minutes=30),
+            before_close=timedelta(minutes=30),
+            clock=harness.clock,
+            sleep=harness.clock.sleep,
+            max_sessions=1,
+        ),
+        timeout=10,
+    )
+    assert runs == 6
+    assert ticks[0] == ny("2026-11-25 10:00")
+    assert ticks[-1] == ny("2026-11-25 15:00")
+
+    edge_harness = Harness("2026-11-27 09:00")
+    events: list[tuple[str, datetime]] = []
+
+    async def on_open(_c: Any, _w: SessionWindow) -> None:
+        events.append(("open", edge_harness.clock()))
+
+    async def on_close(_c: Any, _w: SessionWindow) -> None:
+        events.append(("close", edge_harness.clock()))
+
+    sessions = await asyncio.wait_for(
+        schedule.run_at_session_times(
+            edge_harness.client,
+            on_open=on_open,
+            on_close=on_close,
+            open_offset=timedelta(minutes=5),
+            close_offset=timedelta(minutes=-10),
+            clock=edge_harness.clock,
+            sleep=edge_harness.clock.sleep,
+            max_sessions=1,
+        ),
+        timeout=10,
+    )
+    assert sessions == 1
+    assert events == [
+        ("open", ny("2026-11-27 09:35")),
+        ("close", ny("2026-11-27 12:50")),
+    ]

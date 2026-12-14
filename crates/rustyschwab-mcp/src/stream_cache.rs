@@ -30,7 +30,9 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
+    time::Duration,
 };
+use tokio::sync::watch;
 
 /// Bound on both the delivery lag of the last delta (`received - broker`)
 /// and its age (`now - received`) for a snapshot to be `fresh`.
@@ -55,6 +57,8 @@ struct CacheState {
     /// this host's clock is behind Schwab's by at least that much, which
     /// would understate every lag; lags are judged with it added back.
     least_lag: Option<i64>,
+    /// Monotonic update sequence bumped on every mutation to snapshots/events.
+    seq: u64,
 }
 impl CacheState {
     /// Delivery lag of `entry`'s last delta, corrected for this host's clock
@@ -79,6 +83,7 @@ struct Entry {
     received: i64,
     broker: i64,
     generation: u64,
+    updated_seq: u64,
 }
 impl CacheState {
     /// The first freshness condition an entry fails, or `None` when fresh.
@@ -126,9 +131,19 @@ fn schwab_mcp_digest(value: &Value) -> String {
 /// Keys kept across all non-activity services before the oldest are evicted.
 const MAX_SNAPSHOTS: usize = 10_000;
 
+#[derive(Clone)]
+struct Revision(Arc<watch::Sender<u64>>);
+
+impl Default for Revision {
+    fn default() -> Self {
+        Self(Arc::new(watch::channel(0).0))
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct StreamCache {
     inner: Arc<RwLock<CacheState>>,
+    revision: Revision,
 }
 impl std::fmt::Debug for StreamCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -144,18 +159,24 @@ impl StreamCache {
     pub fn new() -> Self {
         Self::default()
     }
+    fn notify(&self) {
+        self.revision.0.send_modify(|n| *n = n.wrapping_add(1));
+    }
     /// Adopt the stream status the feeder just received: the only way the
     /// cache moves to a new generation.
     pub fn update_status(&self, status: StreamStatus) {
-        let mut cache = self.inner.write();
-        if !status.ready || status.generation != cache.status.generation {
-            cache.snapshots.clear();
-            cache.baselines.clear();
-            cache.baseline_missing.clear();
-            cache.reconciled_generation = None;
-            cache.least_lag = None;
+        {
+            let mut cache = self.inner.write();
+            if !status.ready || status.generation != cache.status.generation {
+                cache.snapshots.clear();
+                cache.baselines.clear();
+                cache.baseline_missing.clear();
+                cache.reconciled_generation = None;
+                cache.least_lag = None;
+            }
+            cache.status = status;
         }
-        cache.status = status;
+        self.notify();
     }
     /// A reader saw the live stream: if it is not ready, or already past
     /// the feeder's generation, nothing cached is current. The cache stays
@@ -167,84 +188,127 @@ impl StreamCache {
         }
     }
     fn put(&self, service: String, key: String, value: Value, broker: i64) {
-        let mut cache = self.inner.write();
-        let now = chrono::Utc::now().timestamp_millis();
-        let generation = cache.status.generation;
-        if service == "ACCT_ACTIVITY" {
-            // Schwab may resend activity after a reconnect; the same
-            // message is logged once.
-            let digest = schwab_mcp_digest(&value);
-            if cache.event_digests.insert(digest.clone(), ()).is_some() {
-                return;
-            }
-            if cache.events.len() == 1024 {
-                if let Some(evicted) = cache.events.pop_front()
-                    && let Some(old) = evicted.get("digest").and_then(Value::as_str)
+        let updated = {
+            let mut cache = self.inner.write();
+            let now = chrono::Utc::now().timestamp_millis();
+            let generation = cache.status.generation;
+            if service == "ACCT_ACTIVITY" {
+                // Schwab may resend activity after a reconnect; the same
+                // message is logged once.
+                let digest = schwab_mcp_digest(&value);
+                if cache.event_digests.insert(digest.clone(), ()).is_some() {
+                    false
+                } else {
+                    if cache.events.len() == 1024 {
+                        if let Some(evicted) = cache.events.pop_front()
+                            && let Some(old) = evicted.get("digest").and_then(Value::as_str)
+                        {
+                            cache.event_digests.remove(old);
+                        }
+                        cache.events_evicted += 1;
+                    }
+                    cache.seq = cache.seq.wrapping_add(1);
+                    cache.events.push_back(json!({
+                        "digest": digest,
+                        "receivedAt": now,
+                        "brokerTimestamp": broker,
+                        "generation": generation,
+                        "content": value,
+                    }));
+                    true
+                }
+            } else {
+                if cache.snapshots.len() >= MAX_SNAPSHOTS
+                    && !cache
+                        .snapshots
+                        .contains_key(&(service.clone(), key.clone()))
                 {
-                    cache.event_digests.remove(old);
+                    // Evict the least recently updated tenth in one pass, so a
+                    // churning key set costs one scan per thousand new keys rather
+                    // than one per key.
+                    let mut by_age: Vec<_> = cache
+                        .snapshots
+                        .iter()
+                        .map(|(k, e)| (e.received, k.clone()))
+                        .collect();
+                    let evict = MAX_SNAPSHOTS / 10;
+                    by_age.select_nth_unstable_by_key(evict - 1, |(received, _)| *received);
+                    for (_, stale) in by_age.into_iter().take(evict) {
+                        cache.snapshots.remove(&stale);
+                    }
                 }
-                cache.events_evicted += 1;
-            }
-            cache.events.push_back(json!({
-                "digest": digest,
-                "receivedAt": now,
-                "brokerTimestamp": broker,
-                "generation": generation,
-                "content": value,
-            }));
-            return;
-        }
-        if cache.snapshots.len() >= MAX_SNAPSHOTS
-            && !cache
-                .snapshots
-                .contains_key(&(service.clone(), key.clone()))
-        {
-            // Evict the least recently updated tenth in one pass, so a
-            // churning key set costs one scan per thousand new keys rather
-            // than one per key.
-            let mut by_age: Vec<_> = cache
-                .snapshots
-                .iter()
-                .map(|(k, e)| (e.received, k.clone()))
-                .collect();
-            let evict = MAX_SNAPSHOTS / 10;
-            by_age.select_nth_unstable_by_key(evict - 1, |(received, _)| *received);
-            for (_, stale) in by_age.into_iter().take(evict) {
-                cache.snapshots.remove(&stale);
-            }
-        }
-        if broker > 0 {
-            let lag = now.saturating_sub(broker);
-            cache.least_lag = Some(cache.least_lag.map_or(lag, |least| least.min(lag)));
-        }
-        let merge = service.starts_with("LEVELONE_");
-        let entry = cache
-            .snapshots
-            .entry((service, key))
-            .or_insert_with(|| Entry {
-                value: json!({}),
-                field_times: HashMap::new(),
-                received: now,
-                broker,
-                generation,
-            });
-        if broker < entry.broker {
-            return;
-        }
-        if merge {
-            if let (Some(old), Some(new)) = (entry.value.as_object_mut(), value.as_object()) {
-                for (k, v) in new {
-                    old.insert(k.clone(), v.clone());
-                    entry.field_times.insert(k.clone(), now);
+                if broker > 0 {
+                    let lag = now.saturating_sub(broker);
+                    cache.least_lag = Some(cache.least_lag.map_or(lag, |least| least.min(lag)));
+                }
+                let merge = service.starts_with("LEVELONE_");
+                let existing_broker = cache
+                    .snapshots
+                    .get(&(service.clone(), key.clone()))
+                    .map(|e| e.broker);
+                if existing_broker.is_some_and(|prev| broker < prev) {
+                    false
+                } else {
+                    cache.seq = cache.seq.wrapping_add(1);
+                    let seq = cache.seq;
+                    let entry = cache
+                        .snapshots
+                        .entry((service, key))
+                        .or_insert_with(|| Entry {
+                            value: json!({}),
+                            field_times: HashMap::new(),
+                            received: now,
+                            broker,
+                            generation,
+                            updated_seq: seq,
+                        });
+                    if merge {
+                        if let (Some(old), Some(new)) =
+                            (entry.value.as_object_mut(), value.as_object())
+                        {
+                            for (k, v) in new {
+                                old.insert(k.clone(), v.clone());
+                                entry.field_times.insert(k.clone(), now);
+                            }
+                        }
+                    } else {
+                        entry.value = value;
+                        entry.field_times.clear();
+                    }
+                    entry.received = now;
+                    entry.broker = broker;
+                    entry.generation = generation;
+                    entry.updated_seq = seq;
+                    true
                 }
             }
-        } else {
-            entry.value = value;
-            entry.field_times.clear();
+        };
+        if updated {
+            self.notify();
         }
-        entry.received = now;
-        entry.broker = broker;
-        entry.generation = generation;
+    }
+    fn snapshot_value(
+        cache: &CacheState,
+        service: &str,
+        key: &str,
+        entry: &Entry,
+        now: i64,
+    ) -> Value {
+        let age = now.saturating_sub(entry.received).max(0);
+        let baseline = cache.baselines.get(&(service.to_owned(), key.to_owned()));
+        let stale_reason = cache.stale_reason(service, key, entry, baseline.is_some(), now);
+        json!({
+            "content": entry.value,
+            "receivedAt": entry.received,
+            "brokerTimestamp": entry.broker,
+            "generation": entry.generation,
+            "ageMs": age,
+            "lagMs": cache.lag(entry),
+            "fresh": stale_reason.is_none(),
+            "staleReason": stale_reason,
+            "fieldUpdatedAt": entry.field_times,
+            "restBaseline": baseline,
+        })
     }
     pub fn snapshot(&self, service: &str, keys: Option<&[String]>) -> HashMap<String, Value> {
         let cache = self.inner.read();
@@ -254,24 +318,140 @@ impl StreamCache {
             .iter()
             .filter(|((svc, k), _)| svc == service && keys.is_none_or(|ks| ks.contains(k)))
             .map(|((_, key), entry)| {
-                let age = now.saturating_sub(entry.received).max(0);
-                let baseline = cache.baselines.get(&(service.to_owned(), key.clone()));
-                let stale_reason = cache.stale_reason(service, key, entry, baseline.is_some(), now);
-                let snapshot = json!({
-                    "content": entry.value,
-                    "receivedAt": entry.received,
-                    "brokerTimestamp": entry.broker,
-                    "generation": entry.generation,
-                    "ageMs": age,
-                    "lagMs": cache.lag(entry),
-                    "fresh": stale_reason.is_none(),
-                    "staleReason": stale_reason,
-                    "fieldUpdatedAt": entry.field_times,
-                    "restBaseline": baseline,
-                });
-                (key.clone(), snapshot)
+                (
+                    key.clone(),
+                    Self::snapshot_value(&cache, service, key, entry, now),
+                )
             })
             .collect()
+    }
+    /// Wait up to `timeout` for updates in `service` (optionally restricted to
+    /// `keys` or after `after_timestamp_ms`). Returns `(payload, timed_out)`.
+    pub async fn wait(
+        &self,
+        service: &str,
+        keys: Option<&[String]>,
+        after_timestamp_ms: Option<i64>,
+        timeout: Duration,
+    ) -> (Value, bool) {
+        let mut rx = self.revision.0.subscribe();
+        rx.borrow_and_update();
+        let (baseline_seq, baseline_events) = {
+            let cache = self.inner.read();
+            (cache.seq, cache.events_evicted + cache.events.len() as u64)
+        };
+        let collect = || -> Option<Value> {
+            let cache = self.inner.read();
+            if service == "ACCT_ACTIVITY" {
+                let matching: Vec<Value> = match after_timestamp_ms {
+                    Some(ts) => cache
+                        .events
+                        .iter()
+                        .filter(|ev| {
+                            ev.get("receivedAt")
+                                .and_then(Value::as_i64)
+                                .is_some_and(|at| at > ts)
+                        })
+                        .cloned()
+                        .collect(),
+                    None => {
+                        let total = cache.events_evicted + cache.events.len() as u64;
+                        let added = total
+                            .saturating_sub(baseline_events)
+                            .min(cache.events.len() as u64)
+                            as usize;
+                        if added == 0 {
+                            Vec::new()
+                        } else {
+                            cache
+                                .events
+                                .iter()
+                                .skip(cache.events.len() - added)
+                                .cloned()
+                                .collect()
+                        }
+                    }
+                };
+                if matching.is_empty() {
+                    return None;
+                }
+                let latest = matching
+                    .iter()
+                    .filter_map(|ev| ev.get("receivedAt").and_then(Value::as_i64))
+                    .max();
+                return Some(json!({
+                    "service": service,
+                    "events": matching,
+                    "evicted": cache.events_evicted,
+                    "lostMessages": cache.status.lost_messages,
+                    "reconciliationRequired": cache.reconciled_generation != Some(cache.status.generation),
+                    "latestReceivedAt": latest,
+                    "timedOut": false,
+                }));
+            }
+            let now = chrono::Utc::now().timestamp_millis();
+            let mut entries = HashMap::new();
+            let mut latest: Option<i64> = None;
+            for ((svc, key), entry) in &cache.snapshots {
+                if svc != service || !keys.is_none_or(|ks| ks.contains(key)) {
+                    continue;
+                }
+                let newer = match after_timestamp_ms {
+                    Some(ts) => entry.received > ts,
+                    None => entry.updated_seq > baseline_seq,
+                };
+                if newer {
+                    latest = Some(latest.map_or(entry.received, |prev| prev.max(entry.received)));
+                    entries.insert(
+                        key.clone(),
+                        Self::snapshot_value(&cache, service, key, entry, now),
+                    );
+                }
+            }
+            if entries.is_empty() {
+                None
+            } else {
+                Some(json!({
+                    "service": service,
+                    "count": entries.len(),
+                    "entries": entries,
+                    "latestReceivedAt": latest,
+                    "timedOut": false,
+                }))
+            }
+        };
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(payload) = collect() {
+                return (payload, false);
+            }
+            match tokio::time::timeout_at(deadline, rx.changed()).await {
+                Ok(Ok(())) => continue,
+                _ => break,
+            }
+        }
+        let empty = if service == "ACCT_ACTIVITY" {
+            let cache = self.inner.read();
+            json!({
+                "service": service,
+                "events": [],
+                "evicted": cache.events_evicted,
+                "lostMessages": cache.status.lost_messages,
+                "reconciliationRequired": cache.reconciled_generation != Some(cache.status.generation),
+                "latestReceivedAt": after_timestamp_ms,
+                "timedOut": true,
+            })
+        } else {
+            json!({
+                "service": service,
+                "count": 0,
+                "entries": {},
+                "latestReceivedAt": after_timestamp_ms,
+                "timedOut": true,
+            })
+        };
+        (empty, true)
     }
     /// The bounded account-activity log. `reconciliationRequired` is false
     /// only once REST reconciliation has vouched for the current stream
@@ -334,25 +514,33 @@ impl StreamCache {
                 }
             }
         }
-        let entry = cache
-            .snapshots
-            .entry((service.into(), key.into()))
-            .or_insert_with(|| Entry {
-                value: json!({}),
-                field_times: HashMap::new(),
-                received: now,
-                broker,
-                generation,
-            });
-        // REST has no stream sequence barrier. Preserve deltas received during
-        // recovery; fill only missing fields and expose both source timestamps.
-        for (field, value) in content.as_object().unwrap() {
-            if entry.value.get(field).is_none() {
-                entry.value[field] = value.clone();
-                entry.field_times.insert(field.clone(), now);
+        {
+            cache.seq = cache.seq.wrapping_add(1);
+            let seq = cache.seq;
+            let entry = cache
+                .snapshots
+                .entry((service.into(), key.into()))
+                .or_insert_with(|| Entry {
+                    value: json!({}),
+                    field_times: HashMap::new(),
+                    received: now,
+                    broker,
+                    generation,
+                    updated_seq: seq,
+                });
+            // REST has no stream sequence barrier. Preserve deltas received during
+            // recovery; fill only missing fields and expose both source timestamps.
+            for (field, value) in content.as_object().unwrap() {
+                if entry.value.get(field).is_none() {
+                    entry.value[field] = value.clone();
+                    entry.field_times.insert(field.clone(), now);
+                    entry.updated_seq = seq;
+                }
             }
+            cache.baselines.insert((service.into(), key.into()), quote);
         }
-        cache.baselines.insert((service.into(), key.into()), quote);
+        drop(cache);
+        self.notify();
         true
     }
     /// Record that Schwab's REST quotes have no entry for `key`.
@@ -415,12 +603,15 @@ impl StreamCache {
             .retain(|(svc, key), _| svc != service || !keys.contains(key));
     }
     pub fn clear(&self) {
-        let mut cache = self.inner.write();
-        cache.snapshots.clear();
-        cache.status.ready = false;
-        cache.baselines.clear();
-        cache.baseline_missing.clear();
-        cache.reconciled_generation = None;
+        {
+            let mut cache = self.inner.write();
+            cache.snapshots.clear();
+            cache.status.ready = false;
+            cache.baselines.clear();
+            cache.baseline_missing.clear();
+            cache.reconciled_generation = None;
+        }
+        self.notify();
     }
 }
 /// Feeds deltas continuously while REST recovery runs independently. A new
@@ -984,5 +1175,61 @@ mod tests {
         assert_eq!(events["events"].as_array().unwrap().len(), 1024);
         assert_eq!(events["evicted"], 1);
         assert_eq!(events["reconciliationRequired"], true);
+    }
+
+    #[tokio::test]
+    async fn stream_wait_wakes_on_revision_without_polling() {
+        let cache = StreamCache::new();
+        cache.update_status(StreamStatus {
+            ready: true,
+            generation: 1,
+            lost_messages: 0,
+            ..Default::default()
+        });
+        let writer = cache.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let now = chrono::Utc::now().timestamp_millis();
+            writer.put(
+                "LEVELONE_EQUITIES".into(),
+                "AAPL".into(),
+                json!({"bidPrice": 200.0}),
+                now,
+            );
+        });
+        let (payload, timed_out) = cache
+            .wait("LEVELONE_EQUITIES", None, None, Duration::from_millis(500))
+            .await;
+        assert!(!timed_out);
+        assert_eq!(payload["count"], 1);
+        assert_eq!(payload["entries"]["AAPL"]["content"]["bidPrice"], 200.0);
+        let ts = payload["latestReceivedAt"].as_i64().unwrap();
+
+        let (same, timed_out_again) = cache
+            .wait(
+                "LEVELONE_EQUITIES",
+                None,
+                Some(ts),
+                Duration::from_millis(20),
+            )
+            .await;
+        assert!(timed_out_again);
+        assert_eq!(same["count"], 0);
+
+        let writer2 = cache.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            writer2.put(
+                "ACCT_ACTIVITY".into(),
+                "Account Activity".into(),
+                json!({"seq": 42}),
+                123,
+            );
+        });
+        let (act, act_timeout) = cache
+            .wait("ACCT_ACTIVITY", None, None, Duration::from_millis(500))
+            .await;
+        assert!(!act_timeout);
+        assert_eq!(act["events"].as_array().unwrap().len(), 1);
     }
 }

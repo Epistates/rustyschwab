@@ -127,9 +127,13 @@ impl MessageSender {
     /// The stream stopped for good; receivers end once drained.
     pub(crate) fn end(&self, reason: StreamEnd) {
         self.session_ready.store(false, Ordering::Release);
-        self.state.send_modify(|s| {
+        self.state.send_if_modified(|s| {
+            if s.ended.is_some() {
+                return false;
+            }
             s.ready = false;
             s.ended = Some(reason);
+            true
         });
     }
 
@@ -223,11 +227,14 @@ impl MessageReceiver {
                 // of, or while the stream was not ready.
                 continue;
             }
+            if self.reported.ended.is_some()
+                && self.state.borrow().ended.is_some()
+                && self.state.borrow().generation == self.reported.generation
+            {
+                return None;
+            }
             if self.changed() {
                 return Some(self.report());
-            }
-            if self.reported.ended.is_some() {
-                return None;
             }
             let Self {
                 rx,
@@ -578,6 +585,57 @@ mod tests {
         assert!(matches!(
             receiver.recv().await,
             Some(StreamMessage::State(s)) if s.lost_messages == 0 && s.generation == 2
+        ));
+    }
+
+    #[tokio::test]
+    async fn end_is_idempotent_and_receiver_stops_after_terminal_state() {
+        let (tx, rx) = mpsc::channel(4);
+        let (status, state) = tokio::sync::watch::channel(StreamStatus::default());
+        let sender = MessageSender::new(tx, status.clone());
+        let mut receiver = MessageReceiver::new(rx, state);
+
+        sender.end(StreamEnd::ServerClosed);
+        sender.end(StreamEnd::Idle);
+
+        assert!(matches!(
+            receiver.recv().await,
+            Some(StreamMessage::State(s)) if s.ended == Some(StreamEnd::ServerClosed)
+        ));
+        // Even if another state change were published, once ended is reported recv stops.
+        let _ = status.send(StreamStatus {
+            ended: Some(StreamEnd::Idle),
+            ..Default::default()
+        });
+        assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn receiver_resumes_reading_after_begin_session() {
+        let (tx, rx) = mpsc::channel(4);
+        let (status, state) = tokio::sync::watch::channel(StreamStatus::default());
+        let sender = MessageSender::new(tx, status);
+        let mut receiver = MessageReceiver::new(rx, state);
+
+        sender.end(StreamEnd::Disconnected);
+        assert!(matches!(
+            receiver.recv().await,
+            Some(StreamMessage::State(s)) if s.ended == Some(StreamEnd::Disconnected)
+        ));
+        assert!(receiver.recv().await.is_none());
+
+        sender.begin_session();
+        sender.session_ready();
+        let beat = serde_json::from_str::<StreamMessage>(r#"{"notify":[]}"#).unwrap();
+        sender.send(beat).unwrap();
+
+        assert!(matches!(
+            receiver.recv().await,
+            Some(StreamMessage::State(s)) if s.ready && s.ended.is_none() && s.generation == 1
+        ));
+        assert!(matches!(
+            receiver.recv().await,
+            Some(StreamMessage::Notify(_))
         ));
     }
 }

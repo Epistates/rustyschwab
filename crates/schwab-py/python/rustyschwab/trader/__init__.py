@@ -48,7 +48,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
 
 from .._native import HistoryStore
 from ._backtest import RunResult, Simulation, epoch_ms, run_backtest
@@ -145,6 +145,8 @@ class Trader:
         end: datetime | date | int | None = None,
         days: float = 30,
         minutes: int = 1,
+        frequency_type: Literal["minute", "daily", "weekly", "monthly"] = "minute",
+        frequency: int | None = None,
         cash: Decimal | int | str = 10_000,
         simulation: Simulation | None = None,
         level1: bool = False,
@@ -153,11 +155,14 @@ class Trader:
         limits: Mapping[str, Any] | None = None,
         max_candles: int | None = None,
     ) -> RunResult:
-        """Replay ``minutes``-minute bars from ``start`` to ``end`` (default:
+        """Replay cached or fetched bars from ``start`` to ``end`` (default:
         the ``days`` before now) through the paper venue.
 
-        Candles come from the cache, fetched through the client for the
-        spans it lacks. Each bar becomes four quotes under
+        Supports minute bars (``frequency_type="minute"`` with ``minutes`` or
+        ``frequency`` in ``{1, 5, 10, 15, 30}``) as well as ``"daily"``,
+        ``"weekly"`` and ``"monthly"`` bars (``frequency=1``). When ``simulation``
+        is omitted for daily/weekly/monthly bars, ``regular_hours_only``
+        defaults to ``False``. Each bar becomes four quotes under
         :class:`Simulation`'s spread and liquidity, and the strategy sees the
         bar once all four have printed, so an order it places fills no
         earlier than the next bar. ``level1`` and ``level2`` also replay the
@@ -168,13 +173,28 @@ class Trader:
         inspection or ``rustyschwab-paper-verify``; otherwise it is deleted.
         ``limits`` overrides the paper account's portfolio limits.
         """
-        if minutes not in (1, 5, 10, 15, 30):
-            raise ValueError("minutes must be 1, 5, 10, 15 or 30")
+        if frequency_type == "minute":
+            eff_freq = minutes if frequency is None else frequency
+            if eff_freq not in (1, 5, 10, 15, 30):
+                raise ValueError("minutes/frequency must be 1, 5, 10, 15 or 30 for minute bars")
+        elif frequency_type in ("daily", "weekly", "monthly"):
+            eff_freq = 1 if frequency is None else frequency
+            if eff_freq != 1:
+                raise ValueError(f"frequency must be 1 for {frequency_type} bars")
+        else:
+            raise ValueError(
+                f"frequency_type must be minute, daily, weekly or monthly, not {frequency_type!r}"
+            )
         end_ms = _instant(end, datetime.now(timezone.utc))
         start_ms = (
             _instant(start, datetime.now(timezone.utc))
             if start is not None
             else end_ms - int(timedelta(days=days).total_seconds() * 1000)
+        )
+        effective_sim = (
+            simulation
+            if simulation is not None
+            else Simulation(regular_hours_only=(frequency_type == "minute"))
         )
         return await run_backtest(
             strategy,
@@ -184,8 +204,10 @@ class Trader:
             start_ms=start_ms,
             end_ms=end_ms,
             minutes=minutes,
+            frequency_type=frequency_type,
+            frequency=eff_freq,
             cash=Decimal(str(cash)),
-            simulation=simulation or Simulation(),
+            simulation=effective_sim,
             level1=level1,
             level2=level2,
             keep_state=None if keep_state is None else Path(keep_state),
@@ -251,6 +273,7 @@ class Trader:
         poll_seconds: float = 5.0,
         max_candles: int | None = None,
         warmup_days: float = 0,
+        sync_existing_orders: bool = False,
     ) -> Session:
         """A session that sends real orders to ``account_hash``.
 
@@ -258,8 +281,10 @@ class Trader:
         limits, halts and request budget apply, and an order whose outcome
         is unknown is reconciled rather than resent. Fills are read from the
         account's orders on every account-activity message and every
-        ``poll_seconds`` while orders are open. ``warmup_days`` is as for
-        :meth:`paper`. Start with small sizes.
+        ``poll_seconds`` while orders are open. When ``sync_existing_orders`` is
+        ``True``, pre-existing working orders on the account are imported into
+        ``tc.orders`` on startup. ``warmup_days`` is as for :meth:`paper`.
+        Start with small sizes.
         """
         return Session(
             "live",
@@ -275,6 +300,7 @@ class Trader:
             max_candles=max_candles,
             warmup_days=warmup_days,
             history=self.store,
+            sync_existing_orders=sync_existing_orders,
         )
 
     async def record(

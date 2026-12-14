@@ -709,7 +709,7 @@ mod tests {
             panic!("relayed transport errors must be re-homed under Remote");
         };
         assert_eq!(*status, StatusCode::BAD_GATEWAY);
-        assert_eq!(message, "upstream");
+        assert_eq!(message, "HTTP request failed with status 401 Unauthorized");
         assert_eq!(error.http_status(), None, "must not trigger token refresh");
     }
 

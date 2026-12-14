@@ -231,6 +231,22 @@ fn mask_account(num: &str) -> String {
     }
 }
 
+pub(crate) fn maybe_mask_account(num: &str) -> String {
+    if account_masking_enabled() {
+        mask_account(num)
+    } else {
+        num.to_owned()
+    }
+}
+
+pub(crate) fn maybe_mask_text(text: &str) -> String {
+    if account_masking_enabled() {
+        mask_digit_runs(text)
+    } else {
+        text.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Env-driven behavior — `account_masking_enabled()` reading

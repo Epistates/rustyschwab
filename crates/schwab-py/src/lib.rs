@@ -48,6 +48,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(orders::bracket_order, module)?)?;
     module.add_function(wrap_pyfunction!(orders::option_symbol, module)?)?;
     module.add_function(wrap_pyfunction!(orders::parse_option_symbol, module)?)?;
+    module.add_function(wrap_pyfunction!(orders::open_order_statuses, module)?)?;
     module.add_function(wrap_pyfunction!(performance::analyze_performance, module)?)?;
     Ok(())
 }

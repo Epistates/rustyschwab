@@ -98,6 +98,7 @@ added or removed without updating it.
 | `get_server_status` | Server | Mode (live or paper), trading switches, operator halt, readiness, request budget, stream health, your permissions and limits, and the market session. Call it first. |
 | `get_quotes` | Market data | Quotes for several symbols; optional field sections and indicative quotes. |
 | `get_quote` | Market data | A quote for one symbol. |
+| `get_quotes_summary` | Market data | Quotes as one compact tabular row per symbol (`bid`, `ask`, `last`, `mark`, `fresh`), paged. |
 | `get_price_history` | Market data | OHLCV candles in Schwab's shape. |
 | `get_candles` | Market data | Price history as compact `[t,o,h,l,c,v]` rows, paged. |
 | `get_option_chain` | Market data | The option chain, calls and puts across expirations. |
@@ -118,8 +119,10 @@ added or removed without updating it.
 | `get_order_status` | Orders (read) | One order reduced to status, fills and average price; can wait until it is final. |
 | `get_account_orders` | Orders (read) | An account's orders in a time window. |
 | `get_all_orders` | Orders (read) | Orders across all accounts in a time window. |
+| `get_orders_summary` | Orders (read) | Orders across one or all accounts as compact flattened rows, paged. |
 | `get_trade_journal` | Orders (read) | Your own write dispatches with their rationale and outcome. |
 | `get_performance` | Orders (read) | Round trips, realized and unrealized P&L, win rate, drawdown, Sharpe and Sortino from the account's fills. |
+| `run_backtest` | Orders (read) | Sandboxed paper backtest of declarative strategies or signals over inline or historical candles. |
 | `build_order` | Orders (write) | Expand a compact spec (`limit`, `bracket`, `oco`, …) into order JSON, locally. |
 | `check_order` | Orders (write) | Every local reason a submission would fail, and the intent digest to approve, without contacting Schwab. |
 | `preview_order` | Orders (write) | Schwab's dry run: fees, buying-power impact, validation. |
@@ -128,6 +131,7 @@ added or removed without updating it.
 | `replace_order` | Orders (write) | Replace a working order. Gated. |
 | `get_transactions` | Transactions | Transactions in a time window. |
 | `get_transaction` | Transactions | One transaction by id. |
+| `get_transactions_summary` | Transactions | Transactions as compact bounded rows with redacted text and summed fees, paged. |
 | `stream_connect` | Streaming | Connect the streamer. |
 | `stream_disconnect` | Streaming | Disconnect and clear the cache. |
 | `stream_status` | Streaming | Whether the stream is connected. |
@@ -135,6 +139,7 @@ added or removed without updating it.
 | `stream_unsubscribe` | Streaming | Unsubscribe keys from a service. |
 | `stream_set_service_fields` | Streaming | Choose the fields a service streams. |
 | `stream_snapshot` | Streaming | The latest cached values for a service. |
+| `stream_wait` | Streaming | Wait reactively for new updates in a subscribed stream service without polling. |
 
 The time-windowed reads (`get_account_orders`, `get_all_orders`,
 `get_transactions`, `get_price_history`) take their bounds as a calendar date
@@ -557,7 +562,7 @@ local stdio transport answers `not_permitted`.
 
 `get_performance(account_hash, since?, until?, symbols?)` evaluates how an
 account has traded from its own fills, so a model reads verified numbers
-instead of doing the arithmetic (`crates/rustyschwab-mcp/src/performance.rs`,
+instead of doing the arithmetic (`crates/rustyschwab-mcp/src/performance/mod.rs`,
 over the SDK's `rustyschwab::performance::analyze`). It is a read tool like
 `get_portfolio_summary`: a principal needs the tool and the account, and
 `symbols` narrows the fills to those symbols and the options on them.

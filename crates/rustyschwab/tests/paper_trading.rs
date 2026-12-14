@@ -1628,3 +1628,65 @@ async fn cancel_working_orders_cancels_every_working_order() {
     assert_eq!(outcomes.len(), 2);
     assert!(outcomes.iter().all(|(_, outcome)| outcome.is_ok()));
 }
+
+#[tokio::test]
+async fn partial_sell_and_split_preserve_integrity_with_large_cash_and_batch_fills() {
+    let (_dir, b) = setup().await;
+    b.place_order("paper-test", &order("buy-3", "BUY", "3", "11"))
+        .await
+        .unwrap();
+    b.apply(quote(3, 200, "10.00", "10.01", "10"))
+        .await
+        .unwrap();
+    // Fractional partial sell (1/3 of cost basis triggers repeating decimal division).
+    b.place_order("paper-test", &order("sell-1", "SELL", "1", "10"))
+        .await
+        .unwrap();
+    b.apply(quote(4, 300, "12.00", "12.01", "10"))
+        .await
+        .unwrap();
+    // 1-for-3 reverse split on remaining 2 shares produces 2/3 cash-in-lieu payout.
+    b.apply(PaperEvent {
+        sequence: 5,
+        at_ms: 400,
+        kind: PaperEventKind::Split {
+            action_id: "split-rev-3".into(),
+            symbol: "ABC".into(),
+            numerator: 1,
+            denominator: 3,
+            cash_in_lieu_price: d("30"),
+            pay_at_ms: 500,
+        },
+    })
+    .await
+    .unwrap();
+    b.verify_integrity().await.unwrap();
+
+    let orders = b.orders("paper-test", 0, 100).await.unwrap();
+    let ids: Vec<String> = orders.iter().map(|o| o.order_id.clone()).collect();
+    let batched = b.fills_for_orders("paper-test", &ids).await.unwrap();
+    assert_eq!(batched.get(&ids[0]).map(Vec::len), Some(1));
+    assert_eq!(batched.get(&ids[1]).map(Vec::len), Some(1));
+
+    // Empty and >400-id batches both work, while unknown accounts fail.
+    assert!(
+        b.fills_for_orders("paper-test", &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let wide_ids: Vec<String> = (1..=450).map(|i| i.to_string()).collect();
+    let wide = b.fills_for_orders("paper-test", &wide_ids).await.unwrap();
+    assert_eq!(wide.get(&ids[0]).map(Vec::len), Some(1));
+    assert!(b.fills_for_orders("no-such-account", &ids).await.is_err());
+
+    // `TradingBackend::touch` returns None when the paper quote goes stale.
+    b.apply(PaperEvent {
+        sequence: 6,
+        at_ms: 100_000,
+        kind: PaperEventKind::Clock,
+    })
+    .await
+    .unwrap();
+    assert!(TradingBackend::touch(&b, "ABC").await.unwrap().is_none());
+}

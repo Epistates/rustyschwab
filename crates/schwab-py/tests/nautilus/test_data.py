@@ -563,3 +563,21 @@ async def test_quotes_flow_from_the_wire_to_the_message_bus(
             assert (str(quote.bid_price), str(quote.ask_price), int(quote.bid_size)) == ("189.49", "189.51", 400)
         finally:
             await data_client._disconnect()
+
+
+def test_seed_preserves_newer_live_deltas(aapl: Equity) -> None:
+    from rustyschwab.nautilus.parsing import LevelOneDecoder
+
+    decoder = LevelOneDecoder(aapl, size_lot=100)
+    # Simulate a live delta arriving after a gap BEFORE the REST baseline returns.
+    decoder.update({"bidPrice": "190.50", "bidSize": 3, "quoteTime": 1_700_000_005_000}, 1_700_000_005_000, 1)
+    tick = decoder.seed(
+        {"bidPrice": 189.00, "askPrice": "190.60", "bidSize": 1, "askSize": 4},
+        2,
+    )
+    assert tick is not None
+    # New live bidPrice (190.50) & bidSize (3 -> 300) were NOT overwritten by stale REST 189.00 / 1!
+    assert str(tick.bid_price) == "190.50"
+    assert int(tick.bid_size) == 300
+    assert str(tick.ask_price) == "190.60"
+    assert int(tick.ask_size) == 400

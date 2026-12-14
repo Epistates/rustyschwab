@@ -646,15 +646,26 @@ impl SchwabClient {
             }
             Err(error) => {
                 // A definite rejection or failure before transmission resolves
-                // the intent. Persistence failure leaves it pending, safely.
-                self.inner
+                // the intent. Attempt risk release regardless of whether
+                // recording the rejection succeeded; if recording failed, the
+                // intent stays pending and the caller must see the storage
+                // failure rather than assuming a clean rejection.
+                let finish_res = self
+                    .inner
                     .execution
                     .finish(&attempt_id, crate::execution::SubmissionOutcome::Rejected)
                     .await
-                    .map_err(after_work)?;
-                if let Some(risk) = &self.inner.risk {
-                    risk.release(&attempt_id).await.map_err(after_work)?;
+                    .map_err(after_work);
+                if let Some(risk) = &self.inner.risk
+                    && let Err(release_err) = risk.release(&attempt_id).await.map_err(after_work)
+                {
+                    tracing::warn!(
+                        attempt_id = %attempt_id,
+                        error = %release_err,
+                        "Failed to release risk reservation after broker rejection"
+                    );
                 }
+                finish_res?;
                 return Err(error);
             }
         };
@@ -957,9 +968,7 @@ impl SchwabClient {
         symbol: &str,
         fields: &[QuoteField],
     ) -> Result<QuoteItem> {
-        if symbol.trim().is_empty() {
-            return Err(Error::InvalidParameter("symbol is required".into()));
-        }
+        validate_market_path_param("symbol", symbol)?;
         let mut params = Vec::new();
         if let Some(fields) = quote_fields_csv(fields) {
             params.push(("fields", fields));
@@ -1087,9 +1096,7 @@ impl SchwabClient {
 
     /// Get instrument details by CUSIP
     pub async fn get_instrument(&self, cusip: &str) -> Result<Instrument> {
-        if cusip.trim().is_empty() {
-            return Err(Error::InvalidParameter("cusip is required".into()));
-        }
+        validate_market_path_param("cusip", cusip)?;
         let encoded_cusip = urlencoding::encode(cusip);
         let response: InstrumentsResponse = self
             .request(
@@ -1351,9 +1358,28 @@ impl SchwabClient {
         account_hash: &str,
         params: &TransactionsParams,
     ) -> Result<Vec<Transaction>> {
+        self.get_transactions_op(Op::read("get_transactions"), account_hash, params)
+            .await
+    }
+
+    pub(crate) async fn get_transactions_for_recovery(
+        &self,
+        account_hash: &str,
+        params: &TransactionsParams,
+    ) -> Result<Vec<Transaction>> {
+        self.get_transactions_op(Op::recovery("reconcile_transfers"), account_hash, params)
+            .await
+    }
+
+    async fn get_transactions_op(
+        &self,
+        op: Op,
+        account_hash: &str,
+        params: &TransactionsParams,
+    ) -> Result<Vec<Transaction>> {
         params.validate()?;
         self.request_with_query(
-            Op::read("get_transactions"),
+            op,
             Method::GET,
             &account_path(account_hash, "/transactions")?,
             params,
@@ -1400,6 +1426,22 @@ fn quote_fields_csv(fields: &[QuoteField]) -> Option<String> {
             .collect::<Vec<_>>()
             .join(","),
     )
+}
+
+/// Reject path-segment traversal (`.`, `..`) and control characters in URL
+/// market-data identifiers while still preserving valid tickers (`$SPX`,
+/// `BRK/B`, OSI option symbols) that `urlencoding::encode` handles.
+fn validate_market_path_param(name: &str, value: &str) -> Result<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidParameter(format!("{name} is required")));
+    }
+    if trimmed == "." || trimmed == ".." || value.chars().any(char::is_control) {
+        return Err(Error::InvalidParameter(format!(
+            "{name} contains characters that are not valid in a market identifier"
+        )));
+    }
+    Ok(())
 }
 
 /// Reject values that cannot be a Schwab identifier before they reach a
@@ -1485,10 +1527,17 @@ impl SchwabClientBuilder {
     }
 
     pub fn build(self) -> Result<SchwabClient> {
-        let config = self
-            .config
-            .or_else(|| SchwabConfig::from_env().ok())
-            .ok_or_else(|| Error::Config("No configuration provided".to_string()))?;
+        let config = match self.config {
+            Some(config) => config,
+            None => {
+                let has_env_config =
+                    std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("SCHWAB_"));
+                if !has_env_config {
+                    return Err(Error::Config("No configuration provided".to_string()));
+                }
+                SchwabConfig::from_env()?
+            }
+        };
 
         SchwabClient::new(config)
     }
@@ -1552,6 +1601,25 @@ mod tests {
         assert!(order_path("hash", "").is_err());
         assert!(order_path("hash", "1/2").is_err());
         assert!(order_path("", "1").is_err());
+    }
+
+    #[test]
+    fn market_path_param_rejects_traversal_and_keeps_valid_symbols() {
+        for ok in [
+            "AAPL",
+            "$SPX",
+            "BRK/B",
+            "AAPL  240517P00190000",
+            "037833100",
+        ] {
+            assert!(validate_market_path_param("symbol", ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "   ", ".", "..", " .. ", "AAPL\n"] {
+            assert!(
+                validate_market_path_param("symbol", bad).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
