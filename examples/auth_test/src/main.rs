@@ -34,10 +34,11 @@ enum Commands {
         #[arg(long)]
         capture: bool,
     },
-    /// Exchange authorization code for tokens
+    /// Exchange authorization code for tokens (prompts on stdin when omitted)
     Exchange {
-        /// Authorization code from callback
-        code: String,
+        /// Authorization code from callback. Prefer omitting this and entering
+        /// it at the stdin prompt so it is not recorded in shell history or `ps`.
+        code: Option<String>,
     },
     /// Refresh the access token now, whether or not it is due
     Refresh,
@@ -112,11 +113,32 @@ async fn main() -> Result<()> {
                 println!("Authorization captured and tokens saved.");
             } else {
                 println!("\n{rule}\nPlease visit this URL to authorize:\n{auth_url}\n{rule}");
-                println!("\nAfter authorization, run:\n  {program} exchange <CODE>");
+                println!(
+                    "\nAfter authorization, run:\n  {program} exchange\nand paste the code when prompted."
+                );
             }
         }
 
         Commands::Exchange { code } => {
+            let code = match code {
+                Some(code) => {
+                    warn!(
+                        "passing the authorization code as a CLI argument exposes it to \
+                         shell history and process listings; prefer omitting it to enter via stdin"
+                    );
+                    code
+                }
+                None => {
+                    use std::io::{self, Write};
+                    print!("Enter authorization code: ");
+                    io::stdout().flush()?;
+                    let mut buf = String::new();
+                    io::stdin().read_line(&mut buf)?;
+                    let trimmed = buf.trim().to_owned();
+                    anyhow::ensure!(!trimmed.is_empty(), "authorization code must not be empty");
+                    trimmed
+                }
+            };
             let auth_manager = AuthManager::new(config.oauth)?;
             info!("Exchanging authorization code for tokens...");
             let tokens = auth_manager.exchange_code(code).await?;

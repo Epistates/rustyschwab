@@ -58,11 +58,12 @@ Every action asks for confirmation first, and every one is recorded in the audit
 | Key | |
 | --- | --- |
 | `a` / `x` | Approve or refuse the selected waiting order. An approval lasts 15 minutes; the agent's next submission of that exact order goes through (one already holding with `wait_ms` goes at once). A refusal is permanent for that order. |
+| `c` | Cancel the selected working order. |
 | `d` | Delegate an approval mode to the selected agent (below). |
 | `u` | End the agent's delegation: its policy's own mode again. |
 | `h` / `r` | Halt or resume all trading, on every server that shares this state. |
 | `K` | Kill: halt, then cancel every working order on every account shown. Asks for a reason, then for you to type `kill`. In live mode it logs in to Schwab to cancel; if it cannot, trading stays halted and it says so (use `rustyschwab-admin kill`). |
-| `Tab`, `1`-`4`, `↑↓` | Move between and within the tape, approvals, orders and agents. |
+| `Tab`, `1`-`4`, `↑↓`, `g` | Move between and within the tape, approvals, orders and agents (`g` jumps to the first row). |
 
 ## Delegation
 

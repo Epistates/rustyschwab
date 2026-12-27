@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -61,23 +62,52 @@ class NeedsAttention(Exception):
 
 
 def far_limit_price(reference: Decimal) -> Decimal:
-    """Half of ``reference``, rounded down to a price Schwab accepts: cents
-    at $1 and above, hundredths of a cent below, never under one cent."""
-    if reference <= 0:
-        raise ValueError("reference price must be positive")
+    """Half of ``reference``, rounded down to cents. Requires ``reference >= $2``
+    so the resulting passive limit price is always at least $1.00."""
+    if reference < Decimal("2"):
+        raise ValueError("reference price must be at least $2.00")
     half = reference / 2
-    step = Decimal("0.01") if half >= 1 else Decimal("0.0001")
-    return max(half.quantize(step, rounding=ROUND_DOWN), Decimal("0.01"))
+    return half.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
 
 
 def cents_up(value: Decimal) -> Decimal:
     return value.quantize(Decimal("0.01"), rounding=ROUND_UP)
 
 
-def redact(text: str, secrets: Sequence[str]) -> str:
-    """``text`` with every secret replaced by its last four characters."""
-    for secret in sorted((s for s in secrets if s), key=len, reverse=True):
-        text = text.replace(secret, "…" + secret[-4:])
+def redact(
+    text: str,
+    secrets: Sequence[str],
+    *,
+    display_accounts: Sequence[str] = (),
+) -> str:
+    """``text`` with credentials/hashes/tokens replaced by ``[redacted]``
+    (including URL-encoded forms). Display account numbers longer than four
+    characters keep only their last four characters; shorter values are fully
+    redacted."""
+    replacements: list[tuple[str, str]] = []
+    for secret in secrets:
+        if not secret:
+            continue
+        for variant in {
+            secret,
+            urllib.parse.quote(secret, safe=""),
+            urllib.parse.quote_plus(secret),
+        }:
+            if variant:
+                replacements.append((variant, "[redacted]"))
+    for account in display_accounts:
+        if not account:
+            continue
+        mask = f"…{account[-4:]}" if len(account) > 4 else "[redacted]"
+        for variant in {
+            account,
+            urllib.parse.quote(account, safe=""),
+            urllib.parse.quote_plus(account),
+        }:
+            if variant:
+                replacements.append((variant, mask))
+    for needle, mask in sorted(replacements, key=lambda pair: len(pair[0]), reverse=True):
+        text = text.replace(needle, mask)
     return text
 
 
@@ -173,6 +203,7 @@ class Track:
 @dataclass
 class Report:
     secrets: list[str]
+    display_accounts: list[str] = field(default_factory=list)
     python: Track = field(default_factory=Track)
     mcp: Track = field(default_factory=Track)
     facts: dict[str, Any] = field(default_factory=dict)
@@ -192,7 +223,7 @@ class Report:
             raise
         except Exception as error:  # recorded, then judged by `required`
             detail, ok = f"{type(error).__name__}: {error}", False
-        detail = redact(detail, self.secrets)
+        detail = redact(detail, self.secrets, display_accounts=self.display_accounts)
         path.steps.append(Step(name, ok, round(time.monotonic() - started, 3), detail, required))
         mark = "ok  " if ok else ("FAIL" if required else "warn")
         print(f"  [{mark}] {name}: {detail}")
@@ -462,10 +493,21 @@ class McpStdio:
         payload = result.get("structuredContent")
         if payload is None:
             texts = [c.get("text", "") for c in result.get("content", []) if c.get("type") == "text"]
-            payload = json.loads(texts[0]) if texts else None
+            first = texts[0] if texts else ""
+            if first:
+                try:
+                    payload = json.loads(first)
+                except json.JSONDecodeError:
+                    payload = {"raw": first}
+            else:
+                payload = None
         if result.get("isError"):
-            error = (payload or {}).get("error") or {}
-            raise McpError(json.dumps(error or payload), code=error.get("code") or "unknown")
+            error = payload.get("error") if isinstance(payload, dict) else None
+            error_obj = error if isinstance(error, dict) else {}
+            raise McpError(
+                json.dumps(error_obj or payload),
+                code=error_obj.get("code") or "unknown",
+            )
         return payload
 
 
@@ -507,7 +549,9 @@ async def mcp_path(binary: Path, plan: Plan, report: Report, workdir: Path) -> N
     final: str | None = None
     log = workdir / "rustyschwab-mcp.log"
     print(f"  server log: {log}")
-    async with McpStdio.spawn([str(binary)], env, log, cwd=ROOT) as mcp:
+    # Start in the temporary directory so the server does not reload a repo .env
+    # that could reintroduce stripped SCHWAB_MCP_PAPER_* settings.
+    async with McpStdio.spawn([str(binary)], env, log, cwd=workdir) as mcp:
 
         async def status() -> str | None:
             answer = data(await mcp.call("get_order_status", {"account_hash": plan.account_hash, "order_id": order_id}))
@@ -663,7 +707,15 @@ async def run(args: argparse.Namespace) -> int:
     from rustyschwab import Client
 
     symbol = args.symbol.upper()
-    report = Report(secrets=[os.environ.get("SCHWAB_APP_KEY", ""), os.environ.get("SCHWAB_APP_SECRET", "")])
+    report = Report(
+        secrets=[
+            os.environ.get("SCHWAB_APP_KEY", ""),
+            os.environ.get("SCHWAB_APP_SECRET", ""),
+            os.environ.get("SCHWAB_ACCESS_TOKEN", ""),
+            os.environ.get("SCHWAB_REFRESH_TOKEN", ""),
+            os.environ.get("SCHWAB_TOKEN_ENCRYPTION_KEY", ""),
+        ]
+    )
     report.facts = environment_facts() | {"symbol": symbol}
     exit_code = 0
     try:
@@ -675,7 +727,8 @@ async def run(args: argparse.Namespace) -> int:
                 print(f"--account {args.account} matches {len(matches)} accounts; run `accounts` to list them")
                 return 1
             account_hash = str(matches[0]["hashValue"])
-            report.secrets += [account_hash, str(matches[0]["accountNumber"])]
+            report.secrets.append(account_hash)
+            report.display_accounts.append(str(matches[0]["accountNumber"]))
 
             quote_entry = await client.quote(symbol)
             quote = quote_entry.get("quote", quote_entry)
@@ -719,7 +772,9 @@ async def run(args: argparse.Namespace) -> int:
                     print(f"  server log kept at {kept}")
     except NeedsAttention as error:
         exit_code = 2
-        report.facts["needs_attention"] = redact(str(error), report.secrets)
+        report.facts["needs_attention"] = redact(
+            str(error), report.secrets, display_accounts=report.display_accounts
+        )
         print(f"\n!!! {error}\n!!! Check the account in Schwab now.")
     report.facts["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     body = report.to_json()

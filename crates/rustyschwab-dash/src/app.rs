@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveTime, TimeZone, Utc, Weekday};
 use chrono_tz::America::New_York;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rust_decimal::Decimal;
@@ -59,22 +59,31 @@ impl Until {
             Until::MarketClose => "today's close (16:00 ET)",
         }
     }
-    pub fn at(self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    pub fn at(self, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>, String> {
         match self {
-            Until::Cancelled => None,
-            Until::OneHour => Some(now + Duration::hours(1)),
-            Until::FourHours => Some(now + Duration::hours(4)),
+            Until::Cancelled => Ok(None),
+            Until::OneHour => Ok(Some(now + Duration::hours(1))),
+            Until::FourHours => Ok(Some(now + Duration::hours(4))),
             Until::MarketClose => {
                 let local = now.with_timezone(&New_York);
-                let close = NaiveTime::from_hms_opt(16, 0, 0)?;
+                let close = NaiveTime::from_hms_opt(16, 0, 0)
+                    .ok_or_else(|| "Could not construct 16:00 ET close time".to_owned())?;
                 let mut day = local.date_naive();
                 if local.time() >= close {
-                    day = day.succ_opt()?;
+                    day = day
+                        .succ_opt()
+                        .ok_or_else(|| "Date overflow computing market close".to_owned())?;
+                }
+                while matches!(day.weekday(), Weekday::Sat | Weekday::Sun) {
+                    day = day
+                        .succ_opt()
+                        .ok_or_else(|| "Date overflow skipping weekend".to_owned())?;
                 }
                 New_York
                     .from_local_datetime(&day.and_time(close))
                     .single()
-                    .map(|at| at.with_timezone(&Utc))
+                    .map(|at| Some(at.with_timezone(&Utc)))
+                    .ok_or_else(|| "Could not resolve unique 16:00 ET market close time".to_owned())
             }
         }
     }
@@ -106,6 +115,8 @@ pub struct DelegateForm {
     pub until: Until,
     /// Which row the arrow keys change: 0 mode, 1 amount, 2 until.
     pub row: usize,
+    /// Inline validation error shown inside the modal without closing it.
+    pub error: Option<String>,
 }
 
 impl DelegateForm {
@@ -175,6 +186,12 @@ pub struct App {
     pub approval: usize,
     pub order: usize,
     pub agent: usize,
+    /// Stable IDs for the selected rows so live refreshes never shift focus
+    /// onto a different item.
+    tape_key: Option<(String, i64)>,
+    approval_key: Option<String>,
+    order_key: Option<(String, String)>,
+    agent_key: Option<String>,
     pub modal: Option<Modal>,
     pub status: Option<Status>,
     /// A command is running; further ones wait.
@@ -184,28 +201,100 @@ pub struct App {
 
 impl App {
     pub fn new(snapshot: Arc<Snapshot>) -> Self {
-        Self {
+        let mut app = Self {
             snapshot,
             focus: Pane::Tape,
             tape: 0,
             approval: 0,
             order: 0,
             agent: 0,
+            tape_key: None,
+            approval_key: None,
+            order_key: None,
+            agent_key: None,
             modal: None,
             status: None,
             busy: false,
             quit: false,
-        }
+        };
+        app.capture_keys();
+        app
     }
 
-    /// A new snapshot: keep selections inside the lists.
+    fn capture_keys(&mut self) {
+        self.tape_key = self
+            .snapshot
+            .activity
+            .iter()
+            .rev()
+            .nth(self.tape)
+            .map(|a| (a.principal.clone(), a.sequence));
+        self.approval_key = self
+            .snapshot
+            .approvals
+            .get(self.approval)
+            .map(|a| a.digest.clone());
+        self.order_key = self
+            .snapshot
+            .orders
+            .get(self.order)
+            .map(|o| (o.account.clone(), o.order_id.clone()));
+        self.agent_key = self
+            .snapshot
+            .principals
+            .get(self.agent)
+            .map(|p| p.name.clone());
+    }
+
+    /// A new snapshot: preserve selections by stable ID where possible.
     pub fn update(&mut self, snapshot: Arc<Snapshot>) {
         self.snapshot = snapshot;
-        let clamp = |at: &mut usize, len: usize| *at = (*at).min(len.saturating_sub(1));
-        clamp(&mut self.tape, self.snapshot.activity.len());
-        clamp(&mut self.approval, self.snapshot.approvals.len());
-        clamp(&mut self.order, self.snapshot.orders.len());
-        clamp(&mut self.agent, self.snapshot.principals.len());
+        self.tape = self
+            .tape_key
+            .as_ref()
+            .and_then(|key| {
+                self.snapshot
+                    .activity
+                    .iter()
+                    .rev()
+                    .position(|a| (&a.principal, a.sequence) == (&key.0, key.1))
+            })
+            .unwrap_or_else(|| {
+                self.tape
+                    .min(self.snapshot.activity.len().saturating_sub(1))
+            });
+        self.approval = self
+            .approval_key
+            .as_ref()
+            .and_then(|key| {
+                self.snapshot
+                    .approvals
+                    .iter()
+                    .position(|a| &a.digest == key)
+            })
+            .unwrap_or_else(|| {
+                self.approval
+                    .min(self.snapshot.approvals.len().saturating_sub(1))
+            });
+        self.order = self
+            .order_key
+            .as_ref()
+            .and_then(|key| {
+                self.snapshot
+                    .orders
+                    .iter()
+                    .position(|o| (&o.account, &o.order_id) == (&key.0, &key.1))
+            })
+            .unwrap_or_else(|| self.order.min(self.snapshot.orders.len().saturating_sub(1)));
+        self.agent = self
+            .agent_key
+            .as_ref()
+            .and_then(|key| self.snapshot.principals.iter().position(|p| &p.name == key))
+            .unwrap_or_else(|| {
+                self.agent
+                    .min(self.snapshot.principals.len().saturating_sub(1))
+            });
+        self.capture_keys();
     }
 
     pub fn finished(&mut self, outcome: Result<String, String>) {
@@ -233,7 +322,7 @@ impl App {
     }
 
     /// The agent the agent-scoped keys act on: the selected one in the
-    /// agents pane, the selected approval's or tape entry's elsewhere.
+    /// agents pane, the selected approval's, order's, or tape entry's elsewhere.
     fn agent_in_focus(&self) -> Option<String> {
         let s = &self.snapshot;
         match self.focus {
@@ -244,15 +333,21 @@ impl App {
                 .rev()
                 .nth(self.tape)
                 .map(|a| a.principal.clone()),
-            _ => s.principals.get(self.agent).map(|p| p.name.clone()),
+            Pane::Orders => s.orders.get(self.order).and_then(|o| o.principal.clone()),
+            Pane::Agents => s.principals.get(self.agent).map(|p| p.name.clone()),
         }
-        .or_else(|| s.principals.first().map(|p| p.name.clone()))
     }
 
     /// Handle a key; a confirmed action comes back as a command to run.
     pub fn on_key(&mut self, key: KeyEvent) -> Option<Command> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.quit = true;
+            return None;
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
             return None;
         }
         if let Some(modal) = self.modal.take() {
@@ -294,6 +389,7 @@ impl App {
                         amount,
                         until: Until::Cancelled,
                         row: 0,
+                        error: None,
                     }));
                 }
                 None => self.fail("No agent to delegate to"),
@@ -462,16 +558,19 @@ impl App {
             Modal::Delegate(mut form) => {
                 match key.code {
                     KeyCode::Esc => return None,
-                    KeyCode::Enter => match form.mode() {
-                        Ok(mode) => {
+                    KeyCode::Enter => match form.mode().and_then(|mode| {
+                        let until = form.until.at(Utc::now())?;
+                        Ok((mode, until))
+                    }) {
+                        Ok((mode, until)) => {
                             return Some(Command::Delegate {
                                 principal: form.principal,
                                 mode,
-                                until: form.until.at(Utc::now()),
+                                until,
                             });
                         }
                         Err(e) => {
-                            self.fail(e);
+                            form.error = Some(e);
                         }
                     },
                     KeyCode::Up => form.row = form.row.saturating_sub(1),
@@ -479,21 +578,38 @@ impl App {
                     KeyCode::Left | KeyCode::Right => {
                         let back = key.code == KeyCode::Left;
                         match form.row {
-                            0 => form.mode = cycle(&ModeChoice::ALL, form.mode, back),
-                            2 => form.until = cycle(&Until::ALL, form.until, back),
+                            0 => {
+                                form.mode = cycle(&ModeChoice::ALL, form.mode, back);
+                                form.error = None;
+                            }
+                            2 => {
+                                form.until = cycle(&Until::ALL, form.until, back);
+                                form.error = None;
+                            }
                             _ => {}
                         }
                     }
-                    KeyCode::Char('s') if form.row == 0 => form.mode = ModeChoice::Supervised,
-                    KeyCode::Char('t') if form.row == 0 => form.mode = ModeChoice::Threshold,
-                    KeyCode::Char('a') if form.row == 0 => form.mode = ModeChoice::Autonomous,
+                    KeyCode::Char('s') if form.row == 0 => {
+                        form.mode = ModeChoice::Supervised;
+                        form.error = None;
+                    }
+                    KeyCode::Char('t') if form.row == 0 => {
+                        form.mode = ModeChoice::Threshold;
+                        form.error = None;
+                    }
+                    KeyCode::Char('a') if form.row == 0 => {
+                        form.mode = ModeChoice::Autonomous;
+                        form.error = None;
+                    }
                     KeyCode::Char(c) if form.row == 1 && (c.is_ascii_digit() || c == '.') => {
                         if form.amount.len() < 12 {
                             form.amount.push(c);
+                            form.error = None;
                         }
                     }
                     KeyCode::Backspace if form.row == 1 => {
                         form.amount.pop();
+                        form.error = None;
                     }
                     _ => {}
                 }
@@ -517,6 +633,7 @@ impl App {
             Pane::Agents => &mut self.agent,
         };
         *at = at.saturating_add_signed(by).min(len.saturating_sub(1));
+        self.capture_keys();
     }
 
     fn select_first(&mut self) {
@@ -526,6 +643,7 @@ impl App {
             Pane::Orders => self.order = 0,
             Pane::Agents => self.agent = 0,
         }
+        self.capture_keys();
     }
 }
 
@@ -658,6 +776,7 @@ mod tests {
         let close = Until::MarketClose
             .at(morning)
             .unwrap()
+            .unwrap()
             .with_timezone(&New_York);
         assert_eq!(
             close.format("%Y-%m-%d %H:%M").to_string(),
@@ -667,10 +786,172 @@ mod tests {
         let close = Until::MarketClose
             .at(evening)
             .unwrap()
+            .unwrap()
             .with_timezone(&New_York);
         assert_eq!(
             close.format("%Y-%m-%d %H:%M").to_string(),
             "2026-10-21 16:00"
         );
+        // Friday after close skips Saturday and Sunday to Monday 16:00 ET.
+        let friday_evening = New_York
+            .with_ymd_and_hms(2026, 10, 23, 17, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        let close = Until::MarketClose
+            .at(friday_evening)
+            .unwrap()
+            .unwrap()
+            .with_timezone(&New_York);
+        assert_eq!(
+            close.format("%Y-%m-%d %H:%M").to_string(),
+            "2026-10-26 16:00"
+        );
+        // Saturday morning also advances to Monday 16:00 ET.
+        let saturday = New_York
+            .with_ymd_and_hms(2026, 10, 24, 9, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        let close = Until::MarketClose
+            .at(saturday)
+            .unwrap()
+            .unwrap()
+            .with_timezone(&New_York);
+        assert_eq!(
+            close.format("%Y-%m-%d %H:%M").to_string(),
+            "2026-10-26 16:00"
+        );
+    }
+
+    #[test]
+    fn selection_tracks_stable_ids_across_updates() {
+        let mut first = Snapshot::empty("paper", "ops");
+        first.approvals.push(ApprovalView {
+            principal: "desk".into(),
+            digest: "a".repeat(64),
+            tool: "place_order".into(),
+            description: "BUY 1 AAA".into(),
+            rationale: None,
+            first_seen: Utc::now(),
+            seen: 1,
+        });
+        first.approvals.push(ApprovalView {
+            principal: "desk".into(),
+            digest: "b".repeat(64),
+            tool: "place_order".into(),
+            description: "BUY 1 BBB".into(),
+            rationale: None,
+            first_seen: Utc::now(),
+            seen: 1,
+        });
+        let mut app = App::new(Arc::new(first));
+        app.focus = Pane::Approvals;
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.approval, 1);
+
+        // Insert a new approval at index 0; selection must follow "bbb...".
+        let mut next = (*app.snapshot).clone();
+        next.approvals.insert(
+            0,
+            ApprovalView {
+                principal: "desk".into(),
+                digest: "c".repeat(64),
+                tool: "place_order".into(),
+                description: "BUY 1 CCC".into(),
+                rationale: None,
+                first_seen: Utc::now(),
+                seen: 1,
+            },
+        );
+        app.update(Arc::new(next));
+        assert_eq!(app.approval, 2);
+        assert_eq!(app.snapshot.approvals[app.approval].digest, "b".repeat(64));
+    }
+
+    #[test]
+    fn delegate_modal_stays_open_with_error_on_invalid_threshold() {
+        let mut snapshot = (*waiting()).clone();
+        snapshot
+            .principals
+            .push(rustyschwab_console::snapshot::PrincipalView {
+                name: "desk".into(),
+                approval: Mode::Supervised,
+                delegation: None,
+                ceiling: Mode::Autonomous,
+                dead_man: None,
+                budget: Default::default(),
+                pending_submissions: 0,
+                last_call: None,
+                active: true,
+            });
+        let mut app = App::new(Arc::new(snapshot));
+        app.focus = Pane::Agents;
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('t'));
+        assert!(press(&mut app, KeyCode::Enter).is_none());
+        let Some(Modal::Delegate(form)) = &app.modal else {
+            panic!("delegate modal should stay open on validation error");
+        };
+        assert!(form.error.is_some());
+    }
+
+    #[test]
+    fn modifier_keys_are_ignored_except_ctrl_c() {
+        let mut app = App::new(waiting());
+        assert!(
+            app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT))
+                .is_none()
+        );
+        assert!(!app.quit);
+        assert!(
+            app.on_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL))
+                .is_none()
+        );
+        assert!(app.modal.is_none());
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn agent_in_focus_uses_selected_order_principal() {
+        let mut snapshot = Snapshot::empty("paper", "ops");
+        snapshot
+            .orders
+            .push(rustyschwab_console::snapshot::OrderView {
+                account: "ACC".into(),
+                order_id: "100".into(),
+                principal: Some("alpha".into()),
+                working: true,
+                status: "WORKING".into(),
+                legs: "BUY 1 SPY".into(),
+                leg_symbols: vec!["SPY".into()],
+                order_type: "LIMIT".into(),
+                price: Some(500.0),
+                stop_price: None,
+                quantity: Some(1.0),
+                filled: Some(0.0),
+                entered: None,
+            });
+        snapshot
+            .orders
+            .push(rustyschwab_console::snapshot::OrderView {
+                account: "ACC".into(),
+                order_id: "101".into(),
+                principal: None,
+                working: true,
+                status: "WORKING".into(),
+                legs: "BUY 1 QQQ".into(),
+                leg_symbols: vec!["QQQ".into()],
+                order_type: "LIMIT".into(),
+                price: Some(400.0),
+                stop_price: None,
+                quantity: Some(1.0),
+                filled: Some(0.0),
+                entered: None,
+            });
+        let mut app = App::new(Arc::new(snapshot));
+        app.focus = Pane::Orders;
+        assert_eq!(app.agent_in_focus().as_deref(), Some("alpha"));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.agent_in_focus(), None);
     }
 }

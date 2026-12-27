@@ -164,6 +164,7 @@ async fn main() -> Result<()> {
                 })
                 .await;
             }
+            stream_client.disconnect().await;
         }
         Err(e) => error!("Failed to connect stream: {}", e),
     }

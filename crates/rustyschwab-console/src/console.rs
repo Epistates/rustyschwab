@@ -84,13 +84,14 @@ struct Followed {
 }
 
 impl Followed {
-    fn journal(&mut self) -> Option<&OrderJournal> {
-        if self.journal.is_none()
-            && StateDatabase::new(self.journal_path.clone())
+    async fn journal(&mut self) -> Option<&OrderJournal> {
+        if self.journal.is_none() {
+            let db_path = StateDatabase::new(self.journal_path.clone())
                 .path()
-                .exists()
-        {
-            self.journal = Some(OrderJournal::new(self.journal_path.clone()));
+                .to_path_buf();
+            if tokio::fs::try_exists(db_path).await.unwrap_or(false) {
+                self.journal = Some(OrderJournal::new(self.journal_path.clone()));
+            }
         }
         self.journal.as_ref()
     }
@@ -99,6 +100,127 @@ impl Followed {
         self.journal
             .get_or_insert_with(|| OrderJournal::new(self.journal_path.clone()))
     }
+}
+
+/// Whether `digest` is a lowercase 64-character ASCII hex SHA-256 string.
+fn is_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether the command should jump ahead of queued commands and refreshes.
+fn is_urgent(command: &Command) -> bool {
+    matches!(command, Command::Halt { .. } | Command::Kill { .. })
+}
+
+/// Log the live client in, once; a failure is retried after a minute.
+async fn ensure_login_shared(
+    backend: &Backend,
+    live_login: &tokio::sync::Mutex<Result<bool, Instant>>,
+) -> bool {
+    let Backend::Live(client) = backend else {
+        return true;
+    };
+    let mut state = live_login.lock().await;
+    match *state {
+        Ok(true) => true,
+        Err(at) if at.elapsed() < std::time::Duration::from_secs(60) => false,
+        _ => match client.init().await {
+            Ok(()) => {
+                *state = Ok(true);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "the console could not log in to Schwab");
+                *state = Err(Instant::now());
+                false
+            }
+        },
+    }
+}
+
+async fn fetch_quotes(
+    backend: &Backend,
+    live_login: &tokio::sync::Mutex<Result<bool, Instant>>,
+    live_quotes: bool,
+    symbols: Vec<String>,
+) -> Result<Vec<QuoteView>, String> {
+    if symbols.is_empty() {
+        return Ok(Vec::new());
+    }
+    if matches!(backend, Backend::Live(_))
+        && (!live_quotes || !ensure_login_shared(backend, live_login).await)
+    {
+        return Ok(Vec::new());
+    }
+    let refs: Vec<&str> = symbols.iter().map(String::as_str).collect();
+    let quotes = backend
+        .quotes(&refs, &[], None)
+        .await
+        .map_err(|e| format!("quotes: {}", e.message))?;
+    let quotes = serde_json::to_value(quotes).map_err(|e| e.to_string())?;
+    Ok(refs
+        .iter()
+        .filter_map(|symbol| crate::read::quote(symbol, &quotes))
+        .collect())
+}
+
+async fn cancel_working_orders_all(
+    backend: &Backend,
+    live_login: &tokio::sync::Mutex<Result<bool, Instant>>,
+    accounts: Vec<String>,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        ensure_login_shared(backend, live_login).await,
+        "Trading is halted, but the console could not log in to Schwab to cancel \
+         orders; run `rustyschwab-admin kill`"
+    );
+    let (mut cancelled, mut failed) = (0, 0);
+    for account in &accounts {
+        match backend.trading().cancel_working_orders(account).await {
+            Ok(outcomes) => {
+                for (_, outcome) in outcomes {
+                    if outcome.is_ok() {
+                        cancelled += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                tracing::warn!(account, error = %e, "kill could not list working orders");
+            }
+        }
+    }
+    Ok(format!(
+        "Halted; {cancelled} orders cancelled{}",
+        if failed > 0 {
+            format!(", {failed} failed (see the log)")
+        } else {
+            String::new()
+        }
+    ))
+}
+
+async fn cancel_single_order(
+    backend: &Backend,
+    live_login: &tokio::sync::Mutex<Result<bool, Instant>>,
+    account: &str,
+    order_id: &str,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        ensure_login_shared(backend, live_login).await,
+        "The console could not log in to Schwab to cancel the order"
+    );
+    backend.trading().cancel_order(account, order_id).await?;
+    Ok(format!("Canceled order {order_id}"))
+}
+
+async fn read_config_async(path: PathBuf) -> anyhow::Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || rustyschwab_mcp::read_config(&path)).await?
 }
 
 /// The console: what a frontend reads from and commands through.
@@ -114,7 +236,8 @@ pub struct Console {
     quoted_at: Option<Instant>,
     /// Whether the live client has logged in (for quotes and kill); the
     /// time of the last failed attempt, so it is not retried every tick.
-    live_login: Result<bool, Instant>,
+    live_login: Arc<tokio::sync::Mutex<Result<bool, Instant>>>,
+    quote_warning: Option<String>,
 }
 
 impl std::fmt::Debug for Console {
@@ -140,8 +263,8 @@ impl Console {
     pub async fn open(config: ConsoleConfig) -> anyhow::Result<Self> {
         let (backend, state) = match &config.paper {
             Some(files) => {
-                let paper: rustyschwab::paper::PaperConfig =
-                    serde_json::from_slice(&rustyschwab_mcp::read_config(&files.config)?)?;
+                let bytes = read_config_async(files.config.clone()).await?;
+                let paper: rustyschwab::paper::PaperConfig = serde_json::from_slice(&bytes)?;
                 let broker = Arc::new(PaperBroker::open(files.state.clone(), paper).await?);
                 let state = broker.order_journal().database().clone();
                 (
@@ -159,7 +282,10 @@ impl Console {
             }
         };
         let policies: Vec<PrincipalPolicy> = match &config.policy_file {
-            Some(path) => serde_json::from_slice(&rustyschwab_mcp::read_config(path)?)?,
+            Some(path) => {
+                let bytes = read_config_async(path.clone()).await?;
+                serde_json::from_slice(&bytes)?
+            }
             None => Vec::new(),
         };
         let mut followed = Vec::new();
@@ -187,7 +313,8 @@ impl Console {
             activity: VecDeque::new(),
             quotes: Vec::new(),
             quoted_at: None,
-            live_login: Ok(false),
+            live_login: Arc::new(tokio::sync::Mutex::new(Ok(false))),
+            quote_warning: None,
         })
     }
 
@@ -200,8 +327,22 @@ impl Console {
         &self.config.operator
     }
 
-    /// Read everything again.
+    /// Read everything again, including quotes.
     pub async fn refresh(&mut self) -> Snapshot {
+        let mut snapshot = self.refresh_local().await;
+        if let Err(e) = self.refresh_quotes(&snapshot).await {
+            self.quote_warning = Some(e.clone());
+            snapshot.warnings.push(e);
+        } else {
+            self.quote_warning = None;
+        }
+        snapshot.quotes = self.quotes.clone();
+        snapshot
+    }
+
+    /// Read local state (SQLite journals and heartbeat metadata) without
+    /// touching live HTTP.
+    async fn refresh_local(&mut self) -> Snapshot {
         let now = Utc::now();
         let mut snapshot = Snapshot::empty(self.mode(), &self.config.operator);
         snapshot.at = now;
@@ -232,8 +373,8 @@ impl Console {
         for hash in &accounts {
             self.account(hash, now, &placed, &mut snapshot).await;
         }
-        if let Err(e) = self.refresh_quotes(&snapshot).await {
-            snapshot.warnings.push(e);
+        if let Some(warning) = &self.quote_warning {
+            snapshot.warnings.push(warning.clone());
         }
         snapshot.quotes = self.quotes.clone();
         snapshot
@@ -266,7 +407,7 @@ impl Console {
             last_call: None,
             active: false,
         };
-        let Some(journal) = followed.journal().cloned() else {
+        let Some(journal) = followed.journal().await.cloned() else {
             return view;
         };
         view.active = true;
@@ -281,7 +422,8 @@ impl Console {
             Err(e) => warn("delegation", &e),
         }
         let heartbeat = rustyschwab_mcp::dead_man::heartbeat_path(&journal);
-        let heard = std::fs::metadata(&heartbeat)
+        let heard = tokio::fs::metadata(&heartbeat)
+            .await
             .and_then(|m| m.modified())
             .ok()
             .map(DateTime::<Utc>::from);
@@ -315,15 +457,52 @@ impl Console {
                 }
                 Err(e) => warn("activity", &e),
             },
-            Entry::Occupied(mut slot) => match journal.activity_page(*slot.get(), 500).await {
-                Ok(page) => {
-                    for entry in page {
-                        *slot.get_mut() = entry.sequence;
-                        fresh.push(activity(&name, entry));
+            Entry::Occupied(mut slot) => {
+                let cursor = *slot.get();
+                match journal.activity_page(cursor, 500).await {
+                    Ok(page) if page.is_empty() && cursor > 0 => {
+                        // Detect a truncated or recreated journal whose highest
+                        // sequence is now below our saved cursor.
+                        match journal.recent_activity(ACTIVITY_SHOWN as u32).await {
+                            Ok(recent) => {
+                                let head_seq = recent.last().map_or(0, |e| e.sequence);
+                                if head_seq < cursor {
+                                    slot.insert(head_seq);
+                                    self.activity.retain(|a| a.principal != name);
+                                    fresh.retain(|a| a.principal != name);
+                                    fresh.extend(
+                                        recent.into_iter().map(|entry| activity(&name, entry)),
+                                    );
+                                }
+                            }
+                            Err(e) => warn("activity", &e),
+                        }
                     }
+                    Ok(page) => {
+                        let regressed = page.iter().any(|e| e.sequence <= cursor);
+                        if regressed {
+                            self.activity.retain(|a| a.principal != name);
+                            fresh.retain(|a| a.principal != name);
+                            match journal.recent_activity(ACTIVITY_SHOWN as u32).await {
+                                Ok(recent) => {
+                                    let tail = recent.last().map_or(0, |e| e.sequence);
+                                    slot.insert(tail);
+                                    fresh.extend(
+                                        recent.into_iter().map(|entry| activity(&name, entry)),
+                                    );
+                                }
+                                Err(e) => warn("activity", &e),
+                            }
+                        } else {
+                            for entry in page {
+                                *slot.get_mut() = entry.sequence;
+                                fresh.push(activity(&name, entry));
+                            }
+                        }
+                    }
+                    Err(e) => warn("activity", &e),
                 }
-                Err(e) => warn("activity", &e),
-            },
+            }
         }
         let since = now_ms - 24 * 3_600_000;
         match journal.intents(None, since, 200).await {
@@ -500,6 +679,17 @@ impl Console {
         }
     }
 
+    fn quote_symbols(&self, snapshot: &Snapshot) -> Vec<String> {
+        let mut symbols: BTreeSet<String> = self.config.watchlist.iter().cloned().collect();
+        for account in &snapshot.accounts {
+            symbols.extend(account.positions.iter().map(|p| p.symbol.clone()));
+        }
+        for order in snapshot.orders.iter().filter(|o| o.working) {
+            symbols.extend(order.leg_symbols.iter().cloned());
+        }
+        symbols.into_iter().take(MAX_QUOTED).collect()
+    }
+
     async fn refresh_quotes(&mut self, snapshot: &Snapshot) -> Result<(), String> {
         if self
             .quoted_at
@@ -508,60 +698,15 @@ impl Console {
             return Ok(());
         }
         self.quoted_at = Some(Instant::now());
-        let mut symbols: BTreeSet<String> = self.config.watchlist.iter().cloned().collect();
-        for account in &snapshot.accounts {
-            symbols.extend(account.positions.iter().map(|p| p.symbol.clone()));
-        }
-        for order in snapshot.orders.iter().filter(|o| o.working) {
-            symbols.extend(order.leg_symbols.iter().cloned());
-        }
-        if symbols.is_empty() {
-            self.quotes.clear();
-            return Ok(());
-        }
-        if matches!(self.backend, Backend::Live(_))
-            && (!self.config.live_quotes || !self.ensure_login().await)
-        {
-            return Ok(());
-        }
-        let symbols: Vec<&str> = symbols
-            .iter()
-            .map(String::as_str)
-            .take(MAX_QUOTED)
-            .collect();
-        let quotes = self
-            .backend
-            .quotes(&symbols, &[], None)
-            .await
-            .map_err(|e| format!("quotes: {}", e.message))?;
-        let quotes = serde_json::to_value(quotes).map_err(|e| e.to_string())?;
-        self.quotes = symbols
-            .iter()
-            .filter_map(|symbol| crate::read::quote(symbol, &quotes))
-            .collect();
+        let symbols = self.quote_symbols(snapshot);
+        self.quotes = fetch_quotes(
+            &self.backend,
+            &self.live_login,
+            self.config.live_quotes,
+            symbols,
+        )
+        .await?;
         Ok(())
-    }
-
-    /// Log the live client in, once; a failure is retried after a minute.
-    async fn ensure_login(&mut self) -> bool {
-        let Backend::Live(client) = &self.backend else {
-            return true;
-        };
-        match self.live_login {
-            Ok(true) => true,
-            Err(at) if at.elapsed() < std::time::Duration::from_secs(60) => false,
-            _ => match client.init().await {
-                Ok(()) => {
-                    self.live_login = Ok(true);
-                    true
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "the console could not log in to Schwab");
-                    self.live_login = Err(Instant::now());
-                    false
-                }
-            },
-        }
     }
 
     fn followed(&mut self, principal: &str) -> anyhow::Result<&mut Followed> {
@@ -602,13 +747,24 @@ impl Console {
                 ))
             }
             Command::Deny { principal, digest } => {
+                anyhow::ensure!(
+                    is_sha256_hex(&digest),
+                    "Digest must be 64 lowercase hex characters"
+                );
                 let journal = self.followed(&principal)?.journal_for_command().clone();
+                let intent = journal
+                    .intents(Some(&digest), 0, 1)
+                    .await?
+                    .pop()
+                    .ok_or_else(|| anyhow::anyhow!("{principal} has not asked for {digest}"))?;
+                anyhow::ensure!(
+                    intent.principal == principal,
+                    "That order was asked for by {}, not {principal}",
+                    intent.principal
+                );
                 journal.revoke_approval(&digest, &operator).await?;
-                Ok(format!(
-                    "Refused {}'s order {}",
-                    principal,
-                    &digest[..digest.len().min(12)]
-                ))
+                let short: String = digest.chars().take(12).collect();
+                Ok(format!("Refused {principal}'s order {short}"))
             }
             Command::Delegate {
                 principal,
@@ -666,82 +822,152 @@ impl Console {
                     .trading()
                     .halt_submissions(&reason, &operator)
                     .await?;
-                anyhow::ensure!(
-                    self.ensure_login().await,
-                    "Trading is halted, but the console could not log in to Schwab to cancel \
-                     orders; run `rustyschwab-admin kill`"
-                );
                 let mut warnings = Vec::new();
                 let accounts = self.accounts(&mut warnings).await;
-                let (mut cancelled, mut failed) = (0, 0);
-                for account in &accounts {
-                    match self.backend.trading().cancel_working_orders(account).await {
-                        Ok(outcomes) => {
-                            for (_, outcome) in outcomes {
-                                if outcome.is_ok() {
-                                    cancelled += 1;
-                                } else {
-                                    failed += 1;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            failed += 1;
-                            tracing::warn!(account, error = %e, "kill could not list working orders");
-                        }
-                    }
-                }
-                Ok(format!(
-                    "Halted; {cancelled} orders cancelled{}",
-                    if failed > 0 {
-                        format!(", {failed} failed (see the log)")
-                    } else {
-                        String::new()
-                    }
-                ))
+                cancel_working_orders_all(&self.backend, &self.live_login, accounts).await
             }
             Command::CancelOrder { account, order_id } => {
-                anyhow::ensure!(
-                    self.ensure_login().await,
-                    "The console could not log in to Schwab to cancel the order"
-                );
-                self.backend
-                    .trading()
-                    .cancel_order(&account, &order_id)
-                    .await?;
-                Ok(format!("Canceled order {order_id}"))
+                cancel_single_order(&self.backend, &self.live_login, &account, &order_id).await
             }
         }
     }
 
-    /// Run the console on its own task: it refreshes every
-    /// `config.refresh`, and at once after a command.
+    /// Run the console on its own task: it refreshes local state every
+    /// `config.refresh`, and at once after a command. Slow live HTTP calls
+    /// (quotes, order cancellations, login) run on separate tasks so urgent
+    /// `Halt` / `Kill` commands never wait on Schwab REST.
     pub fn spawn(mut self) -> Handle {
         let (snapshots, receiver) = watch::channel(Arc::new(Snapshot::empty(
             self.mode(),
             &self.config.operator,
         )));
+        let (urgent, mut urgent_requests) = mpsc::channel::<Request>(16);
         let (commands, mut requests) = mpsc::channel::<Request>(16);
+        let (quote_tx, mut quote_rx) = mpsc::channel::<Result<Vec<QuoteView>, String>>(4);
         let period = self.config.refresh;
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut quote_in_flight = false;
             loop {
+                let mut publish = true;
                 tokio::select! {
-                    _ = tick.tick() => {}
+                    biased;
+                    request = urgent_requests.recv() => {
+                        let Some(Request { command, reply }) = request else { return };
+                        match command {
+                            Command::Kill { reason } => {
+                                if reason.trim().is_empty() {
+                                    let _ = reply.send(Err("A kill needs a reason".into()));
+                                } else {
+                                    let operator = self.config.operator.clone();
+                                    match self.backend.trading().halt_submissions(&reason, &operator).await {
+                                        Ok(_) => {
+                                            let mut warnings = Vec::new();
+                                            let accounts = self.accounts(&mut warnings).await;
+                                            let backend = self.backend.clone();
+                                            let live_login = Arc::clone(&self.live_login);
+                                            tokio::spawn(async move {
+                                                let outcome = cancel_working_orders_all(
+                                                    &backend,
+                                                    &live_login,
+                                                    accounts,
+                                                )
+                                                .await
+                                                .map_err(|e| format!("{e:#}"));
+                                                let _ = reply.send(outcome);
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = reply.send(Err(format!("{e:#}")));
+                                        }
+                                    }
+                                }
+                            }
+                            other => {
+                                let outcome = self.execute(other).await.map_err(|e| format!("{e:#}"));
+                                let _ = reply.send(outcome);
+                            }
+                        }
+                    }
                     request = requests.recv() => {
                         let Some(Request { command, reply }) = request else { return };
-                        let outcome = self.execute(command).await.map_err(|e| format!("{e:#}"));
-                        let _ = reply.send(outcome);
+                        match command {
+                            Command::CancelOrder { account, order_id } => {
+                                let backend = self.backend.clone();
+                                let live_login = Arc::clone(&self.live_login);
+                                tokio::spawn(async move {
+                                    let outcome = cancel_single_order(
+                                        &backend,
+                                        &live_login,
+                                        &account,
+                                        &order_id,
+                                    )
+                                    .await
+                                    .map_err(|e| format!("{e:#}"));
+                                    let _ = reply.send(outcome);
+                                });
+                                publish = false;
+                            }
+                            other => {
+                                let outcome = self.execute(other).await.map_err(|e| format!("{e:#}"));
+                                let _ = reply.send(outcome);
+                            }
+                        }
+                    }
+                    Some(result) = quote_rx.recv() => {
+                        quote_in_flight = false;
+                        match result {
+                            Ok(quotes) => {
+                                self.quotes = quotes;
+                                self.quote_warning = None;
+                            }
+                            Err(err) => {
+                                self.quote_warning = Some(err);
+                            }
+                        }
+                    }
+                    _ = tick.tick() => {}
+                }
+                if !publish {
+                    continue;
+                }
+                let snapshot = self.refresh_local().await;
+                if !quote_in_flight
+                    && self
+                        .quoted_at
+                        .is_none_or(|at| at.elapsed() >= self.config.quote_refresh)
+                {
+                    self.quoted_at = Some(Instant::now());
+                    let symbols = self.quote_symbols(&snapshot);
+                    if symbols.is_empty()
+                        || (matches!(self.backend, Backend::Live(_)) && !self.config.live_quotes)
+                    {
+                        self.quotes.clear();
+                        self.quote_warning = None;
+                    } else {
+                        quote_in_flight = true;
+                        let backend = self.backend.clone();
+                        let live_login = Arc::clone(&self.live_login);
+                        let live_quotes = self.config.live_quotes;
+                        let tx = quote_tx.clone();
+                        tokio::spawn(async move {
+                            let res =
+                                fetch_quotes(&backend, &live_login, live_quotes, symbols).await;
+                            let _ = tx.send(res).await;
+                        });
                     }
                 }
-                let snapshot = Arc::new(self.refresh().await);
-                if snapshots.send(snapshot).is_err() {
+                if snapshots.send(Arc::new(snapshot)).is_err() {
                     return;
                 }
             }
         });
-        Handle { receiver, commands }
+        Handle {
+            receiver,
+            urgent,
+            commands,
+        }
     }
 }
 
@@ -822,6 +1048,7 @@ struct Request {
 #[derive(Clone)]
 pub struct Handle {
     receiver: watch::Receiver<Arc<Snapshot>>,
+    urgent: mpsc::Sender<Request>,
     commands: mpsc::Sender<Request>,
 }
 
@@ -843,12 +1070,215 @@ impl Handle {
     /// Carry out `command`: what was done, or why not.
     pub async fn execute(&self, command: Command) -> Result<String, String> {
         let (reply, answer) = oneshot::channel();
-        self.commands
+        let channel = if is_urgent(&command) {
+            &self.urgent
+        } else {
+            &self.commands
+        };
+        channel
             .send(Request { command, reply })
             .await
             .map_err(|_| "The console has stopped".to_owned())?;
         answer
             .await
             .map_err(|_| "The console has stopped".to_owned())?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn test_console(dir: &std::path::Path) -> (Console, PrincipalPolicy) {
+        let paper_cfg = dir.join("paper.json");
+        let policy_file = dir.join("policies.json");
+        let policy: PrincipalPolicy = serde_json::from_value(serde_json::json!({
+            "name": "desk",
+            "token_sha256": "0".repeat(64),
+            "tools": ["get_quote", "place_order", "cancel_order"],
+            "accounts": [],
+            "max_quantity": "10",
+            "max_notional": "1000",
+            "price_collar_bps": 500,
+        }))
+        .unwrap();
+        let paper = serde_json::json!({
+            "model_version": "equity-bbo-v2",
+            "clock": "replay",
+            "accounts": {
+                "paper-demo": {
+                    "initial_cash": "100000",
+                    "limits": {
+                        "max_open_quantity": "1000",
+                        "max_open_notional": "50000",
+                        "max_position_quantity": "2000",
+                        "max_snapshot_age_ms": 5000
+                    }
+                }
+            },
+            "execution_latency_ms": 25,
+            "cancel_latency_ms": 50,
+            "quote_max_age_ms": 5000,
+            "slippage_bps": "1",
+            "market_collar_bps": "100",
+            "fee_per_share": "0.005",
+            "max_working_orders": 1000
+        });
+        std::fs::write(&paper_cfg, serde_json::to_vec(&paper).unwrap()).unwrap();
+        std::fs::write(&policy_file, serde_json::to_vec(&vec![&policy]).unwrap()).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let config = ConsoleConfig {
+            paper: Some(crate::config::PaperFiles {
+                config: paper_cfg,
+                state: state_dir.join("paper.sqlite3"),
+            }),
+            policy_file: Some(policy_file),
+            operator: "ops".into(),
+            watchlist: Vec::new(),
+            refresh: std::time::Duration::from_millis(200),
+            quote_refresh: std::time::Duration::from_secs(60),
+            live_quotes: false,
+        };
+        let console = Console::open(config).await.unwrap();
+        (console, policy)
+    }
+
+    #[tokio::test]
+    async fn deny_validates_digest_and_principal_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut console, _) = test_console(dir.path()).await;
+
+        // Invalid digests (non-hex, uppercase, short, multibyte UTF-8) are rejected.
+        for bad in ["abc", &"A".repeat(64), &"g".repeat(64), &"é".repeat(32)] {
+            let err = console
+                .execute(Command::Deny {
+                    principal: "desk".into(),
+                    digest: bad.into(),
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("64 lowercase hex"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+
+        // Valid format but missing intent is rejected.
+        let missing = "a".repeat(64);
+        let err = console
+            .execute(Command::Deny {
+                principal: "desk".into(),
+                digest: missing,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("has not asked"), "{err}");
+
+        // Intent belonging to another principal is rejected.
+        let digest = "b".repeat(64);
+        let journal = console
+            .followed("desk")
+            .unwrap()
+            .journal_for_command()
+            .clone();
+        journal
+            .record_intent(
+                "other",
+                &digest,
+                "place_order",
+                &serde_json::json!({"rationale": "test"}),
+            )
+            .await
+            .unwrap();
+        let err = console
+            .execute(Command::Deny {
+                principal: "desk".into(),
+                digest: digest.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not desk"), "{err}");
+
+        // Matching principal succeeds.
+        let own_digest = "c".repeat(64);
+        journal
+            .record_intent(
+                "desk",
+                &own_digest,
+                "place_order",
+                &serde_json::json!({"rationale": "test"}),
+            )
+            .await
+            .unwrap();
+        let msg = console
+            .execute(Command::Deny {
+                principal: "desk".into(),
+                digest: own_digest,
+            })
+            .await
+            .unwrap();
+        assert!(msg.contains("cccccccccccc"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn cursor_resets_when_journal_sequence_regresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut console, _) = test_console(dir.path()).await;
+        let journal = console
+            .followed("desk")
+            .unwrap()
+            .journal_for_command()
+            .clone();
+        for i in 0..3 {
+            journal
+                .record_activity(
+                    "desk",
+                    "tool",
+                    serde_json::json!({"tool": format!("t{i}"), "outcome": "ok", "arguments": {}}),
+                )
+                .await
+                .unwrap();
+        }
+        let first = console.refresh_local().await;
+        assert_eq!(first.activity.len(), 3);
+        assert_eq!(console.cursors.get("desk").copied(), Some(3));
+
+        // Simulate a truncated/recreated journal with sequence starting back at 1.
+        journal
+            .database()
+            .run(|conn| {
+                conn.execute("DELETE FROM activity", [])
+                    .expect("clear activity");
+                conn.execute("DELETE FROM sqlite_sequence WHERE name='activity'", [])
+                    .expect("reset sequence");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        journal
+            .record_activity(
+                "desk",
+                "tool",
+                serde_json::json!({"tool": "restarted", "outcome": "ok", "arguments": {}}),
+            )
+            .await
+            .unwrap();
+        let second = console.refresh_local().await;
+        assert_eq!(second.activity.len(), 1);
+        assert_eq!(second.activity[0].tool, "restarted");
+        assert_eq!(console.cursors.get("desk").copied(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn is_sha256_hex_checks_format() {
+        assert!(is_sha256_hex(&"0123456789abcdef".repeat(4)));
+        assert!(!is_sha256_hex(&"0123456789ABCDEF".repeat(4)));
+        assert!(!is_sha256_hex("short"));
     }
 }

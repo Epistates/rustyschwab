@@ -12,6 +12,7 @@ fn number(value: &Value, pointer: &str) -> Option<f64> {
     field
         .as_f64()
         .or_else(|| field.as_str().and_then(|s| s.parse().ok()))
+        .filter(|v| v.is_finite())
 }
 
 fn decimal(value: &Value, pointer: &str) -> Option<Decimal> {
@@ -110,8 +111,18 @@ pub(crate) fn working(status: &str) -> bool {
         .is_ok_and(|s| s.is_working())
 }
 
+/// Maximum nesting depth when flattening `childOrderStrategies`.
+const MAX_ORDER_DEPTH: usize = 16;
+
 /// `order` and the children of its strategy, flattened, in that order.
 pub(crate) fn orders(account: &str, order: &Value, into: &mut Vec<OrderView>) {
+    orders_with_depth(account, order, into, 0);
+}
+
+fn orders_with_depth(account: &str, order: &Value, into: &mut Vec<OrderView>, depth: usize) {
+    if depth > MAX_ORDER_DEPTH {
+        return;
+    }
     if let Some(id) = text(order, "/orderId") {
         let mut leg_symbols = Vec::new();
         let legs = order["orderLegCollection"]
@@ -152,9 +163,11 @@ pub(crate) fn orders(account: &str, order: &Value, into: &mut Vec<OrderView>) {
             entered: text(order, "/enteredTime"),
         });
     }
-    if let Some(children) = order["childOrderStrategies"].as_array() {
+    if depth < MAX_ORDER_DEPTH
+        && let Some(children) = order["childOrderStrategies"].as_array()
+    {
         for child in children {
-            orders(account, child, into);
+            orders_with_depth(account, child, into, depth + 1);
         }
     }
 }
@@ -219,5 +232,41 @@ mod tests {
         assert!(!working("?"));
         assert!(!working("UNKNOWN"));
         assert!(working("WORKING"));
+    }
+
+    #[test]
+    fn non_finite_numbers_are_rejected() {
+        let q = quote(
+            "AAPL",
+            &json!({"AAPL": {"quote": {
+                "lastPrice": "NaN",
+                "bidPrice": "inf",
+                "askPrice": "-inf",
+                "netChange": "1.25"
+            }}}),
+        )
+        .unwrap();
+        assert_eq!(q.last, None);
+        assert_eq!(q.bid, None);
+        assert_eq!(q.ask, None);
+        assert_eq!(q.change, Some(1.25));
+    }
+
+    #[test]
+    fn child_order_strategies_stop_at_max_depth() {
+        let mut node = json!({"orderId": 25, "status": "WORKING", "orderType": "LIMIT"});
+        for id in (0..25).rev() {
+            node = json!({
+                "orderId": id,
+                "status": "WORKING",
+                "orderType": "LIMIT",
+                "childOrderStrategies": [node],
+            });
+        }
+        let mut views = Vec::new();
+        orders("A", &node, &mut views);
+        assert_eq!(views.len(), MAX_ORDER_DEPTH + 1);
+        assert_eq!(views.first().unwrap().order_id, "0");
+        assert_eq!(views.last().unwrap().order_id, MAX_ORDER_DEPTH.to_string());
     }
 }

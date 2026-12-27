@@ -6,8 +6,10 @@ The work happens in Rust, so everything the SDK guarantees holds here. Orders go
 
 > **Risk warning.** Automated trading involves significant risk of financial loss. This software is provided as is, without warranty. Test against the paper venue before using real capital.
 
+> **Note:** `rustyschwab` is not on PyPI yet. Build and install it from a clone of this repository with `pip install ./crates/schwab-py` (needs a Rust toolchain and maturin).
+
 ```sh
-pip install rustyschwab        # CPython 3.10+; abi3 wheels for Linux, macOS and Windows
+pip install ./crates/schwab-py # CPython 3.10+; abi3 wheels for Linux, macOS and Windows
 ```
 
 ## A quick look
