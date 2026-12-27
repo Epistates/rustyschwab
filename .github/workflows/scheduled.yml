@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly
@@ -24,9 +26,13 @@ jobs:
       - name: Run each target for ten minutes
         working-directory: fuzz
         run: |
+          # cargo-fuzz does not accept `--locked`; verify the lockfile explicitly
+          # before and after running targets.
+          cargo +nightly metadata --locked --format-version 1 >/dev/null
           for target in $(cargo +nightly fuzz list); do
             cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$target" -- -max_total_time=600
           done
+          git diff --exit-code Cargo.lock
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -44,6 +50,8 @@ jobs:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
@@ -95,6 +103,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
@@ -162,22 +172,22 @@ jobs:
             fi
           done
           # The runner's markers: a test binary that died by a signal.
-          for marker in $(find markers -type f 2>/dev/null | sort); do
+          while IFS= read -r marker; do
             echo "::error::a test binary died by a signal, no test caught this mutant: $(sed -n '/^mutant:/,$p' "$marker" | grep -E '^(\+\+\+ |@@)' | tr '\n' ' ')"
             status=1
-          done
+          done < <(find markers -type f 2>/dev/null | sort)
           if [ "$SELFTEST_RESULT" != success ]; then
             echo "::error::the mutation test runner's self-test failed, so a capped mutant might go unmarked"
             status=1
           fi
           # A second check: Rust prints this line when an allocation fails.
-          capped=""
-          if capped=$(grep -rl --include='*.log' 'memory allocation of .* bytes failed' reports); then
-            for log in $capped; do
-              echo "::error::a mutant was stopped by the memory cap, no test caught it: $(basename "$log" .log)"
-              status=1
-            done
-          fi
+          capped_logs=()
+          while IFS= read -r log; do
+            [ -n "$log" ] || continue
+            capped_logs+=("$log")
+            echo "::error::a mutant was stopped by the memory cap, no test caught it: $(basename "$log" .log)"
+            status=1
+          done < <(grep -rl --include='*.log' 'memory allocation of .* bytes failed' reports || true)
           {
             echo "## Surviving mutants"
             find reports -name missed.txt -exec cat {} + | sort
@@ -186,7 +196,7 @@ jobs:
             echo "## Test binaries that died by a signal"
             find markers -type f -exec cat {} + 2>/dev/null
             echo "## Mutants stopped by the memory cap"
-            for log in $capped; do basename "$log" .log; done
+            for log in "${capped_logs[@]}"; do basename "$log" .log; done
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$MUTANTS_RESULT" != success ]; then
             echo "::error::mutation testing found surviving or timed-out mutants, or a shard failed"
@@ -199,6 +209,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly

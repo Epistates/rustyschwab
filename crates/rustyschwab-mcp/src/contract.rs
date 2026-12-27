@@ -334,14 +334,14 @@ impl From<rustyschwab_types::ValidationError> for ToolFailure {
 
 impl From<McpError> for ToolFailure {
     fn from(e: McpError) -> Self {
-        match e {
-            McpError::InvalidParams(message) => Self::invalid_arguments(message),
-            McpError::PermissionDenied(message) | McpError::Authentication(message) => {
-                Self::not_permitted(message)
+        match e.kind() {
+            McpErrorKind::InvalidParams => Self::invalid_arguments(e.message()),
+            McpErrorKind::PermissionDenied | McpErrorKind::Authentication => {
+                Self::not_permitted(e.message())
             }
-            McpError::Timeout(message) => Self::new(FailureCode::Timeout, message),
-            McpError::Transport(message) => Self::new(FailureCode::Unavailable, message),
-            e => Self::internal("MCP operation failed", e),
+            McpErrorKind::Timeout => Self::new(FailureCode::Timeout, e.message()),
+            McpErrorKind::Transport => Self::new(FailureCode::Unavailable, e.message()),
+            _ => Self::internal("MCP operation failed", e),
         }
     }
 }

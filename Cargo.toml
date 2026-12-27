@@ -29,7 +29,7 @@ categories = ["api-bindings", "finance"]
 rand = "0.10.5"
 
 # Async runtime
-tokio = { version = "1.54", features = ["full"] }
+tokio = { version = "1.55", features = ["full"] }
 # TLS backends are chosen per crate (rustyschwab `rustls` / `native-tls`
 # features), never here: a backend listed at the workspace level is on for
 # every consumer and makes the other feature meaningless.
@@ -104,7 +104,7 @@ humantime-serde = "1.1"
 
 # Utilities
 parking_lot = "0.13.0"
-uuid = { version = "1.29", features = ["v4", "serde"] }
+uuid = { version = "1.30", features = ["v4", "serde"] }
 
 # Rate limiting
 governor = "0.10.4"
@@ -149,7 +149,7 @@ tempfile = "3.27"
 # develop against a local checkout, add a `[patch.crates-io]` section:
 #   [patch.crates-io]
 #   turbomcp = { path = "../turbomcp/crates/turbomcp" }
-turbomcp = { version = "=4.0.0-beta.4", default-features = false }
+turbomcp = { version = "4.0", default-features = false }
 
 # JSON-Schema for MCP tool parameter schemas (must match turbomcp's schemars version)
 schemars = { version = "1.2.3", features = ["chrono04"] }

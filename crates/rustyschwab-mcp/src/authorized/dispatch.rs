@@ -409,13 +409,18 @@ impl AuthorizedServer {
             .with_intent(digest)
         };
         let answer = match asked {
-            Err(_) | Ok(Err(McpError::Timeout(_))) => {
+            Err(_) => {
                 self.note_hold_ended(name, digest, HoldEnd::WindowElapsed, waited_ms(started))
                     .await;
                 return Err(unanswered().into());
             }
-            Ok(Err(McpError::InputRequired)) => {
-                return Err(Refusal::Protocol(McpError::InputRequired));
+            Ok(Err(e)) if matches!(e.kind(), McpErrorKind::Timeout) => {
+                self.note_hold_ended(name, digest, HoldEnd::WindowElapsed, waited_ms(started))
+                    .await;
+                return Err(unanswered().into());
+            }
+            Ok(Err(e)) if e.is_input_required() => {
+                return Err(Refusal::Protocol(e));
             }
             Ok(Err(e)) => {
                 tracing::debug!(error = %e, "the client cannot be asked to approve");

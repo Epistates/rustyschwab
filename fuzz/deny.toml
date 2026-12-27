@@ -1,0 +1,57 @@
+# Supply-chain policy for the standalone fuzz crate, enforced in CI by
+# `cargo deny --locked --config fuzz/deny.toml --manifest-path fuzz/Cargo.toml check`.
+# Mirrors root deny.toml with NCSA allowed for libfuzzer-sys.
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = true
+
+[advisories]
+# Every RustSec vulnerability, unmaintained, unsound and yanked finding fails
+# the build. Accepting one requires an entry here with its reason.
+unmaintained = "all"
+yanked = "deny"
+ignore = [
+    # chrono's maintainer is winding it down in favor of jiff
+    # (chronotope/chrono#1768). These are notices, not vulnerabilities, and no
+    # release is affected by a known bug. chrono types are in the public API
+    # of every crate here, so replacing them is a breaking change of its own.
+    { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained notice; moving to jiff is a breaking API change, tracked separately" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz: unmaintained notice; it goes with chrono" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime: unmaintained notice; only humantime-serde uses it, for durations in configuration files" },
+]
+
+[licenses]
+# Permissive licenses present in the dependency graph. Adding one is a
+# reviewed change, not a side effect of a dependency update.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    # Required by libfuzzer-sys (LLVM/UIUC NCSA license).
+    "NCSA",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.93
+
+[bans]
+# Duplicate major versions are visible but tolerated: most come from the
+# windows-sys / rand / hashbrown ecosystems and cannot be unified locally.
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace path dependencies of unpublished crates (the examples).
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
