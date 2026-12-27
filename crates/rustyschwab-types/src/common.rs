@@ -40,7 +40,6 @@ pub struct ResponseHeaders {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[non_exhaustive]
 pub enum AssetType {
-    #[default]
     Equity,
     Option,
     Index,
@@ -52,6 +51,7 @@ pub enum AssetType {
     Future,
     Forex,
     Product,
+    #[default]
     #[serde(other)]
     #[cfg_attr(feature = "schemars", schemars(skip))]
     Unknown,
@@ -509,4 +509,14 @@ pub(crate) fn serialize_optional_timestamp<S: serde::Serializer>(
         Some(at) => serialize_timestamp(at, serializer),
         None => serializer.serialize_none(),
     }
+}
+
+/// Deserialize an optional timestamp using [`parse_schwab_time`], accepting
+/// both Schwab's `+0000` spelling and RFC 3339.
+pub(crate) fn deserialize_optional_timestamp<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<DateTime<Utc>>, D::Error> {
+    let text = Option::<String>::deserialize(deserializer)?;
+    text.map(|t| parse_schwab_time(&t).map_err(serde::de::Error::custom))
+        .transpose()
 }

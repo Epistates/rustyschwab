@@ -226,18 +226,25 @@ impl Coordinator for StateDatabase {
                 return Ok(Lease {
                     resource,
                     owner,
-                    epoch: *epoch as u64,
+                    epoch: u64::try_from(*epoch)
+                        .map_err(|_| Error::Storage("Stored lease epoch is negative".into()))?,
                     expires_at,
                 });
             }
-            let epoch = old.map_or(1, |(_, epoch, _)| epoch + 1);
+            let epoch = match old {
+                Some((_, epoch, _)) => epoch
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Storage("Lease epoch overflow".into()))?,
+                None => 1,
+            };
             tx.execute(UPSERT_LEASE, params![resource, owner, epoch, expires_at])
                 .map_err(sql)?;
             tx.commit().map_err(sql)?;
             Ok(Lease {
                 resource,
                 owner,
-                epoch: epoch as u64,
+                epoch: u64::try_from(epoch)
+                    .map_err(|_| Error::Storage("Stored lease epoch is negative".into()))?,
                 expires_at,
             })
         })
@@ -249,6 +256,7 @@ impl Coordinator for StateDatabase {
         self.write(move |c| {
             let now = clock.now().timestamp_millis();
             let expires_at = expiry(now, ttl)?;
+            let epoch = i64::try_from(lease.epoch).map_err(|_| Error::OwnershipLost)?;
             let renewed = c
                 .execute(
                     RENEW_LEASE,
@@ -256,7 +264,7 @@ impl Coordinator for StateDatabase {
                         expires_at,
                         lease.resource,
                         lease.owner,
-                        lease.epoch as i64,
+                        epoch,
                         now,
                         now + MAX_TTL.as_millis() as i64
                     ],
@@ -273,11 +281,11 @@ impl Coordinator for StateDatabase {
     async fn release(&self, lease: &Lease) -> Result<()> {
         let lease = lease.clone();
         self.write(move |c| {
-            c.execute(
-                RELEASE_LEASE,
-                params![lease.resource, lease.owner, lease.epoch as i64],
-            )
-            .map_err(sql)?;
+            let Ok(epoch) = i64::try_from(lease.epoch) else {
+                return Ok(());
+            };
+            c.execute(RELEASE_LEASE, params![lease.resource, lease.owner, epoch])
+                .map_err(sql)?;
             Ok(())
         })
         .await
@@ -460,6 +468,36 @@ mod tests {
         assert!(db.renew(&lease, Duration::from_secs(10)).await.is_err());
         assert!(matches!(
             db.acquire("stream", "b", Duration::from_secs(10)).await,
+            Err(Error::Storage(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn lease_epoch_overflow_and_try_from_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDatabase::new(dir.path().join("state.json"));
+        let mut lease = db
+            .acquire("res", "a", Duration::from_secs(10))
+            .await
+            .unwrap();
+        lease.epoch = u64::MAX;
+        assert!(matches!(
+            db.renew(&lease, Duration::from_secs(10)).await,
+            Err(Error::OwnershipLost)
+        ));
+        db.release(&lease).await.unwrap();
+        db.write(|c| {
+            c.execute(
+                "UPDATE leases SET epoch=?1, expires_at=0 WHERE resource='res'",
+                [i64::MAX],
+            )
+            .map_err(sql)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            db.acquire("res", "b", Duration::from_secs(10)).await,
             Err(Error::Storage(_))
         ));
     }

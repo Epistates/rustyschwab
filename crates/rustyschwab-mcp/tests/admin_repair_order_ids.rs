@@ -134,3 +134,77 @@ async fn repair_order_ids_lists_then_repairs_a_state_file_that_fails_to_open() {
     assert!(succeeded(&admin(&state, &["repair-order-ids", "--operator", "alice"])).is_empty());
     assert_eq!(contents(&state), after);
 }
+
+#[tokio::test]
+async fn resolve_requires_operator_and_records_attribution() {
+    use rustyschwab::execution::SubmissionOutcome;
+    let dir = tempfile::tempdir().unwrap();
+    let journal = OrderJournal::new(dir.path().join("orders.json"));
+    let attempt = journal
+        .begin("A", "place_order", json!({"tag": "admin-resolve"}))
+        .await
+        .unwrap();
+    let state = journal.path().to_owned();
+
+    // Missing --operator fails and leaves the attempt unresolved.
+    assert!(
+        !admin(&state, &["resolve", &attempt, "--evidence", "not placed"])
+            .status
+            .success()
+    );
+    assert!(
+        journal
+            .record(&attempt)
+            .await
+            .unwrap()
+            .unwrap()
+            .outcome
+            .is_none()
+    );
+
+    // Blank --operator fails.
+    assert!(
+        !admin(
+            &state,
+            &[
+                "resolve",
+                &attempt,
+                "--operator",
+                "   ",
+                "--evidence",
+                "not placed"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        journal
+            .record(&attempt)
+            .await
+            .unwrap()
+            .unwrap()
+            .outcome
+            .is_none()
+    );
+
+    // Valid --operator records attribution in the outcome evidence.
+    succeeded(&admin(
+        &state,
+        &[
+            "resolve",
+            &attempt,
+            "--operator",
+            "alice",
+            "--evidence",
+            "broker confirmed absent",
+        ],
+    ));
+    let record = journal.record(&attempt).await.unwrap().unwrap();
+    match record.outcome {
+        Some(SubmissionOutcome::Reconciled { evidence }) => {
+            assert_eq!(evidence, "Verified operator alice: broker confirmed absent");
+        }
+        other => panic!("expected Reconciled outcome, got {other:?}"),
+    }
+}

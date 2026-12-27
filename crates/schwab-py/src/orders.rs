@@ -74,8 +74,9 @@ fn build(spec: &Bound<'_, PyAny>) -> Result<OrderRequest, Failure> {
 /// Expand an order spec into the Schwab order JSON that `place_order` takes.
 ///
 /// `spec` is the `OrderSpec` of the SDK and the MCP `build_order` tool: a dict
-/// keyed by `kind` (`market`, `limit`, `stop`, `stop_limit`, `trailing_stop`,
-/// `net_debit`, `net_credit`, `net_zero`, `oco`, `trigger`, `bracket`).
+/// keyed by `kind` (`market`, `limit`, `market_on_close`, `limit_on_close`,
+/// `stop`, `stop_limit`, `trailing_stop`, `net_debit`, `net_credit`,
+/// `net_zero`, `oco`, `trigger`, `bracket`).
 /// Prices and quantities may be `str`, `int` or `Decimal`. A spec the SDK
 /// cannot expand, or an order its validation refuses, raises `ValidationError`.
 #[pyfunction]

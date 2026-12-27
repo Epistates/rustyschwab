@@ -13,10 +13,14 @@
 //! assigned while its long hedge is not exercised, which the hedge still
 //! bounds), dividends, or legs at different expirations, which need a
 //! pricing model and are refused.
-use super::{OptionSymbol, OrderRequest, OrderType};
+use super::{OptionSymbol, OrderRequest, OrderStrategyType, OrderType};
 use crate::common::{AssetType, PutCall};
 use crate::validation::{ValidationError, ValidationErrorKind as K};
 use rust_decimal::Decimal;
+use std::collections::BTreeSet;
+
+/// Most legs accepted by [`defined_risk`].
+const MAX_DEFINED_RISK_LEGS: usize = 32;
 
 /// What [`defined_risk`] finds an option strategy can lose.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,12 +51,33 @@ pub fn defined_risk(
 ) -> Result<DefinedRisk, ValidationError> {
     let refuse =
         |kind, field: Option<&str>, message: &str| Err(ValidationError::new(kind, field, message));
-    let legs = &order.order_leg_collection;
-    if legs.is_empty() {
+    if order.order_strategy_type != OrderStrategyType::Single {
         return refuse(
-            K::Missing,
+            K::Unsupported,
+            Some("orderStrategyType"),
+            "Defined risk applies to SINGLE option strategies only",
+        );
+    }
+    if !order.child_order_strategies.is_empty() {
+        return refuse(
+            K::Unsupported,
+            Some("childOrderStrategies"),
+            "Defined risk does not evaluate child order strategies",
+        );
+    }
+    let legs = &order.order_leg_collection;
+    if legs.len() < 2 {
+        return refuse(
+            K::Structure,
             Some("orderLegCollection"),
-            "A strategy needs legs",
+            "A strategy needs at least two legs",
+        );
+    }
+    if legs.len() > MAX_DEFINED_RISK_LEGS {
+        return refuse(
+            K::Structure,
+            Some("orderLegCollection"),
+            "A strategy exceeds the maximum supported leg count",
         );
     }
     let mut parsed = Vec::with_capacity(legs.len());
@@ -137,11 +162,19 @@ pub fn defined_risk(
     let overflow = || ValidationError::new(K::OutOfRange, None, "Strategy arithmetic overflow");
 
     // Net premium: positive when paid.
-    let units = parsed
-        .iter()
-        .map(|(_, _, q)| q.trunc())
-        .reduce(gcd)
-        .unwrap_or(Decimal::ONE);
+    let mut units = parsed[0].2.trunc();
+    for &(_, _, q) in &parsed[1..] {
+        units = gcd(units, q.trunc()).ok_or_else(overflow)?;
+    }
+    if let Some(order_qty) = order.quantity
+        && order_qty != units
+    {
+        return refuse(
+            K::Structure,
+            Some("quantity"),
+            "quantity must equal the greatest common divisor of the leg quantities",
+        );
+    }
     let per_unit = match order.order_type {
         Some(OrderType::NetZero) => Decimal::ZERO,
         Some(kind @ (OrderType::NetDebit | OrderType::NetCredit)) => {
@@ -202,7 +235,12 @@ pub fn defined_risk(
         })
     };
     let mut worst = Decimal::ZERO;
-    for price in std::iter::once(Decimal::ZERO).chain(parsed.iter().map(|(s, _, _)| s.strike())) {
+    let mut points = BTreeSet::new();
+    points.insert(Decimal::ZERO);
+    for (s, _, _) in &parsed {
+        points.insert(s.strike());
+    }
+    for price in points {
         let loss = premium.checked_sub(payoff(price)?).ok_or_else(overflow)?;
         worst = worst.max(loss);
     }
@@ -217,12 +255,13 @@ pub fn defined_risk(
     })
 }
 
-fn gcd(a: Decimal, b: Decimal) -> Decimal {
+fn gcd(a: Decimal, b: Decimal) -> Option<Decimal> {
     let (mut a, mut b) = (a.abs(), b.abs());
     while !b.is_zero() {
-        (a, b) = (b, a % b);
+        let rem = a.checked_rem(b)?;
+        (a, b) = (b, rem);
     }
-    a
+    Some(a)
 }
 
 #[cfg(test)]
@@ -394,7 +433,11 @@ mod tests {
 
     #[test]
     fn fractional_option_leg_quantity_is_refused_as_not_whole() {
-        let mut fractional = spread("NET_DEBIT", Some("1"), &[("BUY_TO_OPEN", C100, 1)]);
+        let mut fractional = spread(
+            "NET_DEBIT",
+            Some("1"),
+            &[("BUY_TO_OPEN", C100, 1), ("SELL_TO_OPEN", C105, 1)],
+        );
         fractional.order_leg_collection[0].quantity = Decimal::new(15, 1);
         let err = defined_risk(&fractional, hundred).unwrap_err();
         assert_eq!(err.kind(), K::NotWhole);
@@ -409,5 +452,66 @@ mod tests {
         );
         let err = defined_risk(&vertical, |_| Some(Decimal::new(105, 1))).unwrap_err();
         assert_eq!(err.kind(), K::NotWhole);
+    }
+
+    #[test]
+    fn defined_risk_enforces_strategy_shape_unit_count_and_leg_cap() {
+        let vertical = spread(
+            "NET_DEBIT",
+            Some("1"),
+            &[("BUY_TO_OPEN", C100, 4), ("SELL_TO_OPEN", C105, 2)],
+        );
+        // Unit count must equal gcd(2, 4) = 2.
+        let mut wrong_qty = vertical.clone();
+        wrong_qty.quantity = Some(Decimal::ONE);
+        assert_eq!(
+            defined_risk(&wrong_qty, hundred).unwrap_err().field(),
+            Some("quantity")
+        );
+        let mut ok_qty = vertical.clone();
+        ok_qty.quantity = Some(Decimal::from(2));
+        assert!(defined_risk(&ok_qty, hundred).is_ok());
+
+        // Single-leg rejected.
+        let single = spread("NET_DEBIT", Some("1"), &[("BUY_TO_OPEN", C100, 1)]);
+        assert_eq!(
+            defined_risk(&single, hundred).unwrap_err().kind(),
+            K::Structure
+        );
+
+        // Non-Single strategy rejected.
+        let mut trigger = vertical.clone();
+        trigger.order_strategy_type = OrderStrategyType::Trigger;
+        assert_eq!(
+            defined_risk(&trigger, hundred).unwrap_err().kind(),
+            K::Unsupported
+        );
+
+        // Non-empty child strategies rejected.
+        let mut with_child = vertical.clone();
+        with_child.child_order_strategies.push(vertical.clone());
+        assert_eq!(
+            defined_risk(&with_child, hundred).unwrap_err().field(),
+            Some("childOrderStrategies")
+        );
+
+        // Exceeding MAX_DEFINED_RISK_LEGS rejected.
+        let many: Vec<_> = (0..=MAX_DEFINED_RISK_LEGS)
+            .map(|i| {
+                let sym = format!("XYZ   260116C{:08}", 100_000 + i * 1000);
+                serde_json::json!({"instruction": "BUY_TO_OPEN", "quantity": 1,
+                    "instrument": {"symbol": sym, "assetType": "OPTION"}})
+            })
+            .collect();
+        let too_many: OrderRequest = serde_json::from_value(serde_json::json!({
+            "orderStrategyType": "SINGLE", "orderType": "NET_DEBIT",
+            "session": "NORMAL", "duration": "DAY", "price": "1",
+            "orderLegCollection": many
+        }))
+        .unwrap();
+        assert_eq!(
+            defined_risk(&too_many, hundred).unwrap_err().kind(),
+            K::Structure
+        );
     }
 }

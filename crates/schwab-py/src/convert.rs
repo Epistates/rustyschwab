@@ -65,6 +65,9 @@ fn at(path: &str) -> String {
     }
 }
 
+const MAX_DEPTH: usize = 64;
+const MAX_ABS_EXP: u64 = 100;
+
 /// `obj` as the JSON value Schwab's API would carry.
 ///
 /// Beyond `None`, `bool`, `int`, `float`, `str`, `list`/`tuple` and `dict`:
@@ -73,12 +76,18 @@ fn at(path: &str) -> String {
 /// an `enum.Enum` its value and an `os.PathLike` its path. A naive datetime
 /// is refused rather than guessed to be UTC.
 pub fn to_json(obj: &Bound<'_, PyAny>) -> Result<Value, Failure> {
-    json_at(obj, "")
+    json_at(obj, "", 0)
 }
 
-fn json_at(obj: &Bound<'_, PyAny>, path: &str) -> Result<Value, Failure> {
+fn json_at(obj: &Bound<'_, PyAny>, path: &str, depth: usize) -> Result<Value, Failure> {
     let fail = |message: String| Failure::field(path, message);
     let python = |error: PyErr| Failure::field(path, error.to_string());
+    if depth > MAX_DEPTH {
+        return Err(fail(format!(
+            "{} exceeds maximum nesting depth ({MAX_DEPTH})",
+            at(path)
+        )));
+    }
     if obj.is_none() {
         return Ok(Value::Null);
     }
@@ -118,7 +127,7 @@ fn json_at(obj: &Bound<'_, PyAny>, path: &str) -> Result<Value, Failure> {
             } else {
                 format!("{path}.{key}")
             };
-            map.insert(key, json_at(&value, &child)?);
+            map.insert(key, json_at(&value, &child, depth + 1)?);
         }
         return Ok(Value::Object(map));
     }
@@ -127,15 +136,21 @@ fn json_at(obj: &Bound<'_, PyAny>, path: &str) -> Result<Value, Failure> {
             .try_iter()
             .map_err(python)?
             .enumerate()
-            .map(|(index, item)| json_at(&item.map_err(python)?, &format!("{path}[{index}]")))
+            .map(|(index, item)| {
+                json_at(
+                    &item.map_err(python)?,
+                    &format!("{path}[{index}]"),
+                    depth + 1,
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(Value::Array(items));
     }
-    scalar_object(obj, path)
+    scalar_object(obj, path, depth)
 }
 
 /// The standard-library scalar types that have a JSON spelling.
-fn scalar_object(obj: &Bound<'_, PyAny>, path: &str) -> Result<Value, Failure> {
+fn scalar_object(obj: &Bound<'_, PyAny>, path: &str, depth: usize) -> Result<Value, Failure> {
     static DECIMAL: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     static DATETIME: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     static DATE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -144,6 +159,33 @@ fn scalar_object(obj: &Bound<'_, PyAny>, path: &str) -> Result<Value, Failure> {
     let python = |error: PyErr| Failure::field(path, error.to_string());
 
     if is_instance(&DECIMAL, obj, "decimal", "Decimal").map_err(python)? {
+        let finite: bool = obj
+            .call_method0("is_finite")
+            .and_then(|v| v.extract())
+            .map_err(python)?;
+        if !finite {
+            return Err(Failure::field(
+                path,
+                format!("{} must be a finite Decimal", at(path)),
+            ));
+        }
+        let exp_ok = obj
+            .call_method0("as_tuple")
+            .and_then(|t| t.getattr("exponent"))
+            .map_err(python)?
+            .extract::<i64>()
+            .is_ok_and(|e| e.unsigned_abs() <= MAX_ABS_EXP);
+        let adj_ok = obj
+            .call_method0("adjusted")
+            .map_err(python)?
+            .extract::<i64>()
+            .is_ok_and(|a| a.unsigned_abs() <= MAX_ABS_EXP);
+        if !exp_ok || !adj_ok {
+            return Err(Failure::field(
+                path,
+                format!("{} Decimal exponent is out of range", at(path)),
+            ));
+        }
         // Fixed-point, not `str()`: `str(Decimal("100").normalize())` is
         // `1E+2` and `str(Decimal("1E-7"))` is `1E-7`, neither a plain number.
         let text: String = obj
@@ -153,7 +195,7 @@ fn scalar_object(obj: &Bound<'_, PyAny>, path: &str) -> Result<Value, Failure> {
         return Ok(Value::String(text));
     }
     if is_instance(&DATETIME, obj, "datetime", "datetime").map_err(python)? {
-        if obj.getattr("tzinfo").map_err(python)?.is_none() {
+        if obj.call_method0("utcoffset").map_err(python)?.is_none() {
             return Err(Failure::field(
                 path,
                 format!("{} is a naive datetime; attach a timezone", at(path)),
@@ -173,7 +215,7 @@ fn scalar_object(obj: &Bound<'_, PyAny>, path: &str) -> Result<Value, Failure> {
         return Ok(Value::String(text));
     }
     if is_instance(&ENUM, obj, "enum", "Enum").map_err(python)? {
-        return json_at(&obj.getattr("value").map_err(python)?, path);
+        return json_at(&obj.getattr("value").map_err(python)?, path, depth + 1);
     }
     if is_instance(&PATHLIKE, obj, "os", "PathLike").map_err(python)? {
         let text: String = obj
@@ -345,6 +387,41 @@ mod tests {
             let dict = out.cast::<PyDict>()?;
             assert_eq!(dict.len(), 3);
             assert_eq!(out.get_item("symbol")?.extract::<String>()?, "AAPL");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn deep_nesting_and_bad_decimals_and_naive_tzinfo_are_rejected() {
+        run(|py| {
+            let scope = PyDict::new(py);
+            py.run(
+                cr#"
+import datetime, decimal
+class NullTZ(datetime.tzinfo):
+    def utcoffset(self, dt): return None
+    def dst(self, dt): return None
+    def tzname(self, dt): return None
+deep = []
+cur = deep
+for _ in range(70):
+    nxt = []
+    cur.append(nxt)
+    cur = nxt
+cycle = {}
+cycle['self'] = cycle
+null_tz = datetime.datetime(2026, 1, 1, tzinfo=NullTZ())
+dec_nan = decimal.Decimal('NaN')
+dec_inf = decimal.Decimal('Infinity')
+dec_huge = decimal.Decimal('1E100000000')
+"#,
+                Some(&scope),
+                Some(&scope),
+            )?;
+            for name in ["deep", "cycle", "null_tz", "dec_nan", "dec_inf", "dec_huge"] {
+                let obj = scope.get_item(name)?.expect(name);
+                assert!(to_json(&obj).is_err(), "{name} should be rejected");
+            }
             Ok(())
         });
     }

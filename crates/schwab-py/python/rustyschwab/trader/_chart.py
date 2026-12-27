@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import math
 import re
 from bisect import bisect_left
 from datetime import datetime
@@ -33,12 +34,17 @@ def _thin(points: Sequence[tuple[int, float]]) -> list[tuple[int, float]]:
     return kept
 
 
+def _finite_points(points: Sequence[tuple[int, float]]) -> list[tuple[int, float]]:
+    return [(t, v) for t, v in points if math.isfinite(v)]
+
+
 class _Panel:
     """One chart: x is the bar index, so nights and weekends take no room."""
 
     def __init__(self, times: Sequence[int], values: Sequence[float]) -> None:
         self.times = list(times)
-        low, high = min(values), max(values)
+        finite = [v for v in values if math.isfinite(v)]
+        low, high = (min(finite), max(finite)) if finite else (0.0, 0.0)
         span = (high - low) or abs(high) or 1.0
         self.low, self.high = low - span * 0.05, high + span * 0.05
         self.parts: list[str] = []
@@ -106,13 +112,18 @@ def render(
     symbols = [symbol for symbol, bars in candles.items() if bars]
     for symbol in symbols:
         bars = candles[symbol]
-        closes = [(bar["time"], bar["close"]) for bar in bars]
-        overlays = {
-            name: points
-            for name, points in plots.items()
-            if points
-            and (_mentions(name, symbol) or not any(_mentions(name, other) for other in symbols))
-        }
+        closes = _finite_points([(bar["time"], bar["close"]) for bar in bars])
+        if not closes:
+            continue
+        overlays = {}
+        for name, points in plots.items():
+            if not points:
+                continue
+            if not (_mentions(name, symbol) or not any(_mentions(name, other) for other in symbols)):
+                continue
+            finite = _finite_points(points)
+            if finite:
+                overlays[name] = finite
         values = [value for _, value in closes]
         for points in overlays.values():
             values.extend(value for _, value in points)
@@ -126,10 +137,13 @@ def render(
         for fill in fills:
             if fill["symbol"] != symbol:
                 continue
+            price = float(fill["price"])
+            if not math.isfinite(price):
+                continue
             buy = fill["side"].startswith("BUY")
             panel.marker(
                 fill["time"],
-                float(fill["price"]),
+                price,
                 buy,
                 f"{fill['side']} {fill['quantity']} @ {fill['price']} ({_label(fill['time'])})",
             )
@@ -137,10 +151,11 @@ def render(
             f"<section>{panel.svg(symbol)}<div class=l>{' '.join(legend)}</div></section>"
         )
     if equity:
-        curve = [(at, float(value)) for at, value in equity]
-        panel = _Panel([at for at, _ in curve], [value for _, value in curve])
-        panel.line(curve, "#1f6fd6")
-        sections.append(f"<section>{panel.svg('Equity')}</section>")
+        curve = _finite_points([(at, float(value)) for at, value in equity])
+        if curve:
+            panel = _Panel([at for at, _ in curve], [value for _, value in curve])
+            panel.line(curve, "#1f6fd6")
+            sections.append(f"<section>{panel.svg('Equity')}</section>")
     refresh = (
         f'<meta http-equiv="refresh" content="{int(refresh_seconds)}">' if refresh_seconds else ""
     )

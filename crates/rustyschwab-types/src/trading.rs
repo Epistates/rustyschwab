@@ -131,6 +131,8 @@ pub struct OrderLeg {
     pub position_effect: Option<PositionEffect>,
     pub quantity: f64,
     pub quantity_type: Option<QuantityType>,
+    pub div_cap_gains: Option<DivCapGains>,
+    pub to_symbol: Option<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -397,7 +399,6 @@ impl OrderStatus {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[non_exhaustive]
 pub enum OrderLegType {
-    #[default]
     Equity,
     Option,
     Index,
@@ -406,6 +407,7 @@ pub enum OrderLegType {
     FixedIncome,
     Currency,
     CollectiveInvestment,
+    #[default]
     #[serde(other)]
     #[cfg_attr(feature = "schemars", schemars(skip))]
     Unknown,
@@ -416,7 +418,6 @@ pub enum OrderLegType {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[non_exhaustive]
 pub enum OrderInstruction {
-    #[default]
     Buy,
     Sell,
     BuyToCover,
@@ -427,6 +428,7 @@ pub enum OrderInstruction {
     SellToClose,
     Exchange,
     SellShortExempt,
+    #[default]
     #[serde(other)]
     #[cfg_attr(feature = "schemars", schemars(skip))]
     Unknown,
@@ -927,7 +929,7 @@ pub enum FeeType {
 }
 
 #[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -941,6 +943,8 @@ pub struct TransactionUser {
     pub first_name: Option<String>,
     pub last_name: Option<String>,
     pub broker_rep_code: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 /// The instrument on a [`TransferItem`] (`TransactionInstrument` in the
@@ -1095,6 +1099,7 @@ fn deserialize_transaction_types<'de, D: serde::Deserializer<'de>>(
 
     match Types::deserialize(deserializer)? {
         Types::List(types) => Ok(types),
+        Types::Csv(csv) if csv.trim().is_empty() => Ok(Vec::new()),
         Types::Csv(csv) => csv
             .split(',')
             .map(|name| TransactionType::deserialize(name.trim().into_deserializer()))
@@ -1170,12 +1175,14 @@ pub struct OrderRequest {
     /// `AWAITING_RELEASE_TIME` until then).
     #[serde(
         default,
+        deserialize_with = "crate::common::deserialize_optional_timestamp",
         serialize_with = "crate::common::serialize_optional_timestamp"
     )]
     pub release_time: Option<DateTime<Utc>>,
     /// Cancel the order at this time if it has not filled.
     #[serde(
         default,
+        deserialize_with = "crate::common::deserialize_optional_timestamp",
         serialize_with = "crate::common::serialize_optional_timestamp"
     )]
     pub cancel_time: Option<DateTime<Utc>>,
@@ -1259,6 +1266,13 @@ impl TryFrom<&Order> for OrderRequest {
                 .map_err(|e| VE::new(K::OutOfRange, Some(field), e))
         }
         let optional = |field: &str, value: Option<f64>| value.map(|v| exact(field, v)).transpose();
+        let strategy_type = order.order_strategy_type.ok_or_else(|| {
+            VE::new(
+                K::Missing,
+                Some("orderStrategyType"),
+                "Order is missing orderStrategyType",
+            )
+        })?;
         let mut legs = Vec::with_capacity(order.order_leg_collection.len());
         for (i, leg) in order.order_leg_collection.iter().enumerate() {
             legs.push(OrderRequestLeg {
@@ -1271,8 +1285,8 @@ impl TryFrom<&Order> for OrderRequest {
                 },
                 position_effect: leg.position_effect,
                 quantity_type: leg.quantity_type,
-                div_cap_gains: None,
-                to_symbol: None,
+                div_cap_gains: leg.div_cap_gains,
+                to_symbol: leg.to_symbol.clone(),
             });
         }
         let mut children = Vec::with_capacity(order.child_order_strategies.len());
@@ -1282,10 +1296,17 @@ impl TryFrom<&Order> for OrderRequest {
                     .map_err(|e| e.within(&format!("childOrderStrategies[{i}]")))?,
             );
         }
-        let time = |value: &Option<String>| {
+        let time = |field: &str,
+                    value: &Option<String>|
+         -> Result<Option<DateTime<Utc>>, ValidationError> {
             value
                 .as_deref()
-                .and_then(|t| crate::common::parse_schwab_time(t).ok())
+                .map(|t| {
+                    crate::common::parse_schwab_time(t).map_err(|e| {
+                        VE::new(K::Structure, Some(field), format!("Invalid {field}: {e}"))
+                    })
+                })
+                .transpose()
         };
         Ok(Self {
             session: order.session,
@@ -1305,11 +1326,11 @@ impl TryFrom<&Order> for OrderRequest {
             tag: None,
             special_instruction: order.special_instruction,
             requested_destination: order.requested_destination,
-            release_time: time(&order.release_time),
-            cancel_time: None,
+            release_time: time("releaseTime", &order.release_time)?,
+            cancel_time: time("cancelTime", &order.cancel_time)?,
             activation_price: optional("activationPrice", order.activation_price)?,
             order_leg_collection: legs,
-            order_strategy_type: order.order_strategy_type.unwrap_or_default(),
+            order_strategy_type: strategy_type,
             child_order_strategies: children,
         })
     }
@@ -1343,6 +1364,12 @@ crate::common::wire_enum!(
 
 /// Strategies nest at most this many levels, the root counting as one.
 const MAX_STRATEGY_DEPTH: usize = 8;
+/// Maximum number of legs on a single order node.
+const MAX_LEGS: usize = 32;
+/// Maximum number of direct children on a single order node.
+const MAX_CHILDREN: usize = 32;
+/// Maximum total nodes across an entire strategy tree.
+const MAX_STRATEGY_NODES: usize = 64;
 
 /// The longest `tag` an order may carry, in characters. Generous (the SDK's
 /// own tags are 39); the bound keeps a model-supplied tag from flooding the
@@ -1422,16 +1449,39 @@ impl OrderRequest {
     /// only for limit orders. Broker eligibility, buying power and
     /// asset-specific increments still require a preview.
     pub fn validate(&self) -> Result<(), ValidationError> {
-        self.validate_depth(1)
+        let mut nodes = 0usize;
+        self.validate_depth(1, &mut nodes)
     }
 
-    fn validate_depth(&self, depth: usize) -> Result<(), ValidationError> {
+    fn validate_depth(&self, depth: usize, nodes: &mut usize) -> Result<(), ValidationError> {
         use crate::common::known;
         if depth > MAX_STRATEGY_DEPTH {
             return Err(VE::new(
                 K::Structure,
                 None,
                 format!("Order strategies nest at most {MAX_STRATEGY_DEPTH} levels"),
+            ));
+        }
+        *nodes = nodes.saturating_add(1);
+        if *nodes > MAX_STRATEGY_NODES {
+            return Err(VE::new(
+                K::Structure,
+                None,
+                format!("Order strategy exceeds {MAX_STRATEGY_NODES} total nodes"),
+            ));
+        }
+        if self.order_leg_collection.len() > MAX_LEGS {
+            return Err(VE::new(
+                K::Structure,
+                Some("orderLegCollection"),
+                format!("An order may contain at most {MAX_LEGS} legs"),
+            ));
+        }
+        if self.child_order_strategies.len() > MAX_CHILDREN {
+            return Err(VE::new(
+                K::Structure,
+                Some("childOrderStrategies"),
+                format!("An order may contain at most {MAX_CHILDREN} child strategies"),
             ));
         }
         known("session", self.session.as_ref())?;
@@ -1498,7 +1548,7 @@ impl OrderRequest {
         }
         for (i, child) in self.child_order_strategies.iter().enumerate() {
             child
-                .validate_depth(depth + 1)
+                .validate_depth(depth + 1, nodes)
                 .map_err(|e| e.within(&format!("childOrderStrategies[{i}]")))?;
         }
         Ok(())
@@ -1672,6 +1722,40 @@ impl OrderRequest {
                 "Equity orders take DAY, GOOD_TILL_CANCEL or FILL_OR_KILL",
             ));
         }
+        if self
+            .order_leg_collection
+            .iter()
+            .any(|leg| leg.instrument.asset_type == AssetType::MutualFund)
+            && (session != OrderSession::Normal
+                || duration != OrderDuration::Day
+                || kind != OrderType::Market)
+        {
+            return Err(VE::new(
+                K::Structure,
+                Some(if session != OrderSession::Normal {
+                    "session"
+                } else if duration != OrderDuration::Day {
+                    "duration"
+                } else {
+                    "orderType"
+                }),
+                "Mutual fund orders require NORMAL session, DAY duration, and MARKET orderType",
+            ));
+        }
+        let all_whole_non_mutual = self
+            .order_leg_collection
+            .iter()
+            .all(|leg| leg.instrument.asset_type != AssetType::MutualFund);
+        if all_whole_non_mutual
+            && let Some(q) = self.quantity
+            && !q.fract().is_zero()
+        {
+            return Err(VE::new(
+                K::NotWhole,
+                Some("quantity"),
+                "quantity must be a whole number for non-mutual-fund orders",
+            ));
+        }
         let single = self.order_leg_collection.len() == 1;
         for (i, leg) in self.order_leg_collection.iter().enumerate() {
             leg.validate()
@@ -1683,7 +1767,7 @@ impl OrderRequest {
                 if single {
                     q == leg.quantity
                 } else {
-                    (leg.quantity % q).is_zero()
+                    leg.quantity.checked_rem(q).is_some_and(|rem| rem.is_zero())
                 }
             };
             if self.quantity.is_some_and(|q| !fits(q)) {
@@ -1696,6 +1780,34 @@ impl OrderRequest {
                         "quantity is the unit count; every leg's quantity must be a whole \
                          multiple of it"
                     },
+                ));
+            }
+        }
+        if !single
+            && all_whole_non_mutual
+            && let Some(q) = self.quantity
+        {
+            let mut legs_gcd = self.order_leg_collection[0].quantity.abs();
+            for leg in &self.order_leg_collection[1..] {
+                let mut a = legs_gcd;
+                let mut b = leg.quantity.abs();
+                while !b.is_zero() {
+                    let Some(rem) = a.checked_rem(b) else {
+                        return Err(VE::new(
+                            K::OutOfRange,
+                            Some("quantity"),
+                            "quantity arithmetic overflow",
+                        ));
+                    };
+                    (a, b) = (b, rem);
+                }
+                legs_gcd = a;
+            }
+            if q != legs_gcd {
+                return Err(VE::new(
+                    K::Structure,
+                    Some("quantity"),
+                    "quantity must equal the greatest common divisor of the leg quantities",
                 ));
             }
         }
@@ -1753,11 +1865,9 @@ impl OrderRequest {
                 "Several legs are priced together: NET_DEBIT, NET_CREDIT, NET_ZERO or MARKET",
             ));
         }
+        let mut seen = std::collections::HashSet::with_capacity(legs.len());
         for (i, leg) in legs.iter().enumerate() {
-            if legs[..i].iter().any(|other| {
-                other.instrument.symbol == leg.instrument.symbol
-                    && other.instruction == leg.instruction
-            }) {
+            if !seen.insert((leg.instrument.symbol.as_str(), leg.instruction)) {
                 return Err(VE::new(
                     K::Structure,
                     Some(&format!("orderLegCollection[{i}]")),
@@ -1849,8 +1959,11 @@ impl OrderRequest {
             ("price", self.price),
             ("stopPrice", self.stop_price),
             ("stopPriceOffset", value_offset),
+            ("activationPrice", self.activation_price),
         ] {
-            if price.is_some_and(|price| price % tick != rust_decimal::Decimal::ZERO) {
+            if price
+                .is_some_and(|price| price.checked_rem(tick) != Some(rust_decimal::Decimal::ZERO))
+            {
                 return Err(VE::new(
                     K::Tick,
                     Some(field),
@@ -1982,6 +2095,29 @@ impl OrderRequestLeg {
                 Some("toSymbol"),
                 "EXCHANGE takes a toSymbol, and only EXCHANGE does",
             ));
+        }
+        if let Some(to_symbol) = &self.to_symbol {
+            if to_symbol.trim().is_empty()
+                || to_symbol.trim() != to_symbol
+                || to_symbol.bytes().any(|b| b.is_ascii_lowercase())
+                || to_symbol.chars().any(char::is_control)
+            {
+                return Err(VE::new(
+                    K::Symbol,
+                    Some("toSymbol"),
+                    format!(
+                        "Destination symbol {to_symbol:?} must be non-empty, upper case, \
+                         unpadded and free of control characters"
+                    ),
+                ));
+            }
+            if to_symbol == symbol {
+                return Err(VE::new(
+                    K::Structure,
+                    Some("toSymbol"),
+                    "EXCHANGE toSymbol must differ from instrument.symbol",
+                ));
+            }
         }
         Ok(())
     }

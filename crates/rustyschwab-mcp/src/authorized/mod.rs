@@ -156,6 +156,10 @@ pub struct AuthorizedServer {
     /// policy sets one (see [`crate::dead_man`]).
     dead_man: Option<Arc<Beacon>>,
     liveness: Liveness,
+    /// Shared tracker for local in-flight write tasks.
+    active_attempts: crate::journal::ActiveAttempts,
+    /// Bounded background activity log writer.
+    activity: crate::activity::Recorder,
     /// The longest one call may run; see
     /// [`with_call_timeout`](Self::with_call_timeout).
     call_timeout: Duration,
@@ -209,11 +213,23 @@ impl AuthorizedServer {
             notifier: None,
             dead_man: None,
             liveness: liveness.clone(),
+            active_attempts: crate::journal::ActiveAttempts::new(),
+            activity: crate::activity::Recorder::new(),
             call_timeout: DEFAULT_CALL_TIMEOUT,
             #[cfg(test)]
             stalls: Stalls::default(),
         };
         server.armed(liveness, None)
+    }
+    /// Share `active_attempts` across servers rebuilt by a policy reload.
+    #[must_use]
+    pub fn with_active_attempts(mut self, active_attempts: crate::journal::ActiveAttempts) -> Self {
+        self.active_attempts = active_attempts;
+        self
+    }
+    /// Shared tracker for local in-flight write tasks.
+    pub fn active_attempts(&self) -> &crate::journal::ActiveAttempts {
+        &self.active_attempts
     }
     /// Register the principal's dead-man switch with `liveness`, which the
     /// servers of one process share so that a policy reload retires the
@@ -406,7 +422,7 @@ impl WithTools for AuthorizedServer {
         let name = params.name.clone();
         let arguments = Value::Object(params.arguments.clone());
         let result = self.answer(ctx, params).await;
-        crate::activity::note(
+        self.activity.note(
             &self.audit,
             &self.principal.name,
             &name,
@@ -553,13 +569,22 @@ impl AuthorizedServer {
             .begin_once(&scope, &name, request, dedup)
             .await
             .map_err(|e| ToolFailure::from(e).with_intent(digest.clone()))?;
+        let guard = self.active_attempts.track(attempt.clone());
         #[cfg(test)]
         tokio::time::sleep(self.stalls.committed).await;
         let record = Handoff {
             attempt,
             intent: digest,
         };
-        let audited = self.hand_off(handoff, record, consumes_approval, name, args, ctx.clone());
+        let audited = self.hand_off(
+            handoff,
+            record,
+            guard,
+            consumes_approval,
+            name,
+            args,
+            ctx.clone(),
+        );
         let finished = async {
             let joined = audited.await;
             #[cfg(test)]
@@ -575,10 +600,12 @@ impl AuthorizedServer {
     /// Spawn the write whose audit record is `record` and note in `handoff`
     /// that the call has handed it off. Not `async`, so nothing can come
     /// between the two: a write is under way exactly when `handoff` is set.
+    #[allow(clippy::too_many_arguments)]
     fn hand_off(
         &self,
         handoff: &OnceLock<Handoff>,
         record: Handoff,
+        guard: crate::journal::AttemptGuard,
         consumes_approval: bool,
         name: String,
         args: Value,
@@ -588,7 +615,10 @@ impl AuthorizedServer {
         let handed = handoff.set(record);
         debug_assert!(handed.is_ok(), "a call hands off one write");
         let this = self.clone();
-        tokio::spawn(async move { this.audited(&name, args, &ctx, audit_id).await })
+        tokio::spawn(async move {
+            let _guard = guard;
+            this.audited(&name, args, &ctx, audit_id).await
+        })
     }
 }
 impl WithResources for AuthorizedServer {

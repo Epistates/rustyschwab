@@ -132,6 +132,8 @@ enum DurableCommand {
     Resolve {
         attempt: String,
         #[arg(long)]
+        operator: String,
+        #[arg(long)]
         evidence: String,
     },
     /// Repair a state file that does not open because it holds an order ID
@@ -341,11 +343,19 @@ async fn main() -> anyhow::Result<()> {
                 println!("{repair}");
             }
         }
-        DurableCommand::Resolve { attempt, evidence } => {
+        DurableCommand::Resolve {
+            attempt,
+            operator,
+            evidence,
+        } => {
+            anyhow::ensure!(!operator.trim().is_empty(), "Operator is required");
+            anyhow::ensure!(!evidence.trim().is_empty(), "Evidence is required");
             journal
                 .finish(
                     &attempt,
-                    rustyschwab::execution::SubmissionOutcome::Reconciled { evidence },
+                    rustyschwab::execution::SubmissionOutcome::Reconciled {
+                        evidence: format!("Verified operator {operator}: {evidence}"),
+                    },
                 )
                 .await?
         }

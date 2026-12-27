@@ -2401,9 +2401,10 @@ async fn records_since_lists_an_accounts_submissions_from_a_time() {
     assert!(since(at + 1).await.is_empty());
 }
 
-/// The health check is a write. While another writer keeps the state file
-/// for longer than a write waits for its turn, no submission could be
-/// journaled, so the store is not healthy.
+/// The health check runs a read probe on every call and caches the
+/// `BEGIN IMMEDIATE` write-lock probe for a short TTL (5s). Calling
+/// `write_healthcheck` always probes the write lock immediately, and once
+/// the TTL elapses `healthcheck` re-probes and fails with `StateBusy`.
 #[tokio::test(start_paused = true)]
 async fn a_state_file_that_cannot_take_a_write_is_unhealthy() {
     let dir = tempfile::tempdir().unwrap();
@@ -2418,9 +2419,159 @@ async fn a_state_file_that_cannot_take_a_write_is_unhealthy() {
         .open(journal.database().path().with_extension("write.lock"))
         .unwrap();
     held.lock().unwrap();
+    // Within TTL, cached healthcheck avoids contending on the write lock.
+    journal.healthcheck().await.unwrap();
+    // Explicit write healthcheck always fails immediately while locked.
+    assert!(matches!(
+        journal.database().write_healthcheck().await,
+        Err(rustyschwab::Error::StateBusy(_))
+    ));
+    // Past TTL, healthcheck also re-probes the write lock and fails.
+    tokio::time::advance(Duration::from_secs(5)).await;
     assert!(matches!(
         journal.healthcheck().await,
         Err(rustyschwab::Error::StateBusy(_))
     ));
     held.unlock().unwrap();
+    journal.healthcheck().await.unwrap();
+}
+
+#[tokio::test]
+async fn approval_digest_validation_and_refund_hardening() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = common::stopped_journal(dir.path().join("orders.json"));
+    let expires = journal.database().clock().now().timestamp() + 60;
+    let upper = "A".repeat(64);
+    let lower = "a".repeat(64);
+    // approve() and revoke_approval() reject uppercase hex and arbitrary strings.
+    assert!(matches!(
+        journal.approve("desk", &upper, "operator", expires).await,
+        Err(rustyschwab::Error::InvalidParameter(_))
+    ));
+    assert!(matches!(
+        journal
+            .approve("desk", "not-a-digest", "operator", expires)
+            .await,
+        Err(rustyschwab::Error::InvalidParameter(_))
+    ));
+    assert!(matches!(
+        journal.revoke_approval(&upper, "operator").await,
+        Err(rustyschwab::Error::InvalidParameter(_))
+    ));
+    assert!(matches!(
+        journal.revoke_approval("arbitrary", "operator").await,
+        Err(rustyschwab::Error::InvalidParameter(_))
+    ));
+
+    // refund_approval() refuses gateway:* idempotency keys.
+    let gw = journal
+        .begin_once(
+            "desk",
+            "place_order",
+            json!({"tag": "gw-tag"}),
+            Some("gateway:desk:req-1".into()),
+        )
+        .await
+        .unwrap();
+    journal
+        .finish(&gw, SubmissionOutcome::Rejected)
+        .await
+        .unwrap();
+    assert!(matches!(
+        journal.refund_approval(&gw).await,
+        Err(rustyschwab::Error::InvalidParameter(_))
+    ));
+
+    // refund_approval() refuses armed submissions.
+    journal
+        .approve("desk", &lower, "operator", expires)
+        .await
+        .unwrap();
+    let armed = journal
+        .begin_once(
+            "desk",
+            "place_order",
+            json!({"tag": "armed-tag"}),
+            Some(lower.clone()),
+        )
+        .await
+        .unwrap();
+    journal.arm(&armed).await.unwrap();
+    journal
+        .finish(&armed, SubmissionOutcome::Rejected)
+        .await
+        .unwrap();
+    assert!(matches!(
+        journal.refund_approval(&armed).await,
+        Err(rustyschwab::Error::InvalidParameter(_))
+    ));
+
+    // refund_approval() refuses accepted submissions.
+    let lower2 = "b".repeat(64);
+    journal
+        .approve("desk", &lower2, "operator", expires)
+        .await
+        .unwrap();
+    let accepted = journal
+        .begin_once(
+            "desk",
+            "place_order",
+            json!({"tag": "accepted-tag"}),
+            Some(lower2.clone()),
+        )
+        .await
+        .unwrap();
+    journal
+        .finish(
+            &accepted,
+            SubmissionOutcome::Accepted {
+                order_id: Some("42".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        journal.refund_approval(&accepted).await,
+        Err(rustyschwab::Error::InvalidParameter(_))
+    ));
+
+    // refund_approval() keeps order tag spent and dedup_key intact when revoked.
+    let lower3 = "c".repeat(64);
+    journal
+        .approve("desk", &lower3, "operator", expires)
+        .await
+        .unwrap();
+    let revoked_attempt = journal
+        .begin_once(
+            "desk",
+            "place_order",
+            json!({"tag": "revoked-tag"}),
+            Some(lower3.clone()),
+        )
+        .await
+        .unwrap();
+    // Use Reconciled so finish() leaves the tag spent; refund_approval() must
+    // not release the order tag or clear dedup_key when the approval is revoked.
+    journal
+        .finish(
+            &revoked_attempt,
+            SubmissionOutcome::Reconciled {
+                evidence: "broker confirmed absent".into(),
+            },
+        )
+        .await
+        .unwrap();
+    journal.revoke_approval(&lower3, "operator").await.unwrap();
+    journal.refund_approval(&revoked_attempt).await.unwrap();
+    assert!(journal.tag_spent("desk", "revoked-tag").await.unwrap());
+    assert_eq!(
+        journal
+            .record(&revoked_attempt)
+            .await
+            .unwrap()
+            .unwrap()
+            .dedup_key
+            .as_deref(),
+        Some(lower3.as_str())
+    );
 }

@@ -34,4 +34,4 @@ Key facts for a model using or writing code against it:
 - [Shared authority](https://raw.githubusercontent.com/epistates/rustyschwab/main/docs/SHARED_AUTHORITY.md): one broker session serving several processes or hosts
 - [Paper limitations](https://raw.githubusercontent.com/epistates/rustyschwab/main/docs/PAPER_LIMITATIONS.md): what the simulator does not model
 - [Architecture](https://raw.githubusercontent.com/epistates/rustyschwab/main/docs/ARCHITECTURE_OVERVIEW.md): crates, request pipeline, durable state
-- [Contributing](https://raw.githubusercontent.com/epistates/rustyschwab/main/AGENTS.md): repository rules for coding agents
+- [Contributing](https://raw.githubusercontent.com/epistates/rustyschwab/main/CONTRIBUTING.md): workflow, checks and style

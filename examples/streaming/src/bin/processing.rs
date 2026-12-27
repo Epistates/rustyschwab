@@ -98,6 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = process_task.await;
     }
 
+    stream_client.disconnect().await;
     println!("\n✅ Shutdown complete!");
     Ok(())
 }

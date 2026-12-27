@@ -543,9 +543,19 @@ impl ExecutionStore for RemoteBackend {
         };
         match self.call(&request).await {
             Ok(count) => Ok(count),
-            // An authority older than this operation refuses it; the
-            // all-account count can only over-report, which is safe.
-            Err(_) => self.pending_count().await,
+            // An authority older than this operation refuses it with 400/501
+            // (or 422 "unknown variant" from serde/axum). Never fall back on
+            // auth, timeout, StateBusy, or server failures.
+            Err(Error::Remote { status, message })
+                if matches!(
+                    status,
+                    reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::NOT_IMPLEMENTED
+                ) || (status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+                    && message.to_ascii_lowercase().contains("unknown variant")) =>
+            {
+                self.pending_count().await
+            }
+            Err(error) => Err(error),
         }
     }
     async fn reconciliation_targets(&self, account: &str) -> Result<Vec<String>> {
@@ -748,5 +758,71 @@ mod tests {
         ));
         assert!(remote_rejection(StatusCode::SERVICE_UNAVAILABLE, b"").is_retryable());
         assert!(!remote_rejection(StatusCode::CONFLICT, b"").is_retryable());
+    }
+
+    #[tokio::test]
+    async fn pending_count_for_only_falls_back_on_unsupported_operation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_sequence(responses: Vec<(u16, String)>) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                for (status, body) in responses {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let reply = format!(
+                        "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}/v1/backend")
+        }
+
+        // 422 unknown variant falls back to pending_count().
+        let url = serve_sequence(vec![
+            (
+                422,
+                r#"{"error":"unknown variant `pending_for`"}"#.to_owned(),
+            ),
+            (200, "3".to_owned()),
+        ])
+        .await;
+        let backend = RemoteBackend::new(&url, "t".repeat(32).into()).unwrap();
+        assert_eq!(backend.pending_count_for(&["A".into()]).await.unwrap(), 3);
+
+        // 400 and 501 fall back to pending_count().
+        for code in [400, 501] {
+            let url = serve_sequence(vec![
+                (code, r#"{"error":"unsupported"}"#.to_owned()),
+                (200, "2".to_owned()),
+            ])
+            .await;
+            let backend = RemoteBackend::new(&url, "t".repeat(32).into()).unwrap();
+            assert_eq!(backend.pending_count_for(&["A".into()]).await.unwrap(), 2);
+        }
+
+        // 401 and 503 (StateBusy) MUST NOT fall back.
+        let url = serve_sequence(vec![(401, r#"{"error":"denied"}"#.to_owned())]).await;
+        let backend = RemoteBackend::new(&url, "t".repeat(32).into()).unwrap();
+        assert!(matches!(
+            backend.pending_count_for(&["A".into()]).await,
+            Err(Error::Remote { status, .. }) if status == StatusCode::UNAUTHORIZED
+        ));
+
+        let busy =
+            serde_json::to_string(&ErrorEnvelope::from(&Error::StateBusy("busy".into()))).unwrap();
+        let url = serve_sequence(vec![(503, busy)]).await;
+        let backend = RemoteBackend::new(&url, "t".repeat(32).into()).unwrap();
+        assert!(matches!(
+            backend.pending_count_for(&["A".into()]).await,
+            Err(Error::StateBusy(_))
+        ));
     }
 }

@@ -374,15 +374,29 @@ pub fn verify_file_permissions(path: &Path) -> Result<()> {
     open_private_file(path).map(drop)
 }
 
+/// Maximum size accepted by [`read_private_file`] (16 MiB).
+pub const MAX_PRIVATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Read a private file (see [`open_private_file`]) whole, into a buffer
-/// sized to it and wiped on drop.
+/// sized to it and wiped on drop, up to [`MAX_PRIVATE_FILE_BYTES`].
 pub fn read_private_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     use std::io::Read;
     let file = open_private_file(path)?;
     let len = file.metadata()?.len();
+    if len > MAX_PRIVATE_FILE_BYTES {
+        return Err(Error::Config(format!(
+            "Private file exceeds {MAX_PRIVATE_FILE_BYTES} bytes"
+        )));
+    }
     let mut contents = Zeroizing::new(Vec::with_capacity(usize::try_from(len).unwrap_or(0)));
-    // Read what was there when it was opened, so the buffer never grows.
-    file.take(len).read_to_end(&mut contents)?;
+    // Bound the read even if the file grows after metadata was inspected.
+    file.take(MAX_PRIVATE_FILE_BYTES + 1)
+        .read_to_end(&mut contents)?;
+    if contents.len() as u64 > MAX_PRIVATE_FILE_BYTES {
+        return Err(Error::Config(format!(
+            "Private file exceeds {MAX_PRIVATE_FILE_BYTES} bytes"
+        )));
+    }
     Ok(contents)
 }
 
@@ -428,9 +442,14 @@ pub fn read_trusted_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
             (owner == rustix::process::geteuid().as_raw() || owner == 0)
                 && metadata.permissions().mode() & 0o022 == 0
         };
-        if let Some(parent) = resolved.parent()
-            && !trusted(&std::fs::metadata(parent)?)
-        {
+        let (Some(parent), Some(name)) = (resolved.parent(), resolved.file_name()) else {
+            return Err(untrusted(path, "is not a regular file"));
+        };
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let dir = std::fs::File::from(
+            rustix::fs::open(parent, dir_flags, Mode::empty()).map_err(std::io::Error::from)?,
+        );
+        if !trusted(&dir.metadata()?) {
             return Err(untrusted(
                 path,
                 "is in a directory another account can write",
@@ -438,8 +457,9 @@ pub fn read_trusted_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
         }
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let file = std::fs::File::from(
-            rustix::fs::open(&resolved, flags, Mode::empty()).map_err(std::io::Error::from)?,
+            rustix::fs::openat(&dir, name, flags, Mode::empty()).map_err(std::io::Error::from)?,
         );
+        drop(dir);
         let metadata = file.metadata()?;
         if !metadata.file_type().is_file() {
             return Err(untrusted(path, "is not a regular file"));
@@ -455,7 +475,8 @@ pub fn read_trusted_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
     #[cfg(not(any(unix, windows)))]
     let file = std::fs::File::open(path)?;
     let mut contents = Vec::new();
-    file.take(limit + 1).read_to_end(&mut contents)?;
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut contents)?;
     if contents.len() as u64 > limit {
         return Err(Error::Config(format!(
             "Configuration file exceeds {limit} bytes"
@@ -666,6 +687,21 @@ mod tests {
         assert!(metadata.file_type().is_file());
         let mode = metadata.permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "File should have 0600 permissions");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_private_file_enforces_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversize.json");
+        secure_file_write(&path, b"{}").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(MAX_PRIVATE_FILE_BYTES + 1).unwrap();
+        drop(file);
+        assert!(matches!(
+            read_private_file(&path),
+            Err(Error::Config(msg)) if msg.contains("bytes")
+        ));
     }
 }
 #[cfg(windows)]

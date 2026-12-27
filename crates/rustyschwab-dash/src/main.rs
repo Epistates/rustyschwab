@@ -37,11 +37,22 @@ struct Args {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let log = options
         .open(&args.log)
         .with_context(|| format!("cannot open the log {}", args.log.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        log.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("cannot restrict permissions on {}", args.log.display()))?;
+    }
     tracing_subscriber::fmt()
         .with_writer(std::sync::Mutex::new(log))
         .with_ansi(false)
@@ -52,7 +63,9 @@ async fn main() -> anyhow::Result<()> {
 
     let mut config = ConsoleConfig::from_env()?;
     if let Some(operator) = args.operator {
-        config.operator = operator;
+        let trimmed = operator.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "--operator must not be empty");
+        config.operator = trimmed.to_owned();
     }
     config.watchlist.extend(
         args.watch
@@ -81,9 +94,23 @@ async fn run(
     // Clocks and countdowns move between snapshots.
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let (done, mut finished) = tokio::sync::mpsc::channel(4);
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     while !app.quit {
         terminal.draw(|frame| ui::render(frame, &app))?;
+        #[cfg(unix)]
+        let terminate = async {
+            tokio::select! {
+                _ = sigterm.recv() => {},
+                _ = sighup.recv() => {},
+            }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
         tokio::select! {
+            _ = terminate => break,
             event = events.next() => match event {
                 Some(Ok(Event::Key(key))) if key.is_press() => {
                     if let Some(command) = app.on_key(key) {

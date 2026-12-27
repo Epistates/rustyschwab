@@ -63,6 +63,10 @@ const DROP_FIELDS: &[&str] = &[
     "firstName",
     "lastName",
     "brokerRepCode",
+    // OAuth tokens
+    "access_token",
+    "refresh_token",
+    "id_token",
 ];
 
 /// Field names whose string value is masked to `***<last-4>`.
@@ -178,18 +182,22 @@ fn redact_stream_content_with(service: &str, value: &mut Value, mask_accounts: b
     // credentials are dropped even when account masking is disabled for
     // debugging.
     if let Some(slot) = value.get_mut("messageData")
-        && let Value::String(s) = &*slot
-        && let Ok(mut inner @ Value::Object(_)) = serde_json::from_str::<Value>(s)
+        && let Value::String(s) = slot
     {
-        redact_with(&mut inner, mask_accounts);
-        *slot = inner;
+        if let Ok(mut inner @ Value::Object(_)) = serde_json::from_str::<Value>(s) {
+            redact_with(&mut inner, mask_accounts);
+            *slot = inner;
+        } else if mask_accounts {
+            *s = mask_digit_runs(s);
+        }
     }
 }
 
 /// Mask what may be an account number inside free text (Schwab's error
-/// prose): a standalone run of 8 or 9 digits keeps its last four. Longer
-/// runs are order or activity IDs and stay readable; shorter ones are
-/// quantities and prices. Only when masking is enabled.
+/// prose): a standalone run of 8 to 12 digits or a dashed `1234-5678`
+/// account number keeps its last four. Longer runs are order or activity
+/// IDs and stay readable; shorter ones are quantities and prices. Only
+/// when masking is enabled.
 pub fn mask_accounts_in_text(text: &str) -> String {
     if !account_masking_enabled() {
         return text.to_owned();
@@ -198,17 +206,47 @@ pub fn mask_accounts_in_text(text: &str) -> String {
 }
 
 fn mask_digit_runs(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    // First mask standalone `dddd-dddd` dashed account numbers.
+    let bytes = text.as_bytes();
+    let mut dashed = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_boundary = |idx: isize| {
+            if idx < 0 || idx as usize >= bytes.len() {
+                true
+            } else {
+                let b = bytes[idx as usize];
+                !b.is_ascii_alphanumeric() && b != b'-'
+            }
+        };
+        if i + 9 <= bytes.len()
+            && is_boundary(i as isize - 1)
+            && is_boundary((i + 9) as isize)
+            && bytes[i..i + 4].iter().all(u8::is_ascii_digit)
+            && bytes[i + 4] == b'-'
+            && bytes[i + 5..i + 9].iter().all(u8::is_ascii_digit)
+        {
+            dashed.push_str("***");
+            dashed.push_str(&text[i + 5..i + 9]);
+            i += 9;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            dashed.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    let mut out = String::with_capacity(dashed.len());
     let mut run = String::new();
     let flush = |run: &mut String, out: &mut String| {
-        if (8..=9).contains(&run.len()) {
+        if (8..=12).contains(&run.len()) {
             out.push_str(&mask_account(run));
         } else {
             out.push_str(run);
         }
         run.clear();
     };
-    for c in text.chars() {
+    for c in dashed.chars() {
         if c.is_ascii_digit() {
             run.push(c);
         } else {
@@ -265,8 +303,27 @@ mod tests {
             mask_digit_runs("Account 12345678 cannot trade AAPL; order 1004055538123 stands"),
             "Account ***5678 cannot trade AAPL; order 1004055538123 stands"
         );
+        assert_eq!(
+            mask_digit_runs("Account 1234-5678 and 123456789012 on 2026-12-27"),
+            "Account ***5678 and ***9012 on 2026-12-27"
+        );
         assert_eq!(mask_digit_runs("qty 100 at 150.25"), "qty 100 at 150.25");
         assert_eq!(mask_digit_runs("123456789"), "***6789");
+    }
+
+    #[test]
+    fn drops_oauth_token_fields() {
+        let mut v = json!({
+            "access_token": "a",
+            "refresh_token": "r",
+            "id_token": "i",
+            "kept": 1
+        });
+        redact_with(&mut v, false);
+        assert!(v.get("access_token").is_none());
+        assert!(v.get("refresh_token").is_none());
+        assert!(v.get("id_token").is_none());
+        assert_eq!(v["kept"], 1);
     }
 
     #[test]
@@ -408,6 +465,14 @@ mod tests {
             assert_eq!(v["accountNumber"], "***4321");
             assert_eq!(v["messageData"], text);
         }
+        let mut err = json!({
+            "key": "Account Activity",
+            "accountNumber": "987654321",
+            "messageType": "ERROR",
+            "messageData": "Account 1234-5678 / 987654321012 rejected"
+        });
+        redact_stream_content("ACCT_ACTIVITY", &mut err);
+        assert_eq!(err["messageData"], "Account ***5678 / ***1012 rejected");
     }
 
     #[test]
@@ -427,7 +492,7 @@ mod tests {
         let mut v = json!({"transactions": [{
             "description": "ELECTRONIC FUNDING RECEIPT FROM 123456789",
             "orderId": 1004538521,
-            "memo": "Journal 87654321 qty 100 at 12.50 order 1004538521"
+            "memo": "Journal 87654321 qty 100 at 12.50 order 1004538521123"
         }]});
         redact(&mut v);
         assert_eq!(
@@ -436,7 +501,7 @@ mod tests {
         );
         assert_eq!(
             v["transactions"][0]["memo"],
-            "Journal ***4321 qty 100 at 12.50 order 1004538521"
+            "Journal ***4321 qty 100 at 12.50 order 1004538521123"
         );
         assert_eq!(v["transactions"][0]["orderId"], 1004538521);
     }

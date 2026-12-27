@@ -1313,6 +1313,7 @@ async fn a_held_submission_ends_with_its_http_session() {
             let mut request = axum::http::Request::builder()
                 .method(method)
                 .uri("/mcp")
+                .header("host", "127.0.0.1")
                 .header("authorization", format!("Bearer {token}"))
                 .header("content-type", "application/json")
                 .header("accept", "application/json, text/event-stream")
@@ -1575,6 +1576,7 @@ async fn a_slow_http_call_answers_as_an_event_stream() {
     let request = axum::http::Request::builder()
         .method("POST")
         .uri("/mcp")
+        .header("host", "127.0.0.1")
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")
@@ -2094,4 +2096,65 @@ async fn delegation_decides_approval_within_the_policys_ceiling() {
             .await
             .is_err()
     );
+}
+
+/// Regression test: a marketable SELL STOP_LIMIT at $0.01/$0.01 on a $200
+/// stock must be rejected by the price collar in both `check_order` and
+/// `place_order`.
+#[tokio::test]
+async fn sell_stop_limit_penny_order_is_rejected_by_collar_in_check_and_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let (broker, _) = venue(dir.path()).await;
+    broker
+        .apply(PaperEvent {
+            sequence: 3,
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            kind: PaperEventKind::Quote {
+                symbol: "AAPL".into(),
+                bid: d("200"),
+                ask: d("200.5"),
+                bid_size: d("100"),
+                ask_size: d("100"),
+                source_at_ms: chrono::Utc::now().timestamp_millis(),
+            },
+        })
+        .await
+        .unwrap();
+    let mut desk = policy();
+    desk.max_notional = Some(d("100000"));
+    desk.price_collar_bps = std::num::NonZeroU32::new(500);
+    let server = AuthorizedServer::new(backend(broker.clone(), None), TRADING, desk);
+    let code = |answer: &Value| answer["error"]["code"].as_str().map(str::to_owned);
+    let penny_stop_limit = json!({
+        "account_hash": ACCOUNT,
+        "order": {
+            "orderStrategyType": "SINGLE",
+            "orderType": "STOP_LIMIT",
+            "session": "NORMAL",
+            "duration": "DAY",
+            "stopPrice": "0.01",
+            "price": "0.01",
+            "orderLegCollection": [{
+                "quantity": "1",
+                "instruction": "SELL",
+                "instrument": {"symbol": "AAPL", "assetType": "EQUITY"}
+            }]
+        }
+    });
+
+    let checked = call(&server, "check_order", penny_stop_limit.clone()).await;
+    assert_eq!(checked["allowed"], false, "{checked}");
+    assert!(
+        checked["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "risk_denied"
+                && r["message"].as_str().unwrap_or_default().contains("collar")),
+        "{checked}"
+    );
+
+    let placed = call(&server, "place_order", penny_stop_limit).await;
+    assert_eq!(code(&placed).as_deref(), Some("risk_denied"), "{placed}");
+    assert!(broker.orders(ACCOUNT, 0, 10).await.unwrap().is_empty());
 }

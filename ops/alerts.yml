@@ -33,14 +33,58 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: Account baseline is too old for trading
+          runbook: docs/OPERATIONS.md
       - alert: SchwabAuthRefreshFailure
         expr: increase(schwab_token_refresh_total{outcome="failure"}[5m]) > 0
         labels: {severity: critical}
         annotations:
           summary: Authentication refresh failed
+          runbook: docs/OPERATIONS.md
       - alert: SchwabTradingUnavailable
         expr: schwab_trading_ready == 0
         for: 1m
         labels: {severity: critical}
         annotations:
           summary: Trading readiness has remained false
+          runbook: docs/OPERATIONS.md
+      - alert: SchwabDeadManSwitchFailed
+        expr: increase(schwab_mcp_dead_man_firings_total{outcome="failed"}[5m]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: Dead-man switch firing failed to cancel working orders
+          runbook: docs/OPERATIONS.md
+      - alert: SchwabStreamRecoveryUnready
+        expr: schwab_stream_recovery_ready == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: Stream cache recovery did not complete within its deadline
+          runbook: docs/OPERATIONS.md
+      - alert: SchwabRecoveryUnready
+        expr: schwab_recovery_ready == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: Recovery worker still has accounts waiting to reconcile
+          runbook: docs/OPERATIONS.md
+      - alert: SchwabUnreconciledAccounts
+        expr: schwab_unreconciled_accounts > 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: Required accounts lack a fresh reconciled baseline
+          runbook: docs/OPERATIONS.md
+      - alert: SchwabCircuitBreakerOpen
+        expr: schwab_circuit_state == 2
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: Schwab HTTP circuit breaker is open
+          runbook: docs/OPERATIONS.md
+      - alert: SchwabStreamDisconnected
+        expr: schwab_stream_connected == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: Streaming WebSocket session has remained disconnected
+          runbook: docs/OPERATIONS.md

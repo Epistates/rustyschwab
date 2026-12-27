@@ -410,7 +410,7 @@ impl OAuthGrant {
 async fn post_oauth_token(
     client: &reqwest::Client,
     config: &OAuthConfig,
-    form: &[(&str, String)],
+    form: &[(&str, &str)],
     grant: OAuthGrant,
 ) -> AuthResult<TokenResponse> {
     let result = post_oauth_token_with_retry(client, config, form, grant).await;
@@ -426,16 +426,22 @@ async fn post_oauth_token(
 async fn post_oauth_token_with_retry(
     client: &reqwest::Client,
     config: &OAuthConfig,
-    form: &[(&str, String)],
+    form: &[(&str, &str)],
     grant: OAuthGrant,
 ) -> AuthResult<TokenResponse> {
-    let auth_header = create_basic_header(&config.app_key, &config.app_secret);
+    let auth_header =
+        zeroize::Zeroizing::new(create_basic_header(&config.app_key, &config.app_secret));
+    // Single-use authorization codes must never be retried on timeout or 5xx.
+    let max_attempts = match grant {
+        OAuthGrant::AuthCode => 1,
+        OAuthGrant::Refresh => OAUTH_TOKEN_RETRY_ATTEMPTS,
+    };
 
     let mut last_err: Option<AuthError> = None;
-    for attempt in 1..=OAUTH_TOKEN_RETRY_ATTEMPTS {
+    for attempt in 1..=max_attempts {
         let result = client
             .post(&config.token_url)
-            .header("Authorization", &auth_header)
+            .header("Authorization", auth_header.as_str())
             .header("Content-Type", "application/x-www-form-urlencoded")
             .form(form)
             .send()
@@ -444,10 +450,10 @@ async fn post_oauth_token_with_retry(
         let response = match result {
             Ok(r) => r,
             Err(e) => {
-                // Network / timeout — retry
+                // Network / timeout — retry only for repeatable grants.
                 let err = grant.wrap(format!("oauth request error: {e}"));
                 last_err = Some(err);
-                if attempt < OAUTH_TOKEN_RETRY_ATTEMPTS {
+                if attempt < max_attempts {
                     backoff(attempt).await;
                     continue;
                 }
@@ -464,14 +470,14 @@ async fn post_oauth_token_with_retry(
 
         // Do not propagate token endpoint bodies: a proxy can echo credentials.
 
-        // 5xx: transient — retry. 4xx: fatal — return immediately.
+        // 5xx: transient — retry only for repeatable grants. 4xx: fatal — return immediately.
         if status.is_server_error() {
             warn!(
                 "oauth token endpoint returned {} on attempt {}/{}",
-                status, attempt, OAUTH_TOKEN_RETRY_ATTEMPTS
+                status, attempt, max_attempts
             );
             last_err = Some(grant.wrap(format!("oauth token endpoint returned {status}")));
-            if attempt < OAUTH_TOKEN_RETRY_ATTEMPTS {
+            if attempt < max_attempts {
                 backoff(attempt).await;
                 continue;
             }
@@ -734,7 +740,7 @@ impl AuthManager {
                 "the refresh token expired (seven days after authorization)".into(),
             ));
         }
-        let refresh_token = old.refresh_token()?;
+        let refresh_token = zeroize::Zeroizing::new(old.refresh_token()?);
         if refresh_token.is_empty() {
             return Err(AuthError::MissingRefreshToken);
         }
@@ -845,7 +851,7 @@ impl AuthManager {
         // query parser decodes one taken from the URL.
         let code = code.trim();
         let extracted_code = if code.starts_with("https://") || code.starts_with("http://") {
-            self.extract_code_from_callback_url(code)?
+            self.extract_code_from_callback_url(code).await?
         } else {
             urlencoding::decode(code)
                 .map_err(|_| {
@@ -916,12 +922,20 @@ impl AuthManager {
         Ok(())
     }
 
+    /// Offload [`Self::consume_callback_state`] onto the blocking pool.
+    async fn consume_callback_state_async(&self, supplied: Option<String>) -> AuthResult<()> {
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || manager.consume_callback_state(supplied.as_deref()))
+            .await
+            .map_err(|e| AuthError::TokenStorage(std::io::Error::other(e)))?
+    }
+
     /// Where a started authorization's state waits, beside the token file.
     fn pending_state_path(&self) -> PathBuf {
         self.config.tokens_file.with_extension("oauth-state")
     }
 
-    fn extract_code_from_callback_url(&self, url: &str) -> AuthResult<String> {
+    async fn extract_code_from_callback_url(&self, url: &str) -> AuthResult<String> {
         // Parse URL to extract code and state parameters
         let parsed = url::Url::parse(url)
             .map_err(|e| AuthError::InvalidCallbackUrl(format!("Invalid callback URL: {}", e)))?;
@@ -932,7 +946,7 @@ impl AuthManager {
             .find(|(key, _)| key == "state")
             .map(|(_, value)| value.into_owned());
 
-        self.consume_callback_state(callback_state.as_deref())?;
+        self.consume_callback_state_async(callback_state).await?;
 
         // Extract code from query parameters.
         //
@@ -983,19 +997,23 @@ impl AuthManager {
             self.config.app_secret.len()
         );
 
-        let mut form_params: Vec<(&str, String)> = vec![
-            ("grant_type", OAuthGrant::AuthCode.grant_type().to_string()),
-            ("code", code_with_at.clone()),
-            ("redirect_uri", self.config.callback_url.clone()),
+        let mut form_params: Vec<(&str, &str)> = vec![
+            ("grant_type", OAuthGrant::AuthCode.grant_type()),
+            ("code", code_with_at.as_str()),
+            ("redirect_uri", self.config.callback_url.as_str()),
         ];
-        if self.config.pkce_enabled {
+        let verifier = if self.config.pkce_enabled {
             // CRITICAL: Take (consume) the verifier to enforce single-use per RFC 7636
             // This prevents accidental reuse and ensures spec compliance
-            let verifier = self.pkce_verifier.write().take().ok_or_else(|| {
+            Some(self.pkce_verifier.write().take().ok_or_else(|| {
                 AuthError::OAuthFlow(
                     "PKCE enabled but no code verifier found. Call authorize() first.".to_string(),
                 )
-            })?;
+            })?)
+        } else {
+            None
+        };
+        if let Some(verifier) = verifier.as_deref() {
             form_params.push(("code_verifier", verifier));
             // Verifier is now consumed and cannot be reused
         }
@@ -1010,8 +1028,11 @@ impl AuthManager {
         let tokens = token_response.into_token_set(requested_at);
 
         let _file_lock = token_store::refresh_lock(&self.config.tokens_file).await?;
-        self.store_save(tokens.clone()).await?;
+        // Tokens are live as soon as Schwab issues them: update memory and
+        // clear any prior reauthorization refusal before persisting to disk.
         *self.tokens.write() = Some(tokens.clone());
+        *self.reauthorization.write() = None;
+        self.store_save(tokens.clone()).await?;
 
         Ok(tokens)
     }
@@ -1025,8 +1046,8 @@ impl AuthManager {
             &client,
             &self.config,
             &[
-                ("grant_type", OAuthGrant::Refresh.grant_type().to_string()),
-                ("refresh_token", refresh_token.to_string()),
+                ("grant_type", OAuthGrant::Refresh.grant_type()),
+                ("refresh_token", refresh_token),
             ],
             OAuthGrant::Refresh,
         )
@@ -1115,6 +1136,15 @@ impl AuthManager {
         let tx = Arc::new(Mutex::new(Some(tx)));
 
         // OAuth callback handler
+        let html_response = |body: String| {
+            (
+                [
+                    (axum::http::header::CACHE_CONTROL, "no-store"),
+                    (axum::http::header::REFERRER_POLICY, "no-referrer"),
+                ],
+                Html(body),
+            )
+        };
         let callback_handler = {
             let tx = tx.clone();
             let manager = self.clone();
@@ -1122,10 +1152,13 @@ impl AuthManager {
                 let manager = manager.clone();
                 async move {
                     if manager
-                        .consume_callback_state(params.state.as_deref())
+                        .consume_callback_state_async(params.state)
+                        .await
                         .is_err()
                     {
-                        return Html("Invalid or expired authorization callback".to_string());
+                        return html_response(
+                            "Invalid or expired authorization callback".to_string(),
+                        );
                     }
                     let outcome = match (params.code, params.error) {
                         // Extract code and add @ like Python reference does
@@ -1150,13 +1183,13 @@ impl AuthManager {
                         let _ = tx.send(outcome);
                     }
                     if !succeeded {
-                        return Html(
+                        return html_response(
                             "Authorization was not granted; return to your application."
                                 .to_string(),
                         );
                     }
 
-                    Html(
+                    html_response(
                         r#"<!DOCTYPE html>
                     <html>
                     <head>
@@ -1234,14 +1267,30 @@ impl AuthManager {
             let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
                 AuthError::OAuthFlow(format!("Failed to bind to port {}: {}", port, e))
             })?;
-            let server = axum::serve(listener, app);
+            let shutdown = Arc::new(tokio::sync::Notify::new());
+            let shutdown_wait = shutdown.clone();
+            let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+                shutdown_wait.notified().await;
+            });
+            let mut server_task = tokio::spawn(async move { server.await });
 
             let wait = async {
                 tokio::select! {
-                    code = rx => code.map_err(|_| {
-                        AuthError::OAuthFlow("Failed to receive authorization code".to_string())
-                    })?,
-                    result = server => Err(AuthError::OAuthFlow(format!(
+                    code = rx => {
+                        let outcome = code.map_err(|_| {
+                            AuthError::OAuthFlow("Failed to receive authorization code".to_string())
+                        })?;
+                        // Signal graceful shutdown so the HTML response flushes
+                        // before the listener closes.
+                        shutdown.notify_waiters();
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            &mut server_task,
+                        )
+                        .await;
+                        outcome
+                    }
+                    result = &mut server_task => Err(AuthError::OAuthFlow(format!(
                         "Callback server stopped unexpectedly: {result:?}"
                     ))),
                 }
@@ -1251,6 +1300,7 @@ impl AuthManager {
             tokio::time::timeout(AUTHORIZATION_TTL, wait)
                 .await
                 .unwrap_or_else(|_| {
+                    shutdown.notify_waiters();
                     Err(AuthError::OAuthFlow(
                         "Timed out waiting for the authorization callback".into(),
                     ))
@@ -1276,15 +1326,27 @@ impl AuthManager {
             let rustls_config =
                 axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(server_config));
 
-            let server =
-                axum_server::bind_rustls(addr, rustls_config).serve(app.into_make_service());
+            let handle = axum_server::Handle::new();
+            let server = axum_server::bind_rustls(addr, rustls_config)
+                .handle(handle.clone())
+                .serve(app.into_make_service());
+            let mut server_task = tokio::spawn(server);
 
             let wait = async {
                 tokio::select! {
-                    code = rx => code.map_err(|_| {
-                        AuthError::OAuthFlow("Failed to receive authorization code".to_string())
-                    })?,
-                    result = server => Err(AuthError::OAuthFlow(format!(
+                    code = rx => {
+                        let outcome = code.map_err(|_| {
+                            AuthError::OAuthFlow("Failed to receive authorization code".to_string())
+                        })?;
+                        handle.graceful_shutdown(Some(std::time::Duration::from_secs(2)));
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            &mut server_task,
+                        )
+                        .await;
+                        outcome
+                    }
+                    result = &mut server_task => Err(AuthError::OAuthFlow(format!(
                         "Callback server stopped unexpectedly: {result:?}"
                     ))),
                 }
@@ -1294,6 +1356,7 @@ impl AuthManager {
             tokio::time::timeout(AUTHORIZATION_TTL, wait)
                 .await
                 .unwrap_or_else(|_| {
+                    handle.graceful_shutdown(Some(std::time::Duration::from_secs(1)));
                     Err(AuthError::OAuthFlow(
                         "Timed out waiting for the authorization callback".into(),
                     ))
@@ -1591,5 +1654,44 @@ mod callback_regressions {
         assert!(lifetime(r#"{"access_token":"a","expires_in":"soon"}"#).is_err());
         let defaults: TokenResponse = serde_json::from_str(r#"{"access_token":"a"}"#).unwrap();
         assert_eq!(defaults.token_type, "Bearer");
+    }
+
+    #[cfg(feature = "callback-server")]
+    #[tokio::test]
+    async fn auth_code_grant_does_not_retry_on_5xx() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let app = axum::Router::new().route(
+            "/oauth/token",
+            axum::routing::post(move || {
+                let hits_srv = hits_srv.clone();
+                async move {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let config = OAuthConfig {
+            app_key: "k".repeat(32),
+            app_secret: "s".repeat(16),
+            token_url: format!("http://{addr}/oauth/token"),
+            ..Default::default()
+        };
+        let client = reqwest::Client::new();
+        let err = post_oauth_token_with_retry(
+            &client,
+            &config,
+            &[("grant_type", "authorization_code"), ("code", "abc@")],
+            OAuthGrant::AuthCode,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AuthError::OAuthFlow(_)));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 }

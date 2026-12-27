@@ -159,6 +159,14 @@ pub struct QuoteFundamental {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct QuoteExtended {
+    pub ask_price: Option<f64>,
+    pub ask_size: Option<i32>,
+    pub bid_price: Option<f64>,
+    pub bid_size: Option<i32>,
+    pub last_price: Option<f64>,
+    pub last_size: Option<i32>,
+    pub mark: Option<f64>,
+    pub trade_time: Option<i64>,
     pub extended_price: Option<f64>,
     pub extended_change: Option<f64>,
     pub extended_change_percent: Option<f64>,
@@ -358,7 +366,20 @@ pub struct OptionContract {
     #[serde(rename = "inTheMoney")]
     pub is_in_the_money: Option<bool>,
     pub is_divident: Option<bool>,
+    pub non_standard: Option<bool>,
+    pub penny_pilot: Option<bool>,
+    pub mini: Option<bool>,
+    pub intrinsic_value: Option<f64>,
+    pub extrinsic_value: Option<f64>,
+    pub option_root: Option<String>,
+    pub percent_change: Option<f64>,
+    pub mark_change: Option<f64>,
+    pub mark_percent_change: Option<f64>,
+    pub exercise_type: Option<String>,
+    pub deliverable_note: Option<String>,
+    #[serde(default)]
     pub strike_price: f64,
+    #[serde(default)]
     pub expiration_date: String,
     pub expiration_type: Option<String>,
     pub days_to_expiration: Option<i32>,
@@ -1291,6 +1312,26 @@ impl OptionChainParams {
                 ));
             }
         }
+        for (field, value) in [
+            ("interval", self.interval),
+            ("strike", self.strike),
+            ("underlyingPrice", self.underlying_price),
+        ] {
+            if value.is_some_and(|v| v <= 0.0) {
+                return Err(VE::new(
+                    K::OutOfRange,
+                    Some(field),
+                    format!("{field} must be positive"),
+                ));
+            }
+        }
+        if self.volatility.is_some_and(|v| v < 0.0) {
+            return Err(VE::new(
+                K::OutOfRange,
+                Some("volatility"),
+                "volatility must not be negative",
+            ));
+        }
         Ok(())
     }
 }
@@ -1333,13 +1374,12 @@ impl ApiError {
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(title) = &self.title {
-            write!(f, "{title}")?;
+        match (&self.title, &self.detail) {
+            (Some(title), Some(detail)) => write!(f, "{title}: {detail}"),
+            (Some(title), None) => write!(f, "{title}"),
+            (None, Some(detail)) => write!(f, "{detail}"),
+            (None, None) => Ok(()),
         }
-        if let Some(detail) = &self.detail {
-            write!(f, ": {detail}")?;
-        }
-        Ok(())
     }
 }
 
@@ -1380,7 +1420,7 @@ pub struct Session {
     pub extra: HashMap<String, serde_json::Value>,
 }
 
-/// Session hours for pre-market, regular, and post-market.
+/// Session hours for pre-market, regular, post-market, and outcry sessions.
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -1390,6 +1430,7 @@ pub struct SessionHours {
     pub pre_market: Option<Vec<Session>>,
     pub regular_market: Option<Vec<Session>>,
     pub post_market: Option<Vec<Session>>,
+    pub outcry_market: Option<Vec<Session>>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -1440,18 +1481,22 @@ impl MarketHours {
     /// after the last window, since the next day's calendar is a separate
     /// request.
     pub fn phase_at(&self, at: DateTime<Utc>) -> (SessionPhase, Option<SessionTransition>) {
-        // Each window opens its phase at `start` and closes the market at
-        // `end`; where two windows meet, the opening wins.
-        let mut events: Vec<(DateTime<FixedOffset>, SessionPhase)> = Vec::new();
+        // Collect valid windows and track which ones are active at each
+        // boundary instant so overlapping windows never collapse prematurely
+        // to `Closed`. Priority when windows overlap: Regular, PreMarket,
+        // PostMarket.
+        let mut windows: Vec<(DateTime<FixedOffset>, DateTime<FixedOffset>, SessionPhase)> =
+            Vec::new();
+        let mut boundaries: Vec<DateTime<FixedOffset>> = Vec::new();
         if self.is_open != Some(false)
             && let Some(hours) = &self.session_hours
         {
-            for (phase, windows) in [
-                (SessionPhase::PreMarket, &hours.pre_market),
+            for (phase, list) in [
                 (SessionPhase::Regular, &hours.regular_market),
+                (SessionPhase::PreMarket, &hours.pre_market),
                 (SessionPhase::PostMarket, &hours.post_market),
             ] {
-                for window in windows.iter().flatten() {
+                for window in list.iter().flatten() {
                     let parse = |bound: &Option<String>| {
                         bound
                             .as_deref()
@@ -1460,25 +1505,43 @@ impl MarketHours {
                     if let (Some(start), Some(end)) = (parse(&window.start), parse(&window.end))
                         && start < end
                     {
-                        events.push((end, SessionPhase::Closed));
-                        events.push((start, phase));
+                        windows.push((start, end, phase));
+                        boundaries.push(start);
+                        boundaries.push(end);
                     }
                 }
             }
         }
-        events.sort_by_key(|(at, phase)| (*at, *phase != SessionPhase::Closed));
-        events.dedup_by(|later, earlier| {
-            later.0 == earlier.0 && {
-                earlier.1 = later.1;
-                true
+        boundaries.sort();
+        boundaries.dedup();
+        let mut timeline: Vec<(DateTime<FixedOffset>, SessionPhase)> = Vec::new();
+        for boundary in boundaries {
+            let active = [
+                SessionPhase::Regular,
+                SessionPhase::PreMarket,
+                SessionPhase::PostMarket,
+            ]
+            .into_iter()
+            .find(|candidate| {
+                windows.iter().any(|(start, end, phase)| {
+                    *phase == *candidate && *start <= boundary && boundary < *end
+                })
+            })
+            .unwrap_or(SessionPhase::Closed);
+            if timeline.last().is_some_and(|(_, prev)| *prev == active) {
+                continue;
             }
-        });
-        let phase = events
+            if timeline.is_empty() && active == SessionPhase::Closed {
+                continue;
+            }
+            timeline.push((boundary, active));
+        }
+        let phase = timeline
             .iter()
             .rev()
             .find(|(start, _)| *start <= at)
             .map_or(SessionPhase::Closed, |(_, phase)| *phase);
-        let next = events
+        let next = timeline
             .iter()
             .find(|(start, _)| *start > at)
             .map(|(at, phase)| SessionTransition {
@@ -1504,4 +1567,114 @@ pub fn equity_hours(response: &MarketsHoursResponse) -> Option<&MarketHours> {
     market
         .get("EQ")
         .or_else(|| market.get(Market::Equity.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn quote_extended_and_option_contract_decode_new_and_legacy_fields() {
+        let ext: QuoteExtended = serde_json::from_value(serde_json::json!({
+            "askPrice": 150.2, "askSize": 10, "bidPrice": 150.1, "bidSize": 5,
+            "lastPrice": 150.15, "lastSize": 2, "mark": 150.15, "tradeTime": 1700000000,
+            "extendedPrice": 150.15, "extendedChange": 0.5,
+            "extendedChangePercent": 0.33, "extendedPriceTime": 1700000001
+        }))
+        .unwrap();
+        assert_eq!(ext.ask_price, Some(150.2));
+        assert_eq!(ext.bid_size, Some(5));
+        assert_eq!(ext.last_price, Some(150.15));
+        assert_eq!(ext.mark, Some(150.15));
+        assert_eq!(ext.extended_price, Some(150.15));
+        assert_eq!(ext.extended_price_time, Some(1700000001));
+
+        let contract: OptionContract = serde_json::from_value(serde_json::json!({
+            "putCall": "CALL", "symbol": "AAPL  260116C00200000",
+            "isDivident": false, "nonStandard": true, "pennyPilot": true, "mini": false,
+            "intrinsicValue": 1.25, "extrinsicValue": 2.5, "optionRoot": "AAPL",
+            "percentChange": 3.2, "markChange": 0.1, "markPercentChange": 2.7,
+            "exerciseType": "A", "deliverableNote": "100 shares"
+        }))
+        .unwrap();
+        assert_eq!(contract.is_divident, Some(false));
+        assert_eq!(contract.non_standard, Some(true));
+        assert_eq!(contract.penny_pilot, Some(true));
+        assert_eq!(contract.mini, Some(false));
+        assert_eq!(contract.intrinsic_value, Some(1.25));
+        assert_eq!(contract.extrinsic_value, Some(2.5));
+        assert_eq!(contract.option_root.as_deref(), Some("AAPL"));
+        assert_eq!(contract.exercise_type.as_deref(), Some("A"));
+        assert_eq!(contract.deliverable_note.as_deref(), Some("100 shares"));
+        assert_eq!(contract.strike_price, 0.0);
+        assert_eq!(contract.expiration_date, "");
+    }
+
+    #[test]
+    fn market_hours_overlapping_windows_stay_active() {
+        let hours: MarketHours = serde_json::from_value(serde_json::json!({
+            "isOpen": true,
+            "sessionHours": {
+                "preMarket": [{"start": "2026-01-05T09:00:00Z", "end": "2026-01-05T15:00:00Z"}],
+                "regularMarket": [{"start": "2026-01-05T14:30:00Z", "end": "2026-01-05T21:00:00Z"}],
+                "postMarket": [{"start": "2026-01-05T20:30:00Z", "end": "2026-01-05T23:00:00Z"}],
+                "outcryMarket": [{"start": "2026-01-05T14:30:00Z", "end": "2026-01-05T21:00:00Z"}]
+            }
+        }))
+        .unwrap();
+        assert!(
+            hours
+                .session_hours
+                .as_ref()
+                .and_then(|s| s.outcry_market.as_ref())
+                .is_some()
+        );
+        let at = |h, m| Utc.with_ymd_and_hms(2026, 1, 5, h, m, 0).unwrap();
+        // Pre-market ends at 15:00 while regular (14:30-21:00) is still active.
+        assert_eq!(hours.phase_at(at(15, 0)).0, SessionPhase::Regular);
+        assert_eq!(hours.phase_at(at(16, 0)).0, SessionPhase::Regular);
+        // Post-market overlaps regular at 20:30; regular wins until 21:00.
+        assert_eq!(hours.phase_at(at(20, 45)).0, SessionPhase::Regular);
+        assert_eq!(hours.phase_at(at(21, 0)).0, SessionPhase::PostMarket);
+        assert_eq!(hours.phase_at(at(23, 0)).0, SessionPhase::Closed);
+    }
+
+    #[test]
+    fn option_chain_params_validate_positive_and_non_negative_bounds() {
+        let mut p = OptionChainParams::new("AAPL");
+        p.interval = Some(0.0);
+        assert_eq!(p.validate().unwrap_err().field(), Some("interval"));
+        p.interval = Some(2.5);
+        p.strike = Some(-1.0);
+        assert_eq!(p.validate().unwrap_err().field(), Some("strike"));
+        p.strike = Some(150.0);
+        p.underlying_price = Some(0.0);
+        assert_eq!(p.validate().unwrap_err().field(), Some("underlyingPrice"));
+        p.underlying_price = Some(150.0);
+        p.volatility = Some(-0.1);
+        assert_eq!(p.validate().unwrap_err().field(), Some("volatility"));
+        p.volatility = Some(0.0);
+        p.interest_rate = Some(-0.5);
+        p.validate().unwrap();
+    }
+
+    #[test]
+    fn api_error_display_omits_leading_colon_without_title() {
+        let err = ApiError {
+            title: None,
+            detail: Some("bad request".into()),
+            ..Default::default()
+        };
+        assert_eq!(err.to_string(), "bad request");
+        assert_eq!(
+            ApiError::new(None, "Title", Some("detail".into())).to_string(),
+            "Title: detail"
+        );
+        assert_eq!(
+            ApiError::new(None, "OnlyTitle", None).to_string(),
+            "OnlyTitle"
+        );
+        assert_eq!(ApiError::default().to_string(), "");
+    }
 }

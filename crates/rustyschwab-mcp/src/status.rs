@@ -488,12 +488,18 @@ fn timeout(what: &str) -> ToolFailure {
     )
 }
 
+#[derive(Debug, Default)]
+struct CalendarState {
+    entry: Mutex<Option<CalendarEntry>>,
+    fetching: tokio::sync::Mutex<()>,
+}
+
 /// Schwab's equity calendar for the current day, with the next opening
 /// looked up once the day's sessions are over, kept while it can still
 /// answer: the day's schedule does not change, so only a date roll, a
 /// predicted opening arriving, or having nothing ahead re-reads it.
 #[derive(Debug, Clone, Default)]
-pub struct SessionCalendar(Arc<Mutex<Option<CalendarEntry>>>);
+pub struct SessionCalendar(Arc<CalendarState>);
 
 #[derive(Debug, Clone)]
 struct CalendarEntry {
@@ -506,20 +512,21 @@ struct CalendarEntry {
 
 impl SessionCalendar {
     /// The session at `now`, from cache when it can still answer.
+    /// Cold fetches are serialized so concurrent callers share one request.
     pub async fn session(
         &self,
         client: &SchwabClient,
         now: DateTime<Utc>,
     ) -> Result<EquitySession, ToolFailure> {
-        let cached = self.0.lock().clone();
-        let entry = match cached.filter(|entry| entry.answers(now)) {
-            Some(entry) => entry,
-            None => {
-                let entry = CalendarEntry::fetch(client, now).await?;
-                *self.0.lock() = Some(entry.clone());
-                entry
-            }
-        };
+        if let Some(entry) = self.0.entry.lock().clone().filter(|e| e.answers(now)) {
+            return Ok(entry.session(now));
+        }
+        let _single = self.0.fetching.lock().await;
+        if let Some(entry) = self.0.entry.lock().clone().filter(|e| e.answers(now)) {
+            return Ok(entry.session(now));
+        }
+        let entry = CalendarEntry::fetch(client, now).await?;
+        *self.0.entry.lock() = Some(entry.clone());
         Ok(entry.session(now))
     }
 }

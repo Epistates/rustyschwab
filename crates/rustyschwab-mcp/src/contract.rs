@@ -358,18 +358,19 @@ fn truncate(text: &str, max: usize) -> String {
 }
 
 /// Wrap a Schwab or stream-cache response with its provenance, redacted.
-pub fn envelope<T: Serialize>(source: Source, value: T) -> Value {
-    let mut data = serde_json::to_value(value).unwrap_or(Value::Null);
+pub fn envelope<T: Serialize>(source: Source, value: T) -> Result<Value, ToolFailure> {
+    let mut data = serde_json::to_value(value)
+        .map_err(|e| ToolFailure::internal("Response serialization failed", e))?;
     redact::apply(&mut data);
-    json!({
+    Ok(json!({
         "asOf": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         "source": source,
         "data": data,
-    })
+    }))
 }
 
 /// A Schwab REST response with its provenance, redacted.
-pub fn rest<T: Serialize>(value: T) -> Value {
+pub fn rest<T: Serialize>(value: T) -> Result<Value, ToolFailure> {
     envelope(Source::SchwabRest, value)
 }
 
@@ -604,11 +605,24 @@ mod tests {
         let value = envelope(
             Source::SchwabRest,
             json!({"accountNumber": "123456789", "streamerSocketUrl": "wss://x"}),
-        );
+        )
+        .unwrap();
         assert_eq!(value["source"], "schwab_rest");
         assert!(value["asOf"].as_str().unwrap().ends_with('Z'));
         assert_eq!(value["data"]["accountNumber"], "***6789");
         assert!(value["data"].get("streamerSocketUrl").is_none());
+    }
+
+    #[test]
+    fn envelope_returns_internal_error_when_serialization_fails() {
+        struct Unserializable;
+        impl Serialize for Unserializable {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("boom"))
+            }
+        }
+        let failure = envelope(Source::SchwabRest, Unserializable).unwrap_err();
+        assert_eq!(failure.code, FailureCode::Internal);
     }
 
     #[tokio::test]

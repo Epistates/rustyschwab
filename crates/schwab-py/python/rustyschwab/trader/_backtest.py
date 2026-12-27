@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import shutil
 import tempfile
 from dataclasses import dataclass, field
@@ -259,6 +260,61 @@ def book_event(symbol: str, at_ms: int, content: Mapping[str, Any]) -> Book:
     }
 
 
+def _add_months(moment: datetime, months: int) -> datetime:
+    year, month = divmod(moment.year * 12 + moment.month - 1 + months, 12)
+    day = min(moment.day, calendar.monthrange(year, month + 1)[1])
+    return moment.replace(year=year, month=month + 1, day=day)
+
+
+def _bar_end_ms(at_ms: int, frequency_type: str, frequency: int, candle_ms: int) -> int:
+    if frequency_type == "monthly":
+        secs, ms = divmod(at_ms, 1000)
+        opened = datetime.fromtimestamp(secs, tz=timezone.utc)
+        return _shared_epoch_ms(_add_months(opened, frequency)) + ms
+    return at_ms + candle_ms
+
+
+def _synthesize_monthly_events(
+    histories: Sequence[Mapping[str, Any]],
+    times: Sequence[int],
+    frequency: int,
+    fallback_ms: int,
+    simulation: Simulation,
+) -> list[dict[str, Any]]:
+    """Synthesize monthly bar events using each bar's exact calendar-month span.
+
+    Calling ``synthesize_quotes`` per month keeps each bar's quotes and session
+    close aligned to the true month boundary (28/29/30/31 days) so crossing
+    February succeeds without closing early or leaking quotes across months.
+    """
+    by_time: dict[int, list[dict[str, Any]]] = {}
+    for history in histories:
+        symbol = history["symbol"]
+        for candle in history["candles"]:
+            at = int(candle["datetime"])
+            if simulation.regular_hours_only and not regular_hours(at):
+                continue
+            by_time.setdefault(at, []).append(
+                {"symbol": symbol, "empty": False, "candles": [candle]}
+            )
+    events: list[dict[str, Any]] = []
+    next_seq = 1
+    for index, at in enumerate(times):
+        group = by_time.get(at)
+        if not group:
+            continue
+        boundary = _bar_end_ms(at, "monthly", frequency, fallback_ms)
+        if index + 1 < len(times):
+            boundary = min(boundary, times[index + 1])
+        span_ms = max(boundary - at, 1)
+        chunk = synthesize_quotes(
+            group, simulation.quote_model(span_ms), first_sequence=next_seq
+        )
+        events.extend(chunk)
+        next_seq += len(chunk)
+    return events
+
+
 def _candle_ms(frequency_type: str, frequency: int) -> int:
     if frequency_type == "minute":
         return frequency * 60_000
@@ -267,7 +323,10 @@ def _candle_ms(frequency_type: str, frequency: int) -> int:
     if frequency_type == "weekly":
         return 7 * 86_400_000
     if frequency_type == "monthly":
-        return 30 * 86_400_000
+        # Shortest calendar month (February in a non-leap year) so
+        # `synthesize_quotes` accepts consecutive monthly bars crossing Feb
+        # while the replay loop below uses exact calendar-month boundaries.
+        return 28 * 86_400_000
     raise ValueError(f"unsupported frequency_type {frequency_type!r}")
 
 
@@ -333,7 +392,11 @@ async def run_backtest(
             f"{where} no {freq}-{frequency_type} candles for {', '.join(symbols)} in the window"
         )
 
-    events = synthesize_quotes(histories, simulation.quote_model(candle_ms))
+    times = sorted(bars)
+    if frequency_type == "monthly":
+        events = _synthesize_monthly_events(histories, times, freq, candle_ms, simulation)
+    else:
+        events = synthesize_quotes(histories, simulation.quote_model(candle_ms))
     extra: list[Event] = []
     if level1:
         extra += recorded_events(
@@ -361,11 +424,12 @@ async def run_backtest(
 
         cursor = extra_cursor = 0
         sent = True
-        times = sorted(bars)
-        for at in times:
+        for index, at in enumerate(times):
             # A bar's quotes run from its open up to the next bar's; the
             # strategy sees the candle once they have all printed.
-            boundary = at + candle_ms
+            boundary = _bar_end_ms(at, frequency_type, freq, candle_ms)
+            if index + 1 < len(times):
+                boundary = min(boundary, times[index + 1])
             batch_end = cursor
             while batch_end < len(events) and events[batch_end]["at_ms"] < boundary:
                 batch_end += 1
@@ -412,7 +476,7 @@ async def run_backtest(
             mode="backtest",
             symbols=symbols,
             start_ms=times[0],
-            end_ms=times[-1] + candle_ms,
+            end_ms=_bar_end_ms(times[-1], frequency_type, freq, candle_ms),
             starting_cash=cash,
             simulation=simulation,
             stats=stats,

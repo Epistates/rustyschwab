@@ -110,6 +110,16 @@ fn merge(into: &mut Value, overrides: Map<String, Value>, path: &str) -> Result<
         };
         match value {
             Value::Object(children) if slot.is_object() => merge(slot, children, &at)?,
+            Value::Object(children) if at == "streaming" && slot.is_null() => {
+                let mut defaults =
+                    serde_json::to_value(StreamConfig::default()).map_err(|error| {
+                        Failure::input(format!(
+                            "cannot read the default stream configuration: {error}"
+                        ))
+                    })?;
+                merge(&mut defaults, children, &at)?;
+                *slot = defaults;
+            }
             Value::Number(seconds) if DURATION_KEYS.contains(&key.as_str()) => {
                 *slot = Value::String(duration(&seconds, &at)?);
             }
@@ -121,14 +131,19 @@ fn merge(into: &mut Value, overrides: Map<String, Value>, path: &str) -> Result<
 
 /// Seconds as the SDK's duration spelling, to the millisecond.
 fn duration(seconds: &serde_json::Number, at: &str) -> Result<String, Failure> {
-    let millis = seconds
+    let raw = seconds
         .as_f64()
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-        .map(|seconds| (seconds * 1000.0).round() as u64)
         .ok_or_else(|| {
             Failure::field(at, format!("{at} must be a non-negative number of seconds"))
         })?;
-    Ok(format!("{millis}ms"))
+    let millis_f64 = (raw * 1000.0).round();
+    // `u64::MAX as f64` rounds up to 2^64, so require strictly less than it to
+    // prevent saturating casts.
+    if !millis_f64.is_finite() || millis_f64 >= (u64::MAX as f64) {
+        return Err(Failure::field(at, format!("{at} duration is out of range")));
+    }
+    Ok(format!("{}ms", millis_f64 as u64))
 }
 
 #[cfg(test)]
@@ -189,6 +204,43 @@ mod tests {
         assert!(matches!(
             overlay(&SchwabConfig::default(), Some(json!([1])), "configuration"),
             Err(Failure::Input { .. })
+        ));
+    }
+
+    #[test]
+    fn streaming_overrides_validate_against_defaults_when_base_is_none() {
+        let mut base = SchwabConfig::default();
+        base.streaming = None;
+        let ok = overlay(
+            &base,
+            Some(json!({"streaming": {"ping_timeout": 12.5}})),
+            "configuration",
+        )
+        .unwrap();
+        assert_eq!(ok.streaming.unwrap().ping_timeout.as_millis(), 12_500);
+
+        let err = overlay(
+            &base,
+            Some(json!({"streaming": {"not_a_key": 1}})),
+            "configuration",
+        )
+        .unwrap_err();
+        let Failure::Input { field, message } = err else {
+            panic!("expected an input failure");
+        };
+        assert_eq!(field.as_deref(), Some("streaming.not_a_key"));
+        assert!(message.contains("unknown configuration key"));
+    }
+
+    #[test]
+    fn huge_duration_floats_are_rejected() {
+        let err = apply(json!({"client": {"timeout": 1e30}})).unwrap_err();
+        assert!(matches!(
+            err,
+            Failure::Input {
+                field: Some(ref f),
+                ..
+            } if f == "client.timeout"
         ));
     }
 }

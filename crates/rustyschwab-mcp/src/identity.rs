@@ -61,15 +61,52 @@ const REFRESH_AFTER: Duration = Duration::from_secs(60);
 /// brief JWKS outage does not refuse every request; after it, verification
 /// fails closed.
 const STALE_GRACE: Duration = Duration::from_secs(600);
-/// The least time between fetches, however many unknown key IDs arrive.
+/// The least time between scheduled refreshes.
 const MIN_FETCH_INTERVAL: Duration = Duration::from_secs(10);
+/// The least time between unknown-`kid` triggered refreshes, tracked
+/// separately from scheduled refreshes so random `kid` floods cannot amplify
+/// fetches or starve scheduled rotation checks.
+const MIN_UNKNOWN_KID_FETCH_INTERVAL: Duration = Duration::from_secs(30);
+/// Maximum distinct unknown `kid`s remembered for deduplication per window.
+const MAX_UNKNOWN_KIDS: usize = 256;
 
 struct KeyCache {
     set: JwkSet,
     /// When `set` was fetched.
     fetched: Instant,
-    /// When a fetch was last tried, successful or not.
+    /// When a scheduled refresh was last tried, successful or not.
     attempted: Instant,
+    /// When an unknown-`kid` refresh was last tried, successful or not.
+    unknown_kid_attempted: Option<Instant>,
+    /// Unknown `kid`s already seen since the last successful fetch.
+    unknown_kids_seen: std::collections::HashSet<String>,
+}
+
+/// Reject JWKs that are not RSA signature keys usable with RS256 before
+/// handing them to `DecodingKey::from_jwk`.
+fn decoding_key_from_rsa_jwk(jwk: &jsonwebtoken::jwk::Jwk) -> anyhow::Result<DecodingKey> {
+    use jsonwebtoken::jwk::{AlgorithmParameters, KeyAlgorithm, PublicKeyUse};
+    anyhow::ensure!(
+        matches!(jwk.algorithm, AlgorithmParameters::RSA(_)),
+        "JWK must be an RSA key"
+    );
+    if let Some(use_) = &jwk.common.public_key_use {
+        anyhow::ensure!(
+            matches!(use_, PublicKeyUse::Signature),
+            "JWK public key use must be 'sig'"
+        );
+    }
+    if let Some(alg) = &jwk.common.key_algorithm {
+        anyhow::ensure!(
+            matches!(alg, KeyAlgorithm::RS256),
+            "JWK algorithm must be RS256"
+        );
+    }
+    Ok(DecodingKey::from_jwk(jwk)?)
+}
+
+fn plausible_kid(kid: &str) -> bool {
+    !kid.is_empty() && kid.len() <= 128 && !kid.chars().any(char::is_control)
 }
 
 pub struct JwtVerifier {
@@ -119,6 +156,8 @@ impl JwtVerifier {
                 set,
                 fetched: now,
                 attempted: now,
+                unknown_kid_attempted: None,
+                unknown_kids_seen: std::collections::HashSet::new(),
             }),
             refreshing: tokio::sync::Mutex::new(()),
         }
@@ -143,32 +182,74 @@ impl JwtVerifier {
         format!("Bearer resource_metadata=\"{resource}\"")
     }
     /// The key `kid` names, refreshing the set when it is due, or once
-    /// (rate limited) when the key is unknown, as after a rotation. Fetches
-    /// happen outside the cache lock and one at a time.
+    /// (rate limited separately) when the key is unknown, as after a
+    /// rotation. Fetches happen outside the cache lock and one at a time.
     async fn key(&self, kid: &str) -> anyhow::Result<DecodingKey> {
-        let lookup = |cache: &KeyCache| cache.set.find(kid).map(DecodingKey::from_jwk);
-        let due = {
+        let refresh_reason = {
             let cache = self.keys.read();
-            let may_fetch = cache.attempted.elapsed() >= MIN_FETCH_INTERVAL;
-            may_fetch && (cache.fetched.elapsed() > REFRESH_AFTER || cache.set.find(kid).is_none())
+            let scheduled_due = cache.fetched.elapsed() > REFRESH_AFTER
+                && cache.attempted.elapsed() >= MIN_FETCH_INTERVAL;
+            let unknown_due = cache.set.find(kid).is_none()
+                && plausible_kid(kid)
+                && !cache.unknown_kids_seen.contains(kid)
+                && cache
+                    .unknown_kid_attempted
+                    .is_none_or(|at| at.elapsed() >= MIN_UNKNOWN_KID_FETCH_INTERVAL);
+            if scheduled_due {
+                Some(false)
+            } else if unknown_due {
+                Some(true)
+            } else {
+                None
+            }
         };
-        if due {
+        if let Some(triggered_by_unknown_kid) = refresh_reason {
             let _single = self.refreshing.lock().await;
-            // Someone else may have just refreshed.
-            let still_due = {
+            // Someone else may have just refreshed or recorded this unknown kid.
+            let still_reason = {
                 let cache = self.keys.read();
-                cache.attempted.elapsed() >= MIN_FETCH_INTERVAL
+                let scheduled_due = cache.fetched.elapsed() > REFRESH_AFTER
+                    && cache.attempted.elapsed() >= MIN_FETCH_INTERVAL;
+                let unknown_due = triggered_by_unknown_kid
+                    && cache.set.find(kid).is_none()
+                    && !cache.unknown_kids_seen.contains(kid)
+                    && cache
+                        .unknown_kid_attempted
+                        .is_none_or(|at| at.elapsed() >= MIN_UNKNOWN_KID_FETCH_INTERVAL);
+                if scheduled_due {
+                    Some(false)
+                } else if unknown_due {
+                    Some(true)
+                } else {
+                    None
+                }
             };
-            if still_due {
+            if let Some(is_unknown_kid) = still_reason {
                 let fetched = fetch(&self.http, &self.config.jwks_uri).await;
+                let now = Instant::now();
                 let mut cache = self.keys.write();
-                cache.attempted = Instant::now();
+                if is_unknown_kid {
+                    cache.unknown_kid_attempted = Some(now);
+                } else {
+                    cache.attempted = now;
+                }
                 match fetched {
                     Ok(set) => {
+                        let found_after_refresh = set.find(kid).is_some();
                         cache.set = set;
-                        cache.fetched = Instant::now();
+                        cache.fetched = now;
+                        cache.unknown_kids_seen.clear();
+                        if !found_after_refresh && is_unknown_kid {
+                            cache.unknown_kids_seen.insert(kid.to_owned());
+                        }
                     }
                     Err(error) => {
+                        if is_unknown_kid {
+                            if cache.unknown_kids_seen.len() >= MAX_UNKNOWN_KIDS {
+                                cache.unknown_kids_seen.clear();
+                            }
+                            cache.unknown_kids_seen.insert(kid.to_owned());
+                        }
                         tracing::warn!(%error, "JWKS refresh failed; keeping the last good keys")
                     }
                 }
@@ -179,8 +260,8 @@ impl JwtVerifier {
             cache.fetched.elapsed() <= STALE_GRACE,
             "Signing key service unavailable"
         );
-        match lookup(&cache) {
-            Some(key) => Ok(key?),
+        match cache.set.find(kid) {
+            Some(jwk) => decoding_key_from_rsa_jwk(jwk),
             None => anyhow::bail!("Unknown signing key"),
         }
     }
@@ -365,5 +446,28 @@ mod tests {
         let mut no_scope = claims.clone();
         no_scope["scope"] = "read".into();
         assert!(verifier.verify(&typed(&no_scope, "at+jwt")).await.is_err());
+    }
+
+    #[test]
+    fn jwk_validation_requires_rsa_sig_and_rs256() {
+        let set: JwkSet =
+            serde_json::from_str(include_str!("../tests/fixtures/test-only-jwks.json")).unwrap();
+        assert!(decoding_key_from_rsa_jwk(&set.keys[0]).is_ok());
+
+        let mut wrong_use = set.keys[0].clone();
+        wrong_use.common.public_key_use = Some(jsonwebtoken::jwk::PublicKeyUse::Encryption);
+        assert!(decoding_key_from_rsa_jwk(&wrong_use).is_err());
+
+        let mut wrong_alg = set.keys[0].clone();
+        wrong_alg.common.key_algorithm = Some(jsonwebtoken::jwk::KeyAlgorithm::RS512);
+        assert!(decoding_key_from_rsa_jwk(&wrong_alg).is_err());
+
+        let ec: jsonwebtoken::jwk::Jwk = serde_json::from_value(serde_json::json!({
+            "kty": "EC", "crv": "P-256", "kid": "ec-1",
+            "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+            "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"
+        }))
+        .unwrap();
+        assert!(decoding_key_from_rsa_jwk(&ec).is_err());
     }
 }

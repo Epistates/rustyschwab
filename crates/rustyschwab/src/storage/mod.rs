@@ -95,6 +95,11 @@ const INIT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// a slow disk, so nothing that old has an owner.
 const STALE_BUILD_AGE: Duration = Duration::from_secs(60 * 60);
 
+/// How long a successful `BEGIN IMMEDIATE` write-lock probe is reused by
+/// [`StateDatabase::healthcheck`] so frequent `/readyz` probes do not contend
+/// with order writes.
+const WRITE_HEALTHCHECK_TTL: Duration = Duration::from_secs(5);
+
 /// Tables created by the baseline migration. Every schema version has them,
 /// and a restore refuses a backup missing any of them.
 mod migrations;
@@ -147,6 +152,8 @@ struct Inner {
     /// Asks the handle's lock thread to wait for the write lock file, once
     /// one has been started.
     locker: parking_lot::Mutex<Option<mpsc::Sender<LockRequest>>>,
+    /// When the last `BEGIN IMMEDIATE` write-lock health probe succeeded.
+    last_write_healthcheck: parking_lot::Mutex<Option<tokio::time::Instant>>,
 }
 
 /// A write whose turn did not come in time: it never ran.
@@ -322,6 +329,7 @@ impl StateDatabase {
                     file: parking_lot::Mutex::new(None),
                 }),
                 locker: parking_lot::Mutex::new(None),
+                last_write_healthcheck: parking_lot::Mutex::new(None),
             }),
         }
     }
@@ -522,6 +530,49 @@ impl StateDatabase {
         .await
         .map_err(|_| Error::Storage("State worker failed".into()))?
     }
+    /// Lightweight health probe for frequent readiness checks: runs a read
+    /// probe (`SELECT 1` + schema version check) on every call and caches the
+    /// `BEGIN IMMEDIATE` write-lock probe for [`WRITE_HEALTHCHECK_TTL`].
+    pub async fn healthcheck(&self) -> Result<()> {
+        self.run(|c| {
+            c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+                .map_err(sql)?;
+            if !table_exists(c, "meta")? || schema_version(c)? != Some(SCHEMA_VERSION) {
+                return Err(Error::Storage(
+                    "State database schema is missing or outdated".into(),
+                ));
+            }
+            Ok(())
+        })
+        .await?;
+        let needs_write_probe = self
+            .inner
+            .last_write_healthcheck
+            .lock()
+            .is_none_or(|at| at.elapsed() >= WRITE_HEALTHCHECK_TTL);
+        if needs_write_probe {
+            self.write_healthcheck().await?;
+        }
+        Ok(())
+    }
+    /// Uncached `BEGIN IMMEDIATE` write-lock probe against the state database.
+    pub async fn write_healthcheck(&self) -> Result<()> {
+        let result = self
+            .write(|c| {
+                let tx = c
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(sql)?;
+                tx.commit().map_err(sql)
+            })
+            .await;
+        let mut last = self.inner.last_write_healthcheck.lock();
+        if result.is_ok() {
+            *last = Some(tokio::time::Instant::now());
+        } else {
+            *last = None;
+        }
+        result
+    }
     /// Online SQLite backup. Destination must be a new file in a private directory.
     pub async fn backup(&self, destination: PathBuf) -> Result<()> {
         self.run(move |conn| {
@@ -534,12 +585,38 @@ impl StateDatabase {
                 .parent()
                 .ok_or_else(|| Error::InvalidParameter("Backup directory required".into()))?;
             crate::security::ensure_private_directory(parent)?;
-            let reserved = reserve_backup_file(&destination)?;
-            conn.backup("main", &destination, None::<fn(Progress)>)
-                .map_err(sql)?;
-            crate::security::verify_file_permissions(&destination)?;
-            reserved.sync_all()?;
-            Ok(())
+            let mut name = destination
+                .file_name()
+                .ok_or_else(|| Error::InvalidParameter("Backup file name required".into()))?
+                .to_os_string();
+            name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+            let temp = destination.with_file_name(name);
+            let result = (|| {
+                let reserved = reserve_backup_file(&temp)?;
+                conn.backup("main", &temp, None::<fn(Progress)>)
+                    .map_err(sql)?;
+                {
+                    let verify = open_connection(&temp)?;
+                    integrity_check(&verify)?;
+                    crate::reconciliation::check_stored_order_ids(&verify)?;
+                }
+                crate::security::verify_file_permissions(&temp)?;
+                reserved.sync_all()?;
+                drop(reserved);
+                crate::security::rename_noclobber(&temp, &destination).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        Error::InvalidParameter("Backup destination already exists".into())
+                    } else {
+                        Error::Io(e)
+                    }
+                })?;
+                crate::security::sync_directory(parent)?;
+                Ok(())
+            })();
+            if result.is_err() {
+                discard_build(&temp);
+            }
+            result
         })
         .await
     }
@@ -555,9 +632,8 @@ impl StateDatabase {
                 Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                     .map_err(sql)?;
             integrity_check(&source)?;
-            if !schema_version(&source)?
-                .is_some_and(|version| (1..=SCHEMA_VERSION).contains(&version))
-            {
+            let backup_version = schema_version(&source)?;
+            if !backup_version.is_some_and(|version| (1..=SCHEMA_VERSION).contains(&version)) {
                 return Err(Error::Storage("Unsupported backup schema version".into()));
             }
             if !baseline_tables_present(&source)? {
@@ -574,12 +650,41 @@ impl StateDatabase {
                 .parent()
                 .ok_or_else(|| Error::InvalidParameter("Restore directory required".into()))?;
             crate::security::ensure_private_directory(parent)?;
-            let reserved = reserve_backup_file(&target_path)?;
-            source
-                .backup("main", &target_path, None::<fn(Progress)>)
-                .map_err(sql)?;
-            reserved.sync_all()?;
-            Ok::<_, Error>(())
+            let mut name = target_path
+                .file_name()
+                .ok_or_else(|| Error::InvalidParameter("Restore file name required".into()))?
+                .to_os_string();
+            name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+            let temp = target_path.with_file_name(name);
+            let result = (|| {
+                let reserved = reserve_backup_file(&temp)?;
+                source
+                    .backup("main", &temp, None::<fn(Progress)>)
+                    .map_err(sql)?;
+                {
+                    let verify = open_connection(&temp)?;
+                    integrity_check(&verify)?;
+                    if backup_version == Some(SCHEMA_VERSION) {
+                        crate::reconciliation::check_stored_order_ids(&verify)?;
+                    }
+                }
+                crate::security::verify_file_permissions(&temp)?;
+                reserved.sync_all()?;
+                drop(reserved);
+                crate::security::rename_noclobber(&temp, &target_path).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        Error::InvalidParameter("Restore destination already exists".into())
+                    } else {
+                        Error::Io(e)
+                    }
+                })?;
+                crate::security::sync_directory(parent)?;
+                Ok::<_, Error>(())
+            })();
+            if result.is_err() {
+                discard_build(&temp);
+            }
+            result
         })
         .await
         .map_err(|_| Error::Storage("Restore worker failed".into()))??;
