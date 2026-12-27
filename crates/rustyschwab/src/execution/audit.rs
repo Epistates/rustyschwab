@@ -1,5 +1,13 @@
 use super::*;
 
+/// Whether `digest` is a lowercase 64-character ASCII hex SHA-256 intent digest.
+fn is_intent_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
 impl OrderJournal {
     pub async fn approve(
         &self,
@@ -8,13 +16,10 @@ impl OrderJournal {
         operator: &str,
         expires_at: i64,
     ) -> Result<()> {
-        if principal == operator
-            || operator.trim().is_empty()
-            || digest.len() != 64
-            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if principal == operator || operator.trim().is_empty() || !is_intent_digest(digest) {
             return Err(Error::InvalidParameter(
-                "Approval requires a distinct operator and a SHA-256 intent digest".into(),
+                "Approval requires a distinct operator and a lowercase SHA-256 intent digest"
+                    .into(),
             ));
         }
         let clock = self.database.clock().clone();
@@ -202,21 +207,61 @@ impl OrderJournal {
                 let tx = c
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(sql)?;
-                let row: Option<(Option<String>, bool)> = tx
-                    .query_row(SELECT_SUBMISSION_DEDUP, [&id], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })
-                    .optional()
+                let has_armed: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('submissions') WHERE name='armed')",
+                        [],
+                        |r| r.get(0),
+                    )
                     .map_err(sql)?;
-                let (digest, resolved) =
+                let row: Option<(Option<String>, Option<String>, i64)> = if has_armed {
+                    tx.query_row(
+                        "SELECT dedup_key, json_extract(outcome,'$.status'), armed \
+                         FROM submissions WHERE id=?1",
+                        [&id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(sql)?
+                } else {
+                    tx.query_row(
+                        "SELECT dedup_key, json_extract(outcome,'$.status'), 0 \
+                         FROM submissions WHERE id=?1",
+                        [&id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(sql)?
+                };
+                let (digest, status, armed) =
                     row.ok_or_else(|| Error::InvalidParameter("Submission is unknown".into()))?;
                 let digest = digest.ok_or_else(|| {
                     Error::InvalidParameter("Submission consumed no approval".into())
                 })?;
-                if !resolved {
+                if !is_intent_digest(&digest) {
                     return Err(Error::InvalidParameter(
-                        "Submission is unresolved; reconcile it first".into(),
+                        "Submission dedup key is not a lowercase SHA-256 approval digest".into(),
                     ));
+                }
+                if armed != 0 {
+                    return Err(Error::InvalidParameter(
+                        "Submission was armed and may have reached the broker; approval cannot be refunded"
+                            .into(),
+                    ));
+                }
+                match status.as_deref() {
+                    None => {
+                        return Err(Error::InvalidParameter(
+                            "Submission is unresolved; reconcile it first".into(),
+                        ));
+                    }
+                    Some("rejected" | "reconciled") => {}
+                    Some(_) => {
+                        return Err(Error::InvalidParameter(
+                            "Only a rejected or reconciled submission may refund its approval"
+                                .into(),
+                        ));
+                    }
                 }
                 let revoked: bool = tx
                     .query_row(SELECT_APPROVAL_REVOKED, [&digest], |r| r.get(0))
@@ -226,11 +271,11 @@ impl OrderJournal {
                         .map_err(sql)?;
                     tx.execute("UPDATE approvals SET consumed=0 WHERE digest=?1", [&digest])
                         .map_err(sql)?;
+                    tx.execute(RELEASE_ORDER_TAG, [&id]).map_err(sql)?;
+                    // The digest is unique across submissions; the retry takes it.
+                    tx.execute("UPDATE submissions SET dedup_key=NULL WHERE id=?1", [&id])
+                        .map_err(sql)?;
                 }
-                tx.execute(RELEASE_ORDER_TAG, [&id]).map_err(sql)?;
-                // The digest is unique across submissions; the retry takes it.
-                tx.execute("UPDATE submissions SET dedup_key=NULL WHERE id=?1", [&id])
-                    .map_err(sql)?;
                 audit(
                     &tx,
                     "approval_refunded",
@@ -297,6 +342,11 @@ impl OrderJournal {
             .await
     }
     pub async fn revoke_approval(&self, digest: &str, operator: &str) -> Result<()> {
+        if !is_intent_digest(digest) {
+            return Err(Error::InvalidParameter(
+                "Approval revocation requires a lowercase SHA-256 intent digest".into(),
+            ));
+        }
         let digest = digest.to_owned();
         let operator = operator.to_owned();
         self.database

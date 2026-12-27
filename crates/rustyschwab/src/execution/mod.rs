@@ -45,8 +45,6 @@ const ARM_SUBMISSION: &str = "UPDATE submissions SET armed=1 WHERE id=?1 AND out
 const RELEASE_RESERVATION: &str =
     "UPDATE reservations SET state='released' WHERE id=?1 AND state='held'";
 const SELECT_SUBMISSION_OUTCOME: &str = "SELECT outcome FROM submissions WHERE id=?1";
-const SELECT_SUBMISSION_DEDUP: &str =
-    "SELECT dedup_key,outcome IS NOT NULL FROM submissions WHERE id=?1";
 const SELECT_APPROVAL_REVOKED: &str =
     "SELECT EXISTS(SELECT 1 FROM audit WHERE kind='approval_revoked' AND subject=?1)";
 const SELECT_SUBMISSIONS: &str = "SELECT id,account,operation,created_at,request,outcome,\

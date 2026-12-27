@@ -131,7 +131,7 @@ impl RecoveryWorker {
                     s.ready = ready;
                     s.pending_accounts = pending;
                     if ready {
-                        s.last_success = Some(Utc::now().timestamp_millis());
+                        s.last_success = Some(client.clock().now().timestamp_millis());
                     }
                 });
                 metrics::gauge!(crate::metrics::RECOVERY_READY).set(if ready { 1.0 } else { 0.0 });

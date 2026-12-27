@@ -5,7 +5,7 @@ use crate::{
     policy::{PrincipalPolicy, digest, intent_digest},
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode, header::RETRY_AFTER},
     response::{IntoResponse, Response},
@@ -23,7 +23,7 @@ use rustyschwab::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Debug, Clone)]
 pub struct ServiceIdentity {
@@ -63,12 +63,56 @@ pub struct Grant {
     #[serde(default)]
     pub policy: Option<PrincipalPolicy>,
 }
+/// Verified identity and grants loaded once in [`admit`] and passed to
+/// handlers through request extensions.
+#[derive(Clone, Debug)]
+struct VerifiedAuth {
+    identity: ServiceIdentity,
+    grants: Arc<Vec<Grant>>,
+}
+
+impl VerifiedAuth {
+    fn require(&self, role: Role) -> Result<(&ServiceIdentity, &[Grant]), StatusCode> {
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        if self.identity.expires_at <= now {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if !self
+            .grants
+            .iter()
+            .any(|g| g.subject == self.identity.subject && g.role == role)
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok((&self.identity, self.grants.as_slice()))
+    }
+}
+
+/// Removes an in-flight local `attempt_id` when the dispatch task finishes or
+/// unwinds so `settle_stranded` never races an active dispatch.
+struct InFlightGuard {
+    set: Arc<parking_lot::Mutex<HashSet<String>>>,
+    attempt_id: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.attempt_id);
+    }
+}
+
 /// Re-read the policy for each request so removal applies without process restart.
 pub struct Authority {
     pub client: Arc<dyn TradingBackend>,
     pub risk: Option<Arc<dyn RiskProvider>>,
     pub identity: Arc<dyn IdentityVerifier>,
     pub policy_file: PathBuf,
+    /// Bounded gate for unauthenticated JWT verification / grant loading on
+    /// general routes so floods cannot exhaust blocking threads.
+    auth_capacity: Arc<tokio::sync::Semaphore>,
+    /// Separate bounded gate for `/v1/operator` auth checks so floods on
+    /// trading routes cannot starve operator halts.
+    operator_auth_capacity: Arc<tokio::sync::Semaphore>,
     /// For callers whose token verifies; see [`admit`].
     capacity: Arc<tokio::sync::Semaphore>,
     /// Reserved for `/v1/operator`, so a halt still gets through when trading
@@ -77,6 +121,9 @@ pub struct Authority {
     /// For the unauthenticated `/livez` and `/readyz`, so probes neither
     /// crowd out traders nor fail because traders are busy.
     probe_capacity: Arc<tokio::sync::Semaphore>,
+    /// Active in-flight local gateway audit attempt IDs skipped by
+    /// `settle_stranded`.
+    in_flight_attempts: Arc<parking_lot::Mutex<HashSet<String>>>,
     pub required_accounts: Vec<String>,
     notifier: Option<crate::approvals::Notifier>,
     /// The live client, through which a worker's order is screened before
@@ -111,9 +158,12 @@ impl Authority {
             identity,
             policy_file,
             required_accounts,
+            auth_capacity: Arc::new(tokio::sync::Semaphore::new(32)),
+            operator_auth_capacity: Arc::new(tokio::sync::Semaphore::new(8)),
             capacity: Arc::new(tokio::sync::Semaphore::new(16)),
             operator_capacity: Arc::new(tokio::sync::Semaphore::new(4)),
             probe_capacity: Arc::new(tokio::sync::Semaphore::new(4)),
+            in_flight_attempts: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             notifier: None,
         }
     }
@@ -131,9 +181,12 @@ impl Authority {
             identity,
             policy_file,
             required_accounts,
+            auth_capacity: Arc::new(tokio::sync::Semaphore::new(32)),
+            operator_auth_capacity: Arc::new(tokio::sync::Semaphore::new(8)),
             capacity: Arc::new(tokio::sync::Semaphore::new(16)),
             operator_capacity: Arc::new(tokio::sync::Semaphore::new(4)),
             probe_capacity: Arc::new(tokio::sync::Semaphore::new(4)),
+            in_flight_attempts: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             notifier: None,
             market: None,
         }
@@ -172,11 +225,7 @@ impl Authority {
         }
         Ok(identity)
     }
-    async fn authenticate(
-        &self,
-        headers: &HeaderMap,
-        role: Role,
-    ) -> Result<(ServiceIdentity, Vec<Grant>), StatusCode> {
+    async fn authenticate_any(&self, headers: &HeaderMap) -> Result<VerifiedAuth, StatusCode> {
         let identity = self.verify_bearer(headers).await?;
         // Read per request, so a revoked grant takes effect at once; off
         // the async workers, since the file may be up to a megabyte.
@@ -186,13 +235,19 @@ impl Authority {
             .ok()
             .and_then(Result::ok)
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if !grants
-            .iter()
-            .any(|g| g.subject == identity.subject && g.role == role)
-        {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        Ok((identity, grants))
+        Ok(VerifiedAuth {
+            identity,
+            grants: Arc::new(grants),
+        })
+    }
+    async fn authenticate(
+        &self,
+        headers: &HeaderMap,
+        role: Role,
+    ) -> Result<VerifiedAuth, StatusCode> {
+        let verified = self.authenticate_any(headers).await?;
+        let _ = verified.require(role)?;
+        Ok(verified)
     }
     fn journal(&self, principal: &str) -> OrderJournal {
         OrderJournal::with_clock(
@@ -253,26 +308,40 @@ pub fn router(state: Arc<Authority>) -> Router {
 }
 async fn admit(
     State(state): State<Arc<Authority>>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     // A permit is held while the handler reads the body, so a lane open to
     // anyone could be filled with slow bodies and lock out every caller.
-    // Only the probes, which take no body, are admitted unauthenticated;
-    // every handler authenticates again, for its role and against the
-    // grants as they then are.
+    // Only the probes, which take no body, are admitted unauthenticated.
+    // Unauthenticated JWT verification and grant loading are bounded by a
+    // dedicated semaphore before running; the verified identity and grants
+    // are attached to request extensions so handlers never verify or parse
+    // them a second time.
     let lane = match request.uri().path() {
         "/livez" | "/readyz" => &state.probe_capacity,
         "/v1/operator" => {
-            if let Err(code) = state.authenticate(request.headers(), Role::Operator).await {
-                return response(Err(code.into()));
-            }
+            let Ok(auth_permit) = state.operator_auth_capacity.clone().try_acquire_owned() else {
+                return response(Err(StatusCode::SERVICE_UNAVAILABLE.into()));
+            };
+            let verified = match state.authenticate(request.headers(), Role::Operator).await {
+                Ok(verified) => verified,
+                Err(code) => return response(Err(code.into())),
+            };
+            drop(auth_permit);
+            request.extensions_mut().insert(verified);
             &state.operator_capacity
         }
         _ => {
-            if let Err(code) = state.verify_bearer(request.headers()).await {
-                return response(Err(code.into()));
-            }
+            let Ok(auth_permit) = state.auth_capacity.clone().try_acquire_owned() else {
+                return response(Err(StatusCode::SERVICE_UNAVAILABLE.into()));
+            };
+            let verified = match state.authenticate_any(request.headers()).await {
+                Ok(verified) => verified,
+                Err(code) => return response(Err(code.into())),
+            };
+            drop(auth_permit);
+            request.extensions_mut().insert(verified);
             &state.capacity
         }
     };
@@ -431,12 +500,12 @@ fn allowance(identity: &ServiceIdentity) -> Duration {
 }
 async fn backend(
     State(state): State<Arc<Authority>>,
-    headers: HeaderMap,
+    Extension(verified): Extension<VerifiedAuth>,
     Json(mut request): Json<BackendRequest>,
 ) -> Response {
     response(
         async {
-            let (identity, _) = state.authenticate(&headers, Role::Backend).await?;
+            let (identity, _) = verified.require(Role::Backend)?;
             if let BackendRequest::SetHalt { reason, operator } = &mut request {
                 if reason.is_none() {
                     return Err(StatusCode::FORBIDDEN.into());
@@ -444,7 +513,7 @@ async fn backend(
                 *operator = identity.subject.clone();
             }
             let risk = state.risk.as_deref().ok_or(StatusCode::FORBIDDEN)?;
-            let value = tokio::time::timeout(allowance(&identity), async {
+            let value = tokio::time::timeout(allowance(identity), async {
                 // A worker's order reaches the provider here, not through
                 // the client that owns it, so it is screened here.
                 if let Some(market) = &state.market {
@@ -512,12 +581,12 @@ fn default_pending_hours() -> i64 {
 }
 async fn operator(
     State(state): State<Arc<Authority>>,
-    headers: HeaderMap,
+    Extension(verified): Extension<VerifiedAuth>,
     Json(request): Json<OperatorRequest>,
 ) -> Response {
     response(
         async {
-            let (identity, grants) = state.authenticate(&headers, Role::Operator).await?;
+            let (identity, grants) = verified.require(Role::Operator)?;
             let operation = async {
                 // Operators may only act on principals they do not trade as.
                 let journal = |name: &str| -> Result<OrderJournal, StatusCode> {
@@ -621,7 +690,7 @@ async fn operator(
                 }
                 Ok(json!({"ok":true}))
             };
-            tokio::time::timeout(allowance(&identity), operation)
+            tokio::time::timeout(allowance(identity), operation)
                 .await
                 .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
         }
@@ -637,12 +706,12 @@ pub enum LeaseRequest {
 }
 async fn lease(
     State(state): State<Arc<Authority>>,
-    headers: HeaderMap,
+    Extension(verified): Extension<VerifiedAuth>,
     Json(request): Json<LeaseRequest>,
 ) -> Response {
     response(
         async {
-            let (identity, _) = state.authenticate(&headers, Role::Trader).await?;
+            let (identity, _) = verified.require(Role::Trader)?;
             let coordinator = state.client.coordinator();
             let operation = async {
                 let value = match request {
@@ -652,20 +721,20 @@ async fn lease(
                             .await?,
                     ),
                     LeaseRequest::Renew { lease } => {
-                        check_owner(&lease, &identity)?;
+                        check_owner(&lease, identity)?;
                         serde_json::to_value(
                             coordinator.renew(&lease, Duration::from_secs(30)).await?,
                         )
                     }
                     LeaseRequest::Release { lease } => {
-                        check_owner(&lease, &identity)?;
+                        check_owner(&lease, identity)?;
                         coordinator.release(&lease).await?;
                         Ok(json!({"ok":true}))
                     }
                 };
                 value.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into())
             };
-            tokio::time::timeout(allowance(&identity), operation)
+            tokio::time::timeout(allowance(identity), operation)
                 .await
                 .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
         }
@@ -702,12 +771,12 @@ pub enum GatewayAction {
 }
 async fn order(
     State(state): State<Arc<Authority>>,
-    headers: HeaderMap,
+    Extension(verified): Extension<VerifiedAuth>,
     Json(mut request): Json<GatewayRequest>,
 ) -> Response {
     response(
         async {
-            let (identity, grants) = state.authenticate(&headers, Role::Trader).await?;
+            let (identity, grants) = verified.require(Role::Trader)?;
             if uuid::Uuid::parse_str(&request.request_id).is_err()
                 || request.account_hash.is_empty()
                 || !request
@@ -744,7 +813,7 @@ async fn order(
             }
             if !cancel {
                 let held = request.lease.as_ref().ok_or(StatusCode::FORBIDDEN)?;
-                check_owner(held, &identity)?;
+                check_owner(held, identity)?;
                 if !state.client.coordinator().valid(held).await? {
                     return Err(rustyschwab::Error::OwnershipLost.into());
                 }
@@ -755,12 +824,18 @@ async fn order(
                 // An earlier dispatch interrupted by a process exit would
                 // block this one (and may hold its approval): settle it
                 // first, from the venue's journal, where that decides it.
+                // Skip attempts currently active in this process so a live
+                // dispatch is never settled out from under itself.
+                let active: HashSet<String> = state.in_flight_attempts.lock().clone();
                 let venue = state.client.execution_store();
                 for record in audit
                     .unresolved_records(&principal.name)
                     .await
                     .unwrap_or_default()
                 {
+                    if active.contains(&record.attempt_id) {
+                        continue;
+                    }
                     if let Err(e) =
                         crate::journal::settle_stranded(&audit, venue.as_ref(), &record.attempt_id)
                             .await
@@ -844,7 +919,7 @@ async fn order(
             // A submission that cannot finish inside the caller's
             // credential is refused before it is audited, not abandoned
             // after.
-            if allowance(&identity) < MIN_DISPATCH_ALLOWANCE {
+            if allowance(identity) < MIN_DISPATCH_ALLOWANCE {
                 return Err(StatusCode::UNAUTHORIZED.into());
             }
             let attempt = audit
@@ -855,6 +930,13 @@ async fn order(
                     Some(key),
                 )
                 .await?;
+            // Guard against premature `settle_stranded` for the entire
+            // lifetime of this dispatch, even if the HTTP caller disconnects.
+            state.in_flight_attempts.lock().insert(attempt.clone());
+            let in_flight = InFlightGuard {
+                set: state.in_flight_attempts.clone(),
+                attempt_id: attempt.clone(),
+            };
             // From the audit record on, the dispatch runs on its own task:
             // a caller that disconnects or times out abandons only the
             // answer, and the record still reaches its outcome.
@@ -871,21 +953,44 @@ async fn order(
                         .await
                 }
             };
-            let execute = async move {
-                budget.await?;
-                match request.action {
-                    GatewayAction::Place { order } => client
-                        .place_order_fenced(&account, &order, lease.as_ref().unwrap())
-                        .await
-                        .map(Some),
-                    GatewayAction::Replace { order_id, order } => client
-                        .replace_order_fenced(&account, &order_id, &order, lease.as_ref().unwrap())
-                        .await
-                        .map(Some),
-                    GatewayAction::Cancel { order_id } => client
-                        .cancel_order(&account, &order_id)
-                        .await
-                        .map(|_| None),
+            let execute = {
+                let audit = audit.clone();
+                let attempt = attempt.clone();
+                async move {
+                    budget.await?;
+                    // Confirm the audit row is still unresolved before
+                    // dispatching to the venue.
+                    match audit.record(&attempt).await? {
+                        Some(record) if record.outcome.is_none() => {}
+                        Some(_) => {
+                            return Ok::<_, rustyschwab::Error>((None, true));
+                        }
+                        None => {
+                            return Err(rustyschwab::Error::Storage(
+                                "Submission audit record missing before dispatch".into(),
+                            ));
+                        }
+                    }
+                    let outcome = match request.action {
+                        GatewayAction::Place { order } => client
+                            .place_order_fenced(&account, &order, lease.as_ref().unwrap())
+                            .await
+                            .map(Some),
+                        GatewayAction::Replace { order_id, order } => client
+                            .replace_order_fenced(
+                                &account,
+                                &order_id,
+                                &order,
+                                lease.as_ref().unwrap(),
+                            )
+                            .await
+                            .map(Some),
+                        GatewayAction::Cancel { order_id } => client
+                            .cancel_order(&account, &order_id)
+                            .await
+                            .map(|_| None),
+                    }?;
+                    Ok((outcome, false))
                 }
             };
             let mode = state.client.mode();
@@ -893,14 +998,20 @@ async fn order(
                 let audit = audit.clone();
                 let attempt = attempt.clone();
                 async move {
-                    let result = execute.await;
-                    match &result {
-                        Ok(result) => {
+                    let _in_flight = in_flight;
+                    match execute.await {
+                        Ok((_, true)) => (
+                            Err(rustyschwab::Error::Duplicate(
+                                "Submission was resolved before dispatch; it was not sent".into(),
+                            )),
+                            false,
+                        ),
+                        Ok((result, false)) => {
                             let outcome = SubmissionOutcome::Accepted {
                                 order_id: result.as_ref().and_then(|r| r.order_id.clone()),
                             };
                             let recorded = audit.finish(&attempt, outcome).await.is_ok();
-                            (Ok(result.clone()), recorded)
+                            (Ok(result), recorded)
                         }
                         Err(error)
                             if !matches!(error, rustyschwab::Error::SubmissionUnknown { .. })
@@ -919,14 +1030,14 @@ async fn order(
                             {
                                 tracing::warn!(%attempt, error = %e, "approval refund failed; it stays spent");
                             }
-                            (result, recorded)
+                            (Err(error), recorded)
                         }
-                        Err(_) => (result, false),
+                        Err(error) => (Err(error), false),
                     }
                 }
             };
             let task = tokio::spawn(finish);
-            match tokio::time::timeout(allowance(&identity), task).await {
+            match tokio::time::timeout(allowance(identity), task).await {
                 Ok(Ok((Ok(result), true))) => {
                     Ok(json!({"mode":mode,"status":"accepted","attempt_id":attempt,"result":result}))
                 }
@@ -945,7 +1056,7 @@ async fn order(
 // Market ingestion is a privileged operation; trading users cannot invent fills.
 async fn paper_event(
     State(state): State<Arc<Authority>>,
-    headers: HeaderMap,
+    Extension(verified): Extension<VerifiedAuth>,
     Json(event): Json<PaperEvent>,
 ) -> Response {
     response(
@@ -960,13 +1071,13 @@ async fn paper_event(
                 }
                 PaperEventKind::Fault { .. } => Role::PaperFault,
             };
-            let (identity, _) = state.authenticate(&headers, role).await?;
+            let (identity, _) = verified.require(role)?;
             let paper = state.client.paper().ok_or(StatusCode::NOT_FOUND)?;
             let result = paper
                 .apply_from(
                     event,
                     PaperEventSource::Authority {
-                        subject: identity.subject,
+                        subject: identity.subject.clone(),
                     },
                 )
                 .await?;
@@ -984,12 +1095,12 @@ struct PaperAccountQuery {
 }
 async fn paper_account(
     State(state): State<Arc<Authority>>,
-    headers: HeaderMap,
+    Extension(verified): Extension<VerifiedAuth>,
     Json(query): Json<PaperAccountQuery>,
 ) -> Response {
     response(
         async {
-            let (identity, grants) = state.authenticate(&headers, Role::Trader).await?;
+            let (identity, grants) = verified.require(Role::Trader)?;
             let policy = grants
                 .iter()
                 .find(|g| g.subject == identity.subject)

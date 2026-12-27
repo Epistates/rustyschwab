@@ -310,13 +310,6 @@ impl ExecutionStore for OrderJournal {
             .await
     }
     async fn healthcheck(&self) -> Result<()> {
-        self.database
-            .write(|c| {
-                let tx = c
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                    .map_err(sql)?;
-                tx.commit().map_err(sql)
-            })
-            .await
+        self.database.healthcheck().await
     }
 }

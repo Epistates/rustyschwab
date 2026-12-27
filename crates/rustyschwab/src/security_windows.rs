@@ -131,16 +131,17 @@ use windows_sys::Wdk::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, GENERIC_ALL, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-        OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL, GENERIC_WRITE, HANDLE,
+        INVALID_HANDLE_VALUE, LocalFree, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
+        UNICODE_STRING,
     },
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, Authorization::*, DACL_SECURITY_INFORMATION, EqualSid,
-        GetAce, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation,
-        INHERIT_ONLY_ACE, IsWellKnownSid, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
-        WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinCreatorOwnerSid,
-        WinLocalSystemSid,
+        GetAce, GetLengthSid, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+        GetTokenInformation, INHERIT_ONLY_ACE, IsValidSid, IsWellKnownSid, OBJECT_INHERIT_ACE,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid,
+        WinCreatorOwnerSid, WinLocalSystemSid,
     },
     Storage::FileSystem::*,
     System::{
@@ -192,29 +193,58 @@ impl CurrentUser {
         }
         let _token = Handle(token);
         let mut len = 0u32;
-        // SAFETY: a size query; the first call fails and reports the length.
-        unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut len) };
+        // SAFETY: a size query; the first call must fail with
+        // ERROR_INSUFFICIENT_BUFFER and report a length covering TOKEN_USER.
+        let probe = unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut len) };
+        let probe_err = std::io::Error::last_os_error();
+        if probe != 0 {
+            return Err(Error::Storage(
+                "Token user size query succeeded unexpectedly".into(),
+            ));
+        }
+        if probe_err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+            return Err(Error::Io(probe_err));
+        }
+        if (len as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return Err(Error::Storage(
+                "Token user buffer size is smaller than TOKEN_USER".into(),
+            ));
+        }
         // u64 units keep the TOKEN_USER (which holds a pointer) aligned.
-        let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
+        let mut buffer = vec![0u64; (len as usize).div_ceil(std::mem::size_of::<u64>())];
         // SAFETY: `buffer` is writable for the length passed.
         if unsafe {
             GetTokenInformation(
                 token,
                 TokenUser,
                 buffer.as_mut_ptr().cast(),
-                (buffer.len() * 8) as u32,
+                (buffer.len() * std::mem::size_of::<u64>()) as u32,
                 &mut len,
             )
         } == 0
         {
             return Err(last_error());
         }
-        Ok(Self(buffer))
+        if (len as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return Err(Error::Storage(
+                "Token user information is smaller than TOKEN_USER".into(),
+            ));
+        }
+        let user = Self(buffer);
+        // SAFETY: `buffer` holds a complete TOKEN_USER written by Windows.
+        let sid = user.sid();
+        if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+            return Err(Error::Storage("Current user SID is invalid".into()));
+        }
+        Ok(user)
     }
 
     fn sid(&self) -> PSID {
-        // SAFETY: GetTokenInformation(TokenUser) wrote a TOKEN_USER at the start
-        // of the buffer, whose SID lives in the same buffer.
+        debug_assert!(
+            self.0.len() * std::mem::size_of::<u64>() >= std::mem::size_of::<TOKEN_USER>()
+        );
+        // SAFETY: `CurrentUser::new` verified `len >= size_of::<TOKEN_USER>()`
+        // and `IsValidSid(sid) != 0`; the SID lives in `self.0`.
         unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
     }
 
@@ -230,6 +260,9 @@ impl CurrentUser {
     }
 }
 
+/// Maximum UTF-16 code units scanned for a NUL terminator in a string SID.
+const MAX_SID_TEXT_UNITS: usize = 512;
+
 /// `sid` in its `S-1-…` form.
 fn sid_text(sid: PSID) -> Result<String> {
     let mut text = ptr::null_mut();
@@ -237,11 +270,17 @@ fn sid_text(sid: PSID) -> Result<String> {
     if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
         return Err(last_error());
     }
+    if text.is_null() {
+        return Err(Error::Storage(
+            "ConvertSidToStringSidW returned a null pointer".into(),
+        ));
+    }
     let _text = Local(text.cast());
-    // SAFETY: Windows returned a NUL-terminated string.
-    let len = (0..)
-        .take_while(|&unit| unsafe { *text.add(unit) } != 0)
-        .count();
+    // SAFETY: bound the scan for the NUL terminator so a malformed buffer
+    // cannot read out of bounds.
+    let len = (0..MAX_SID_TEXT_UNITS)
+        .position(|unit| unsafe { *text.add(unit) } == 0)
+        .ok_or_else(|| Error::Storage("SID string was not NUL-terminated".into()))?;
     Ok(String::from_utf16_lossy(unsafe {
         std::slice::from_raw_parts(text, len)
     }))
@@ -454,8 +493,27 @@ fn judge(
             | ACCESS_DENIED_CALLBACK_ACE_TYPE
             | ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => {}
             ACCESS_ALLOWED_ACE_TYPE => {
+                let ace_size = usize::from(header.AceSize);
+                if ace_size < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+                    || ace.align_offset(std::mem::align_of::<ACCESS_ALLOWED_ACE>()) != 0
+                {
+                    return Ok(Some("has an access control entry that cannot be checked"));
+                }
                 let trustee = allowed_ace_sid(ace);
-                // SAFETY: `trustee` is a valid SID inside `descriptor`.
+                // SAFETY: `ace_size >= size_of::<ACCESS_ALLOWED_ACE>()`, so
+                // `SidStart` lies inside the entry; validate the SID and verify
+                // its full length fits within `header.AceSize` before reading it.
+                if trustee.is_null() || unsafe { IsValidSid(trustee) } == 0 {
+                    return Ok(Some("has an access control entry that cannot be checked"));
+                }
+                let sid_len = usize::try_from(unsafe { GetLengthSid(trustee) }).ok();
+                let sid_end = sid_len.and_then(|len| {
+                    std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart).checked_add(len)
+                });
+                if !sid_end.is_some_and(|end| end <= ace_size) {
+                    return Ok(Some("has an access control entry that cannot be checked"));
+                }
+                // SAFETY: `trustee` is a valid SID lying entirely inside the ACE.
                 let owner_alias = unsafe {
                     IsWellKnownSid(trustee, WinCreatorOwnerRightsSid) != 0
                         || IsWellKnownSid(trustee, WinCreatorOwnerSid) != 0
@@ -464,7 +522,7 @@ fn judge(
                     passed_on |= u32::from(header.AceFlags) & OBJECT_INHERIT_ACE != 0;
                     continue;
                 }
-                // SAFETY: an access-allowed entry is an ACCESS_ALLOWED_ACE.
+                // SAFETY: size and alignment of `ACCESS_ALLOWED_ACE` were checked above.
                 let mask = unsafe { (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask };
                 let why = match rule {
                     Rule::Private { .. } => Some("grants access to another account"),
@@ -685,9 +743,16 @@ fn open_trusted_between(path: &Path, between: impl FnOnce()) -> Result<File> {
 /// matches the case rules of `CreateFileW`.
 fn open_in(directory: &File, name: &std::ffi::OsStr) -> Result<File> {
     let units: Vec<u16> = name.encode_wide().collect();
+    let single_component = !units.is_empty()
+        && !units.contains(&0)
+        && !units.contains(&u16::from(b'\\'))
+        && !units.contains(&u16::from(b'/'))
+        && !units.contains(&u16::from(b':'))
+        && units != [u16::from(b'.')]
+        && units != [u16::from(b'.'), u16::from(b'.')];
     let bytes = u16::try_from(units.len() * 2)
         .ok()
-        .filter(|_| !units.is_empty() && !units.contains(&u16::from(b'\\')))
+        .filter(|_| single_component)
         .ok_or_else(|| {
             Error::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,

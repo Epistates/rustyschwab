@@ -804,3 +804,125 @@ async fn a_workers_buy_is_screened_by_the_authority() {
     worker.check("A", &buy("AAPL"), None).await.unwrap();
     worker.reserve("A", "stock", &buy("AAPL")).await.unwrap();
 }
+
+#[tokio::test]
+async fn admit_bounds_auth_checks_and_verifies_once_per_request() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingIdentity {
+        calls: Arc<AtomicUsize>,
+        gate: Arc<tokio::sync::Notify>,
+        block_invalid: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl IdentityVerifier for CountingIdentity {
+        async fn verify(&self, token: &str) -> anyhow::Result<ServiceIdentity> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if token == "z".repeat(32) && self.block_invalid.load(Ordering::SeqCst) {
+                self.gate.notified().await;
+                anyhow::bail!("blocked invalid token");
+            }
+            let subject = if token == "o".repeat(32) {
+                "operator"
+            } else if token == "t".repeat(32) {
+                "trader"
+            } else {
+                anyhow::bail!("invalid")
+            };
+            Ok(ServiceIdentity {
+                subject: subject.into(),
+                expires_at: chrono::Utc::now().timestamp() as u64 + 120,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = serde_json::from_str(include_str!("../../../ops/paper/config.json")).unwrap();
+    let paper = Arc::new(
+        rustyschwab::paper::PaperBroker::open(dir.path().join("state/paper.sqlite3"), config)
+            .await
+            .unwrap(),
+    );
+    let policy = dir.path().join("policy.json");
+    std::fs::write(&policy, grants().to_string()).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let block_invalid = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let authority = Arc::new(Authority::new_paper(
+        paper,
+        Arc::new(CountingIdentity {
+            calls: calls.clone(),
+            gate: gate.clone(),
+            block_invalid: block_invalid.clone(),
+        }),
+        policy,
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router(authority)).await.unwrap();
+    });
+
+    // A legitimate request verifies the bearer token exactly once.
+    let status = reqwest::Client::new()
+        .post(format!("{url}/v1/lease"))
+        .bearer_auth("t".repeat(32))
+        .json(&json!({"action": "acquire"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status.status(), 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Fill all 32 auth_capacity permits with slow unauthenticated requests.
+    let mut stalled = Vec::new();
+    for _ in 0..32 {
+        let url = url.clone();
+        stalled.push(tokio::spawn(async move {
+            reqwest::Client::new()
+                .post(format!("{url}/v1/lease"))
+                .bearer_auth("z".repeat(32))
+                .json(&json!({"action": "acquire"}))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while calls.load(Ordering::SeqCst) < 33 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // The 33rd unauthenticated request is shed with 503 BEFORE calling verify().
+    let overflow = reqwest::Client::new()
+        .post(format!("{url}/v1/lease"))
+        .bearer_auth("x".repeat(32))
+        .json(&json!({"action": "acquire"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overflow.status(), 503);
+    assert_eq!(calls.load(Ordering::SeqCst), 33);
+
+    // Operator lane keeps its own auth semaphore and still succeeds.
+    let op = reqwest::Client::new()
+        .post(format!("{url}/v1/operator"))
+        .bearer_auth("o".repeat(32))
+        .json(&json!({"action": "status"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(op.status(), 200);
+
+    block_invalid.store(false, Ordering::SeqCst);
+    gate.notify_waiters();
+    for task in stalled {
+        let _ = task.await;
+    }
+    server.abort();
+}

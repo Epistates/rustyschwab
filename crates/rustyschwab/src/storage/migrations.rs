@@ -236,7 +236,10 @@ pub(super) fn open_connection(path: &Path) -> Result<Connection> {
     let connection = Connection::open(path).map_err(sql)?;
     connection.busy_timeout(BUSY_TIMEOUT).map_err(sql)?;
     connection
-        .execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
+        .execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; \
+             PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;",
+        )
         .map_err(sql)?;
     Ok(connection)
 }
@@ -379,7 +382,7 @@ pub(super) fn import_legacy(connection: &mut Connection, legacy: &Path) -> Resul
             .and_then(serde_json::Value::as_str)
         {
             tx.execute(
-                "INSERT INTO used_order_tags VALUES(?1,?2)",
+                "INSERT OR IGNORE INTO used_order_tags VALUES(?1,?2)",
                 rusqlite::params![record.account, tag],
             )
             .map_err(sql)?;
