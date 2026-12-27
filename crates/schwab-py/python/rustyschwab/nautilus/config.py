@@ -117,9 +117,14 @@ class SchwabDataClientConfig(LiveDataClientConfig, frozen=True, kw_only=True):  
     stream : dict, optional
         Overrides for ``Client.open_stream``.
     streamer_lot_size : int, default 100
-        Shares per unit of an equity bid or ask size. The streamer reports
-        equity quote sizes in round lots; option sizes are contracts and are
-        not multiplied.
+        Shares per unit of an equity bid or ask size. Schwab's
+        ``LEVELONE_EQUITIES`` streamer reports equity quote sizes in round lots
+        of 100 shares on live feeds; option sizes are contracts and trade
+        ``lastSize`` is shares, so neither is multiplied. Set to ``1`` if your
+        feed reports raw share counts. Note that
+        :meth:`rustyschwab.trader.Trader.paper` defaults ``size_multiplier`` to
+        ``1`` (opt-in scaling, matching ``rustyschwab::paper::feed``), whereas
+        this adapter defaults to ``100`` to match standard streamer quotes.
     bars_timestamp_on_close : bool, default True
         Stamp a bar's ``ts_event`` with its close rather than its open.
     bars_extended_hours : bool, default False

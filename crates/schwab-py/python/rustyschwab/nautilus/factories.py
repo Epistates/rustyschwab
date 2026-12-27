@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from typing import Any
 
@@ -29,7 +30,8 @@ def get_cached_client(overrides: dict[str, Any] | None) -> Client:
     The data and execution clients of a node share it, so they share token
     refresh and the request budget.
     """
-    key = json.dumps(overrides, sort_keys=True, default=str)
+    serialized = json.dumps(overrides, sort_keys=True, default=str).encode("utf-8")
+    key = hashlib.sha256(serialized).hexdigest()
     client = _clients.get(key)
     if client is None:
         client = _clients[key] = Client.from_env(overrides)

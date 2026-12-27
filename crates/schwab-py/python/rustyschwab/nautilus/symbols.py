@@ -11,6 +11,7 @@ Equity symbols (``AAPL``, ``BRK/B``) are the same in both.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -23,6 +24,7 @@ from .constants import SCHWAB_VENUE
 
 _TAIL_LENGTH = 15
 _ROOT_WIDTH = 6
+_PADDED_OPTION = re.compile(r"^([A-Za-z0-9]{1,6})( *)(\d{6}[CP]\d{8})$")
 
 
 @dataclass(frozen=True)
@@ -45,8 +47,19 @@ class OptionSymbol:
 
 
 def compact_symbol(symbol: str) -> str:
-    """The Schwab symbol with its padding removed."""
-    return "".join(symbol.split())
+    """The Schwab symbol with canonical OCC option root padding removed.
+
+    Only trailing ASCII space padding between a 1-6 character root and the
+    15-character OCC suffix is stripped; arbitrary internal whitespace is left
+    untouched so malformed symbols are rejected rather than collapsed.
+    """
+    stripped = symbol.strip()
+    match = _PADDED_OPTION.match(stripped)
+    if match is not None:
+        root, padding, tail = match.groups()
+        if len(padding) == 0 or len(root) + len(padding) == _ROOT_WIDTH:
+            return f"{root}{tail}"
+    return stripped
 
 
 def parse_option_symbol(symbol: str) -> OptionSymbol | None:
@@ -55,6 +68,8 @@ def parse_option_symbol(symbol: str) -> OptionSymbol | None:
     if len(compact) <= _TAIL_LENGTH:
         return None
     root, tail = compact[:-_TAIL_LENGTH], compact[-_TAIL_LENGTH:]
+    if any(ch.isspace() for ch in root):
+        return None
     padded = f"{root.ljust(_ROOT_WIDTH)}{tail}"
     try:
         parts = _native.parse_option_symbol(padded)

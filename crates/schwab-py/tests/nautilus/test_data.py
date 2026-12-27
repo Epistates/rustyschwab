@@ -581,3 +581,79 @@ def test_seed_preserves_newer_live_deltas(aapl: Equity) -> None:
     assert int(tick.bid_size) == 300
     assert str(tick.ask_price) == "190.60"
     assert int(tick.ask_size) == 400
+
+
+def test_decoder_ignores_none_and_rejects_negative_sizes_and_volume(aapl: Equity) -> None:
+    decoder = LevelOneDecoder(aapl, size_lot=100)
+    full = {"bidPrice": 189.49, "askPrice": 189.51, "bidSize": 4, "askSize": 2, "totalVolume": 100}
+    tick, _ = decoder.update(full, 1_000, 1)
+    assert tick is not None
+
+    # None values must not wipe prior state; negative sizes must be ignored.
+    assert decoder.update({"bidPrice": None, "bidSize": -5, "askSize": -1}, 1_001, 2) == (None, None)
+    assert decoder._state["bidPrice"] == 189.49
+    assert decoder._state["bidSize"] == 4
+    assert decoder._state["askSize"] == 2
+
+    # Negative volume must not produce a trade or overwrite totalVolume.
+    assert decoder.update({"lastPrice": 189.5, "lastSize": 10, "totalVolume": -50}, 1_002, 3)[1] is None
+    assert decoder._state["totalVolume"] == 100
+
+    # Negative candle volume is skipped.
+    bars = parse_candles(
+        bar_type("1-MINUTE-LAST", aapl),
+        [{"datetime": 1_700_000_000_000, "open": 10, "high": 11, "low": 9, "close": 10.5, "volume": -5}],
+        aapl,
+        ts_init=1,
+    )
+    assert bars == []
+
+
+def test_compact_symbol_rejects_internal_whitespace_in_option_roots() -> None:
+    from rustyschwab.nautilus.symbols import compact_symbol, parse_option_symbol
+
+    assert compact_symbol("AAPL  261218C00200000") == "AAPL261218C00200000"
+    assert compact_symbol("AA PL 261218C00200000") == "AA PL 261218C00200000"
+    assert parse_option_symbol("AA PL 261218C00200000") is None
+    assert parse_option_symbol("AAPL\t\t261218C00200000") is None
+    assert parse_option_symbol("AAPL 261218C00200000") is None
+
+
+def test_client_cache_key_is_hashed_without_plaintext_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rustyschwab.nautilus import factories
+
+    secret = "SUPER_SECRET_VALUE_DO_NOT_CACHE"
+    sentinel = object()
+    monkeypatch.setattr(factories.Client, "from_env", lambda _ov: sentinel)
+    factories._clients.clear()
+    try:
+        factories.get_cached_client({"oauth": {"app_secret": secret}})
+        assert len(factories._clients) == 1
+        (key,) = factories._clients.keys()
+        assert secret not in key
+        assert len(key) == 64
+    finally:
+        factories._clients.clear()
+
+
+async def test_unexpected_read_error_disconnects_data_client(harness: DataHarness) -> None:
+    await harness.client._subscribe_quote_ticks(quote_command())
+    assert harness.client.is_connected
+
+    class ExplodingStream:
+        def __aiter__(self) -> ExplodingStream:
+            return self
+
+        async def __anext__(self) -> dict[str, Any]:
+            raise ZeroDivisionError("boom")
+
+        async def close(self) -> None:
+            return None
+
+    bad = ExplodingStream()
+    async with harness.client._stream_lock:
+        harness.client._stream = bad  # type: ignore[assignment]
+        harness.client._stream_seq += 1
+        seq = harness.client._stream_seq
+    await harness.client._read(bad, seq)  # type: ignore[arg-type]
+    assert not harness.client.is_connected

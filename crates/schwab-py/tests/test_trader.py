@@ -345,3 +345,74 @@ async def test_daily_backtest_and_history_store_invalidation(tmp_path: Path) -> 
 
     await store.invalidate("SPY")
     assert await store.candles("SPY", base, base + 3 * day_ms, frequency_type="daily") == []
+
+
+async def test_monthly_backtest_crosses_february_without_error_or_lookahead(
+    tmp_path: Path,
+) -> None:
+    store = await HistoryStore.open(tmp_path / "monthly" / "history.sqlite3")
+    months = [
+        int(datetime(2026, m, 1, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        for m in (1, 2, 3, 4)
+    ]
+    monthly_bars = [
+        {
+            "datetime": ts,
+            "open": 100.0 + idx * 2,
+            "high": 104.0 + idx * 2,
+            "low": 98.0 + idx * 2,
+            "close": 101.0 + idx * 2,
+            "volume": 10_000_000,
+        }
+        for idx, ts in enumerate(months)
+    ]
+    await store.put_candles(
+        "SPY",
+        monthly_bars,
+        frequency_type="monthly",
+        frequency=1,
+        complete=(months[0], months[-1]),
+    )
+    seen_times: list[int] = []
+
+    def buy_jan(tc: Context, events: list[Event]) -> None:
+        for ev in events:
+            if ev["type"] == "candle":
+                seen_times.append(ev["time"])
+                if len(seen_times) == 1:
+                    tc.order(orders.equity_buy_market("SPY", 5, tag="jan-buy"))
+
+    result = await Trader(cache=store).backtest(
+        buy_jan,
+        ["SPY"],
+        start=months[0],
+        end=months[-1],
+        frequency_type="monthly",
+        cash=10_000,
+    )
+    assert result.bars == 4
+    assert seen_times == months
+    assert len(result.fills) == 1
+    # Order placed after January bar closed must execute on February bar, not January.
+    assert months[1] <= result.fills[0]["time"] < months[2]
+    assert result.end_ms == int(datetime(2026, 5, 1, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def test_chart_render_filters_non_finite_points() -> None:
+    from rustyschwab.trader._chart import render
+
+    html_out = render(
+        title="NaN test",
+        candles={
+            "ABC": [
+                {"type": "candle", "symbol": "ABC", "time": OPEN, "open": 10.0, "high": 11.0, "low": 9.0, "close": 10.5, "volume": 1.0},
+                {"type": "candle", "symbol": "ABC", "time": OPEN + MINUTE, "open": 10.5, "high": 11.0, "low": 10.0, "close": float("nan"), "volume": 1.0},
+            ]
+        },
+        fills=[],
+        plots={"ABC_ind": [(OPEN, float("inf")), (OPEN + MINUTE, 10.2)]},
+        equity=[(OPEN, Decimal("1000")), (OPEN + MINUTE, Decimal("NaN"))],
+        summary="ok",
+    )
+    assert "NaN" not in html_out.split("</pre>", 1)[1]
+    assert "inf" not in html_out.split("</pre>", 1)[1].lower()

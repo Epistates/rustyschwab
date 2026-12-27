@@ -7,9 +7,11 @@ from __future__ import annotations
 import asyncio
 import time
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 
+import pytest
 from conftest import ACCOUNT_HASH, MockSchwab, Reply
 from test_stream import Streamer, advertise, streamer  # noqa: F401  (fixture)
 
@@ -318,3 +320,75 @@ async def test_live_session_waits_grace_polls_for_delayed_order_activity(
     result = await asyncio.wait_for(task, 10)
     (fill,) = result.fills
     assert str(fill["price"]) == "191.25" and fill["order_id"] == "778"
+
+
+def test_quote_feed_ignores_non_bbo_deltas_and_stamps_quote_time() -> None:
+    from rustyschwab.trader._session import _QuoteFeed
+
+    feed = _QuoteFeed(Decimal(1))
+    first = feed.update(
+        "AAPL",
+        1_700_000_000_500,
+        {
+            "bidPrice": 190.0,
+            "askPrice": 190.1,
+            "bidSize": 10,
+            "askSize": 5,
+            "quoteTime": 1_700_000_000_123,
+        },
+    )
+    assert first is not None
+    assert first["source_at_ms"] == 1_700_000_000_123
+
+    # Volume-only delta does not re-emit the unchanged quote or advance its timestamp.
+    assert feed.update("AAPL", 1_700_000_009_999, {"totalVolume": 99_999}) is None
+    # Identical BBO values do not re-emit either.
+    assert feed.update("AAPL", 1_700_000_010_000, {"bidPrice": 190.0}) is None
+    # Changed BBO emits with the new quoteTime.
+    changed = feed.update(
+        "AAPL",
+        1_700_000_020_500,
+        {"bidPrice": 190.05, "quoteTime": 1_700_000_020_100},
+    )
+    assert changed is not None
+    assert changed["bid"] == "190.05"
+    assert changed["source_at_ms"] == 1_700_000_020_100
+
+
+async def test_session_run_and_record_reject_naive_until(
+    client: rustyschwab.Client, tmp_path: Path
+) -> None:
+    naive = datetime(2026, 12, 14, 15, 0)
+    trader = Trader(client, cache=tmp_path / "h.sqlite3")
+    session = trader.paper(BuyOnFirstCandle(), ["AAPL"])
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await session.run(until=naive)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await trader.record(["AAPL"], until=naive)
+
+
+async def test_session_run_cleans_up_temp_dir_on_setup_failure(
+    client: rustyschwab.Client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import tempfile
+
+    created: list[Path] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def tracking_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        path = Path(real_mkdtemp(*args, dir=tmp_path, **kwargs))
+        created.append(path)
+        return str(path)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", tracking_mkdtemp)
+    trader = Trader(client, cache=tmp_path / "h.sqlite3")
+    # Invalid fee causes PaperBroker.open to fail during setup.
+    session = trader.paper(
+        BuyOnFirstCandle(),
+        ["AAPL"],
+        simulation=Simulation(fee_bps="-1"),
+    )
+    with pytest.raises(Exception):
+        await session.run()
+    assert len(created) == 1
+    assert not created[0].exists()

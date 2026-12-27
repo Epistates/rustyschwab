@@ -247,6 +247,27 @@ class MarketCalendar:
         return self._cache[day]
 
 
+def _resolve_local(day: date, local_time: time, tz: tzinfo) -> datetime:
+    """Resolve ``(day, local_time)`` in ``tz``, snapping nonexistent spring-forward
+    times to the DST transition instant."""
+    naive = datetime.combine(day, local_time)
+    aware = naive.replace(tzinfo=tz)
+    utc = aware.astimezone(timezone.utc)
+    if utc.astimezone(tz).replace(tzinfo=None) == naive:
+        return aware
+    lo = naive.replace(tzinfo=tz, fold=1).astimezone(timezone.utc)
+    hi = utc
+    if lo > hi:
+        lo, hi = hi, lo
+    while (hi - lo) > timedelta(seconds=1):
+        mid = lo + timedelta(seconds=int((hi - lo).total_seconds()) // 2)
+        if mid.astimezone(tz).replace(tzinfo=None) < naive:
+            lo = mid
+        else:
+            hi = mid
+    return hi.astimezone(tz)
+
+
 class FixedSchedule:
     """A plain clock schedule: ``start_time`` to ``stop_time`` on ``on_days``.
 
@@ -276,9 +297,11 @@ class FixedSchedule:
     async def windows(self, day: date) -> list[SessionWindow]:
         if day.weekday() not in self.on_days:
             return []
-        start = datetime.combine(day, self.start_time, tzinfo=self.tz)
+        start = _resolve_local(day, self.start_time, self.tz)
         stop_day = day + timedelta(days=1) if self.stop_time <= self.start_time else day
-        end = datetime.combine(stop_day, self.stop_time, tzinfo=self.tz)
+        end = _resolve_local(stop_day, self.stop_time, self.tz)
+        if end.astimezone(timezone.utc) <= start.astimezone(timezone.utc):
+            return []
         return [SessionWindow(start, end, ("fixed",))]
 
 
@@ -507,10 +530,19 @@ class _Scheduler:
     async def run_window(self, window: SessionWindow) -> None:
         restart = _Backoff(self.retry_initial, self.retry_max)
         while self.now() < window.end:
+            remaining = (window.end - self.now()).total_seconds()
             try:
-                stream = await self.start_stream(self.client)
+                stream = await asyncio.wait_for(
+                    self.start_stream(self.client), timeout=max(remaining, 0.0)
+                )
+            except asyncio.TimeoutError:
+                _log.info("session ended before the stream opened")
+                return
             except Exception as error:
-                delay = restart.next()
+                remaining = (window.end - self.now()).total_seconds()
+                if remaining <= 0:
+                    return
+                delay = min(restart.next(), remaining)
                 _log.warning(
                     "opening the stream failed (%s: %s); retrying in %.0fs",
                     type(error).__name__,
@@ -542,7 +574,10 @@ class _Scheduler:
                 return
             if (self.now() - opened).total_seconds() > self.retry_max:
                 restart.reset()
-            delay = restart.next()
+            remaining = (window.end - self.now()).total_seconds()
+            if remaining <= 0:
+                return
+            delay = min(restart.next(), remaining)
             _log.warning("the stream ended before the session did; reopening in %.0fs", delay)
             await self.sleep(delay)
 
@@ -836,9 +871,11 @@ async def run_periodic_during_market_hours(
                     raise
                 _log.exception("periodic scheduled task failed: %s", error)
             runs += 1
+            now_after = checked_now()
             next_tick += step
-            while next_tick <= checked_now() and next_tick < active_end:
-                next_tick += step
+            if next_tick <= now_after:
+                missed = (now_after - next_tick) // step + 1
+                next_tick = min(next_tick + missed * step, active_end)
         if checked_now() >= active_end:
             # Count the window once and wait out its tail (`before_close`),
             # so the next lookup finds the following window, not this one.

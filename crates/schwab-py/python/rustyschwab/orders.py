@@ -30,15 +30,17 @@ so a computed float such as ``0.1 + 0.2`` is sent as written,
 
 Every template takes the optional keywords of :class:`OrderOptions`:
 ``session``, ``duration``, ``tag``, ``special_instruction``, ``destination``,
-``tax_lot_method`` and ``stop_type``. The defaults are the SDK's: the
-``NORMAL`` session and ``DAY`` duration. Option symbols are 21-character OSI
-strings; :func:`option_symbol` builds them.
+``tax_lot_method``, ``stop_type``, ``release_time``, ``cancel_time``,
+``activation_price``, ``price_link_basis`` and ``price_link_type``. The
+defaults are the SDK's: the ``NORMAL`` session and ``DAY`` duration. Option
+symbols are 21-character OSI strings; :func:`option_symbol` builds them.
 """
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Literal, Mapping, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence, TypedDict
 
 from ._native import (
     bracket_order,
@@ -96,6 +98,7 @@ TaxLotMethod = Literal[
 ]
 StopType = Literal["STANDARD", "BID", "ASK", "LAST", "MARK"]
 TrailBasis = Literal["LAST", "BID", "ASK", "MARK", "ASK_BID", "AVERAGE", "BASE", "TRIGGER"]
+PriceLinkType = Literal["VALUE", "PERCENT", "TICK"]
 
 
 class OrderOptions(TypedDict, total=False):
@@ -104,7 +107,9 @@ class OrderOptions(TypedDict, total=False):
     ``session`` is ``NORMAL`` unless set, and only ``LIMIT`` orders may use
     ``AM``, ``PM`` or ``SEAMLESS``. ``duration`` is ``DAY`` unless set. ``tag``
     is your own identifier for the order; the client assigns one when it is
-    left out, and a tag is spent once its order is accepted.
+    left out, and a tag is spent once its order is accepted. ``release_time``
+    and ``cancel_time`` are RFC 3339 timestamps (or timezone-aware
+    ``datetime`` objects).
     """
 
     session: Session
@@ -114,6 +119,11 @@ class OrderOptions(TypedDict, total=False):
     destination: Destination
     tax_lot_method: TaxLotMethod
     stop_type: StopType
+    release_time: str | datetime
+    cancel_time: str | datetime
+    activation_price: Amount
+    price_link_basis: TrailBasis
+    price_link_type: PriceLinkType
 
 
 __all__ = [
@@ -161,6 +171,9 @@ __all__ = [
     "long_straddle_open",
     "long_strangle_close",
     "long_strangle_open",
+    "limit_on_close",
+    "market_on_close",
+    "net_zero",
     "one_cancels_other",
     "option_buy_to_close_limit",
     "option_buy_to_close_market",
@@ -323,6 +336,55 @@ def equity_buy_limit(
 ) -> Order:
     """Buy ``quantity`` shares at ``price`` or lower."""
     return _single_leg("limit", "EQUITY", "BUY", symbol, quantity, options, price=price)
+
+
+def market_on_close(
+    symbol: str,
+    quantity: Amount,
+    *,
+    instruction: Literal["BUY", "SELL", "SELL_SHORT", "BUY_TO_COVER"] = "BUY",
+    **options: Unpack[OrderOptions],
+) -> Order:
+    """Equity order that fills in the closing auction."""
+    return _single_leg("market_on_close", "EQUITY", instruction, symbol, quantity, options)
+
+
+def limit_on_close(
+    symbol: str,
+    quantity: Amount,
+    price: Amount,
+    *,
+    instruction: Literal["BUY", "SELL", "SELL_SHORT", "BUY_TO_COVER"] = "BUY",
+    **options: Unpack[OrderOptions],
+) -> Order:
+    """Equity order that fills in the closing auction at ``price`` or better."""
+    return _single_leg(
+        "limit_on_close", "EQUITY", instruction, symbol, quantity, options, price=price
+    )
+
+
+def net_zero(
+    legs: Sequence[tuple[str, str, Amount]],
+    *,
+    asset_type: Literal["OPTION", "EQUITY"] = "OPTION",
+    complex_strategy: str | None = None,
+    **options: Unpack[OrderOptions],
+) -> Order:
+    """Multi-leg order that must fill for zero net cost.
+
+    Each entry in ``legs`` is ``(instruction, symbol, quantity)``.
+    """
+    spec: dict[str, Any] = {
+        "kind": "net_zero",
+        "legs": [
+            _leg(instruction, asset_type, symbol, quantity)
+            for instruction, symbol, quantity in legs
+        ],
+    }
+    extra: dict[str, Any] = dict(options)
+    if complex_strategy is not None:
+        extra["complex_strategy"] = complex_strategy
+    return _build(spec, extra)
 
 
 def equity_buy_stop(

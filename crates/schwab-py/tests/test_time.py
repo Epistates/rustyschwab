@@ -37,3 +37,11 @@ def test_time_to_ns_handles_pre_1970_dates_exactly() -> None:
     ns = time_to_ns("1969-12-31T23:59:59.500+0000")
     assert ns == -500_000_000
     assert time_to_ns("2025-01-15T14:30:00.250+0000") == 1_736_951_400_250_000_000
+
+
+def test_parse_iso_normalizes_fractional_seconds_to_microseconds() -> None:
+    base = datetime(2025, 1, 15, 14, 30, 0, tzinfo=timezone.utc)
+    assert parse_iso("2025-01-15T14:30:00.1Z") == base.replace(microsecond=100_000)
+    assert parse_iso("2025-01-15T14:30:00.12+0000") == base.replace(microsecond=120_000)
+    assert parse_iso("2025-01-15T14:30:00.12345Z") == base.replace(microsecond=123_450)
+    assert parse_iso("2025-01-15T14:30:00.123456789+00:00") == base.replace(microsecond=123_456)

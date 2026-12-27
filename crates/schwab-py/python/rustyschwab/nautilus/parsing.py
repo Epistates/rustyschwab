@@ -18,8 +18,11 @@ Assumptions Schwab's data does not settle, and the choices made:
 * **Expiry.** The expiration date comes from the OCC symbol, at the 16:00
   New York close. Schwab does not report a listing date, so ``activation_ns``
   is ``0``.
-* **Sizes.** Streamer bid and ask sizes for equities are round lots of 100
-  shares; they are multiplied by ``lot_size`` to give shares. Option sizes are
+* **Sizes.** Streamer bid and ask sizes for equities are commonly reported
+  in round lots of 100 shares and are multiplied by ``size_lot`` to give shares
+  (``SchwabDataClientConfig.streamer_lot_size`` defaults to ``100``; set it to
+  ``1`` if your feed reports share counts directly, as
+  :meth:`rustyschwab.trader.Trader.paper` assumes by default). Option sizes are
   contracts and last-trade sizes are shares, so neither is multiplied.
 """
 
@@ -292,12 +295,22 @@ class LevelOneDecoder:
     ) -> tuple[QuoteTick | None, TradeTick | None]:
         """Merge one delta and return the ticks it completes."""
         previous_volume = self._state.get("totalVolume")
-        self._state.update({k: v for k, v in content.items() if k != "key"})
+        bad_volume = False
+        for key, value in content.items():
+            if key == "key" or value is None:
+                continue
+            if key in ("bidSize", "askSize", "totalVolume"):
+                parsed = _decimal(value)
+                if parsed is not None and parsed < 0:
+                    if key == "totalVolume":
+                        bad_volume = True
+                    continue
+            self._state[key] = value
         quote = None
         if any(k in content for k in ("bidPrice", "askPrice", "bidSize", "askSize")):
             quote = self._quote(content, message_ms, ts_init)
         trade = None
-        if "lastPrice" in content or "lastSize" in content:
+        if not bad_volume and ("lastPrice" in content or "lastSize" in content):
             trade = self._trade(content, previous_volume, message_ms, ts_init)
         return quote, trade
 
@@ -309,7 +322,14 @@ class LevelOneDecoder:
             state.get("askPrice")
         )
         bid_size, ask_size = _decimal(state.get("bidSize")), _decimal(state.get("askSize"))
-        if bid is None or ask is None or bid_size is None or ask_size is None:
+        if (
+            bid is None
+            or ask is None
+            or bid_size is None
+            or ask_size is None
+            or bid_size < 0
+            or ask_size < 0
+        ):
             return None
         sizes = (int(bid_size * self.size_lot), int(ask_size * self.size_lot))
         key = (bid, ask, *sizes)
@@ -439,6 +459,8 @@ def parse_candles(
         if open_ns is None or any(v is None for v in values):
             continue
         volume = _decimal(candle.get("volume")) or Decimal(0)
+        if volume < 0:
+            continue
         precision = instrument.price_precision
         o, h, low, c = (Price(v, precision) for v in values if v is not None)
         ts_event = _bar_close_ns(bar_type, open_ns) if on_close else open_ns

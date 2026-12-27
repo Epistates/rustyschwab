@@ -178,6 +178,8 @@ _lock = threading.Lock()
 _current: _LoopThread | None = None
 #: Streams and schedules that may still hold threads or tasks; `shutdown` stops them.
 _resources: weakref.WeakSet[Stream | Schedule] = weakref.WeakSet()
+#: Strong references to active schedules until their task done callback fires.
+_active_schedules: set[Schedule] = set()
 
 
 def _runner() -> _LoopThread:
@@ -196,15 +198,20 @@ def shutdown(timeout: float | None = 5.0) -> None:
     fresh loop, so this is also how a program releases the thread early.
     """
     global _current
+    deadline = None if timeout is None else monotonic() + timeout
+
+    def remaining() -> float | None:
+        return None if deadline is None else max(0.0, deadline - monotonic())
+
     for resource in list(_resources):
         try:
-            resource._shutdown(timeout)
+            resource._shutdown(remaining())
         except Exception:
             _log.exception("stopping %r failed", resource)
     with _lock:
         runner, _current = _current, None
     if runner is not None:
-        runner.stop(timeout)
+        runner.stop(remaining())
 
 
 def _forget_loop_in_child() -> None:
@@ -213,6 +220,7 @@ def _forget_loop_in_child() -> None:
     _current = None
     _lock = threading.Lock()
     _resources.clear()
+    _active_schedules.clear()
 
 
 atexit.register(shutdown)
@@ -957,7 +965,8 @@ class Stream:
                 pending = self._pending
             if pending is not None:
                 pending.cancel()
-            self._thread.join(timeout)
+            if self._thread is not threading.current_thread():
+                self._thread.join(timeout)
         with self._lock:
             should_close = not self._closed
             if should_close:
@@ -994,12 +1003,20 @@ class Schedule:
         self._runner = runner
         self._task = task
         self._finished = threading.Event()
+        self._lock = threading.Lock()
         self._reported = False
-        task.get_loop().call_soon_threadsafe(task.add_done_callback, self._on_done)
         _resources.add(self)
+        with _lock:
+            _active_schedules.add(self)
+        try:
+            task.get_loop().call_soon_threadsafe(task.add_done_callback, self._on_done)
+        except RuntimeError:
+            self._on_done(task)
 
     def _on_done(self, _task: asyncio.Task[int]) -> None:
         self._finished.set()
+        with _lock:
+            _active_schedules.discard(self)
 
     def __repr__(self) -> str:
         return f"Schedule(running={self.running})"
@@ -1021,9 +1038,13 @@ class Schedule:
         if not self._task.done() or self._task.cancelled():
             return None
         error = self._task.exception()
-        if error is not None and not self._reported:
-            self._reported = True
-            raise error
+        to_raise: BaseException | None = None
+        with self._lock:
+            if error is not None and not self._reported:
+                self._reported = True
+                to_raise = error
+        if to_raise is not None:
+            raise to_raise
         return None if error is not None else self._task.result()
 
     def stop(self, timeout: float | None = None) -> None:

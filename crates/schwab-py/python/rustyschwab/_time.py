@@ -9,6 +9,12 @@ from typing import Any
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _COMPACT_OFFSET = re.compile(r"^(.+[T ][0-9:.]+)([+-]\d{2})(\d{2})$")
+_FRACTION = re.compile(r"([T ][0-9]{2}:[0-9]{2}:[0-9]{2})\.(\d+)")
+
+
+def _normalize_fraction(match: re.Match[str]) -> str:
+    prefix, frac = match.groups()
+    return f"{prefix}.{frac[:6].ljust(6, '0')}"
 
 
 def parse_iso(text: object, *, assume_utc: bool = True) -> datetime | None:
@@ -22,6 +28,7 @@ def parse_iso(text: object, *, assume_utc: bool = True) -> datetime | None:
         normalized = raw[:-1] + "+00:00"
     else:
         normalized = _COMPACT_OFFSET.sub(r"\1\2:\3", raw)
+    normalized = _FRACTION.sub(_normalize_fraction, normalized)
     try:
         moment = datetime.fromisoformat(normalized)
     except ValueError:
@@ -68,10 +75,16 @@ def epoch_ms(value: datetime | date | int | float | str | None, *, default_now: 
     raise TypeError(f"unsupported timestamp type {type(value).__name__}")
 
 
+def datetime_to_ns(moment: datetime) -> int:
+    """Exact epoch nanoseconds for a ``datetime`` (naive values assumed UTC)."""
+    aware = moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
+    delta = aware.astimezone(timezone.utc) - _EPOCH
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+
+
 def time_to_ns(value: Any) -> int | None:
     """Epoch nanoseconds for a Schwab ISO timestamp, or ``None`` if invalid."""
     moment = parse_iso(value, assume_utc=True)
     if moment is None:
         return None
-    delta = moment.astimezone(timezone.utc) - _EPOCH
-    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+    return datetime_to_ns(moment)

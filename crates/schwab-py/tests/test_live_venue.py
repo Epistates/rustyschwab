@@ -167,3 +167,100 @@ async def test_open_orders_are_read_together_and_one_failure_does_not_stop_the_r
     assert tc.orders["t1"].status == "CANCELED"
     assert tc.orders["t2"].status == "WORKING"
     assert tc.orders["t3"].status == "CANCELED"
+
+
+def test_option_contract_multiplier_applied_in_equity() -> None:
+    tc = Context("live", ("AAPL  261218C00200000",), Decimal(0))
+    account = {
+        "securitiesAccount": {
+            "currentBalances": {"cashBalance": 1000},
+            "positions": [
+                {
+                    "instrument": {"symbol": "AAPL  261218C00200000", "assetType": "OPTION"},
+                    "longQuantity": 2,
+                    "marketValue": 1000,  # 2 * $5.00 * 100
+                },
+                {
+                    "instrument": {
+                        "symbol": "MINI  261218C00200000",
+                        "assetType": "OPTION",
+                        "multiplier": 10,
+                    },
+                    "longQuantity": 3,
+                    "marketValue": 60,  # 3 * $2.00 * 10
+                },
+            ],
+        }
+    }
+    apply_account(tc, account)
+    assert tc._marks["AAPL  261218C00200000"] == Decimal(5)
+    assert tc._marks["MINI  261218C00200000"] == Decimal(2)
+    assert tc.equity() == Decimal(2060)
+
+    # Live quote updates preserve the contract multiplier instead of undervaluing by 100x.
+    tc._ingest([{"type": "quote", "symbol": "AAPL  261218C00200000", "last": 6.5}])
+    assert tc.equity() == Decimal(2360)
+
+
+async def test_cancelled_error_is_immediately_reraised_by_sync() -> None:
+    import asyncio
+
+    class CancellingClient(FakeClient):
+        async def order(self, _hash: str, _order_id: str) -> dict[str, Any]:
+            raise asyncio.CancelledError()
+
+    client = CancellingClient(order("WORKING", 0, []))
+    tc, venue, runner = session(client)
+    with pytest.raises(asyncio.CancelledError):
+        await venue.sync(tc, runner)
+
+
+async def test_discover_open_orders_uses_max_of_reported_and_seen_fills() -> None:
+    # Reported filledQuantity lags behind the execution legs already present.
+    client = FakeClient(order("WORKING", 20, [leg(1, 20), leg(2, 30)]))
+    tc, venue, runner = session(client)
+    await venue.sync(tc, runner)
+    assert tc.orders["mine"].filled_quantity == Decimal(50)
+
+
+async def test_settled_seen_keys_are_evicted_after_fill_grace() -> None:
+    client = FakeClient(order("WORKING", 0, []))
+    tc, venue, runner = session(client)
+    await venue.sync(tc, runner)
+    client.current = order("FILLED", 100, [leg(9, 100)])
+    await venue.sync(tc, runner)
+    assert tc.orders["mine"].status == "FILLED"
+    assert venue._seen == set()
+    assert venue._seen_by_order == {}
+
+
+def test_execution_legs_prefer_leg_id_over_list_index() -> None:
+    sample = {
+        "orderActivityCollection": [
+            {
+                "activityType": "EXECUTION",
+                "executionType": "FILL",
+                "activityId": 42,
+                "executionLegs": [
+                    {"legId": 0, "quantity": 5, "price": "10"},
+                    {"legId": 7, "quantity": 5, "price": "11"},
+                    {"quantity": 1, "price": "12"},
+                ],
+            }
+        ]
+    }
+    keys = [k for k, _ in LiveVenue._execution_legs("99", sample)]
+    assert keys == ["99:42:0", "99:42:7", "99:42:2"]
+
+
+def test_context_order_deep_copies_nested_payload() -> None:
+    tc = Context("live", ("AAPL",), Decimal(1000))
+    payload: dict[str, Any] = {
+        "orderType": "LIMIT",
+        "orderLegCollection": [
+            {"instruction": "BUY", "quantity": 1, "instrument": {"symbol": "AAPL"}}
+        ],
+    }
+    tag = tc.order(payload)
+    payload["orderLegCollection"][0]["quantity"] = 999
+    assert tc.orders[tag].order["orderLegCollection"][0]["quantity"] == 1

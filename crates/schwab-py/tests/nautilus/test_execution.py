@@ -768,3 +768,111 @@ async def test_a_short_sale_goes_out_as_one_when_the_client_allows_shorts(
         assert sent_orders(server)[0]["orderLegCollection"][0]["instruction"] == "SELL_SHORT"
     finally:
         await exec_client._disconnect()
+
+
+async def test_emit_replaced_preserves_attempt_id_from_ledger(
+    stack: Stack, live_exec: SchwabExecutionClient, server: MockSchwab, aapl: Any
+) -> None:
+    from rustyschwab.nautilus.orders import parse_order, tag_for
+
+    order = limit(stack, aapl)
+    await place(stack, live_exec, server, order, order_id=100)
+    rev_tag = tag_for(order.client_order_id, 1)
+    live_exec._ledger.record(
+        order.client_order_id,
+        OrderLedger(stack.cache).get(order.client_order_id).__class__(
+            tag=rev_tag,
+            revision=1,
+            attempt_id="att-replace-1",
+            venue_order_id=None,
+        ),
+    )
+    view = parse_order(
+        schwab_order(
+            200,
+            status="WORKING",
+            tag=rev_tag,
+            quantity=10,
+            filled=0,
+            price=190.0,
+        )
+    )
+    assert view is not None
+    live_exec._emit_replaced(order, view, stack.clock.timestamp_ns())
+    entry = live_exec._ledger.get(order.client_order_id)
+    assert entry is not None
+    assert entry.attempt_id == "att-replace-1"
+    assert entry.venue_order_id == "200"
+
+
+async def test_modify_order_rejects_fractional_quantity_and_multi_leg(
+    stack: Stack, live_exec: SchwabExecutionClient, server: MockSchwab, aapl: Any
+) -> None:
+    order = limit(stack, aapl)
+    await place(stack, live_exec, server, order, order_id=300)
+    server.on(
+        "GET",
+        f"{ORDERS}/300",
+        {
+            "orderId": 300,
+            "orderLegCollection": [
+                {"instruction": "BUY", "quantity": 10},
+                {"instruction": "SELL", "quantity": 10},
+            ],
+        },
+    )
+    await live_exec._modify_order(
+        ModifyOrder(
+            trader_id=TestIdStubs.trader_id(),
+            strategy_id=order.strategy_id,
+            instrument_id=aapl.id,
+            client_order_id=order.client_order_id,
+            venue_order_id=VenueOrderId("300"),
+            quantity=Quantity.from_str("2.5"),
+            price=Price.from_str("189.00"),
+            trigger_price=None,
+            command_id=UUID4(),
+            ts_init=0,
+        )
+    )
+    await live_exec._modify_order(
+        ModifyOrder(
+            trader_id=TestIdStubs.trader_id(),
+            strategy_id=order.strategy_id,
+            instrument_id=aapl.id,
+            client_order_id=order.client_order_id,
+            venue_order_id=VenueOrderId("300"),
+            quantity=Quantity.from_int(10),
+            price=Price.from_str("189.00"),
+            trigger_price=None,
+            command_id=UUID4(),
+            ts_init=0,
+        )
+    )
+    rejects = stack.engine.of_type(OrderModifyRejected)
+    assert len(rejects) == 2
+    assert "fractional" in rejects[0].reason
+    assert "single-leg" in rejects[1].reason
+
+
+def test_on_quote_coalesces_per_instrument_and_bounds_memory(
+    stack: Stack, live_exec: SchwabExecutionClient, aapl: Any
+) -> None:
+    from nautilus_trader.model.data import QuoteTick
+
+    from rustyschwab.nautilus.execution import _MAX_PENDING_QUOTES
+
+    for idx in range(5):
+        tick = QuoteTick(
+            instrument_id=aapl.id,
+            bid_price=Price.from_str(f"100.0{idx}"),
+            ask_price=Price.from_str(f"100.1{idx}"),
+            bid_size=Quantity.from_int(100),
+            ask_size=Quantity.from_int(100),
+            ts_event=idx,
+            ts_init=idx,
+        )
+        live_exec._on_quote(tick)
+    assert len(live_exec._latest_quotes) == 1
+    assert str(live_exec._latest_quotes[aapl.id].bid_price) == "100.04"
+    assert _MAX_PENDING_QUOTES > 0

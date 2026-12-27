@@ -332,6 +332,8 @@ class PaperBackend:
                 for order in collected
             ]
             self._settled_through = settled
+            for oid in [k for k in self._fills if k.isdigit() and int(k) <= settled]:
+                del self._fills[oid]
             return result
 
     async def account(self) -> JsonObject:
