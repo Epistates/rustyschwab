@@ -182,7 +182,7 @@ pub fn render(intent: &IntentRecord) -> String {
         IntentState::Approved {
             operator,
             expires_at,
-        } => format!("approved by {operator} until {expires_at}"),
+        } => format!("approved by {} until {expires_at}", shown(operator)),
         IntentState::Spent => "spent on an order".to_owned(),
         IntentState::Revoked => "revoked".to_owned(),
         IntentState::Lapsed => "approval lapsed; may be approved again".to_owned(),
@@ -191,8 +191,8 @@ pub fn render(intent: &IntentRecord) -> String {
     let mut out = format!(
         "{}  {}\n  principal {}, asked {} time(s), last at {} ({state})\n  {}",
         intent.digest,
-        intent.tool,
-        intent.principal,
+        shown(&intent.tool),
+        shown(&intent.principal),
         intent.seen,
         intent.last_seen,
         describe(&intent.tool, &intent.arguments)

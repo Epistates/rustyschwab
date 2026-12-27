@@ -56,9 +56,14 @@ impl Switches {
         if self.allows(op) {
             Ok(())
         } else {
+            let env_hint = if op == "cancel_order" {
+                format!("{ALLOW_CANCEL_ENV}=1 (or {ALLOW_TRADING_ENV}=1)")
+            } else {
+                format!("{ALLOW_TRADING_ENV}=1")
+            };
             Err(ToolFailure::not_permitted(format!(
-                "{op} is disabled on this server. The operator must set {ALLOW_TRADING_ENV}=1 to \
-                 enable order submission."
+                "{op} is disabled on this server. The operator must set {env_hint} to \
+                 enable this operation."
             )))
         }
     }
@@ -145,6 +150,10 @@ impl StreamHub {
     pub async fn shutdown(&self) {
         let _connecting = self.connecting.lock().await;
         teardown_stream_slots(&self.stream, &self.feeder, &self.cache).await;
+    }
+    #[cfg(test)]
+    pub(crate) fn cache(&self) -> &StreamCache {
+        &self.cache
     }
 }
 

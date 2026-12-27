@@ -198,6 +198,30 @@ impl AuthorizedServer {
     ) -> Result<McpResult<ToolResult>, ToolFailure> {
         #[cfg(test)]
         tokio::time::sleep(self.stalls.write).await;
+        // Verify the audit row is still unresolved before dispatching to the
+        // venue so a row settled externally cannot cause a duplicate write.
+        match self.audit.record(&id).await {
+            Ok(Some(record)) if record.outcome.is_none() => {}
+            Ok(Some(_)) => {
+                return Err(ToolFailure::new(
+                    FailureCode::ReconciliationRequired,
+                    "Submission audit record was already resolved before dispatch; \
+                     reconcile before retrying",
+                )
+                .with_attempt(id));
+            }
+            Ok(None) => {
+                return Err(ToolFailure::new(
+                    FailureCode::ReconciliationRequired,
+                    "Submission audit record is missing before dispatch; \
+                     reconcile before retrying",
+                )
+                .with_attempt(id));
+            }
+            Err(e) => {
+                return Err(ToolFailure::internal("Audit record check failed", e));
+            }
+        }
         // Judged with the audit record open: this principal has no other
         // submission in flight, so none can take the same budget.
         let budget =
@@ -272,6 +296,9 @@ impl AuthorizedServer {
         };
         let venue = self.inner.backend().trading().execution_store();
         for record in pending {
+            if self.active_attempts.contains(&record.attempt_id) {
+                continue;
+            }
             if let Err(e) =
                 crate::journal::settle_stranded(&self.audit, venue.as_ref(), &record.attempt_id)
                     .await
@@ -591,7 +618,7 @@ impl AuthorizedServer {
             let backend = self.inner.backend();
             let page = crate::journal::collect(&self.audit, backend, &self.principal.name, request)
                 .await?;
-            Ok(crate::contract::envelope(backend.source(), page))
+            crate::contract::envelope(backend.source(), page)
         })
         .await)
     }

@@ -248,7 +248,10 @@ fn resolve_leg(order: &Order, leg_id: Option<i64>) -> Option<&OrderLeg> {
             return Some(leg);
         }
         if legs.iter().all(|leg| leg.leg_id.is_none()) {
-            return usize::try_from(id - 1).ok().and_then(|i| legs.get(i));
+            return id
+                .checked_sub(1)
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| legs.get(i));
         }
     }
     match legs.as_slice() {
@@ -876,10 +879,7 @@ pub async fn collect(
     out.insert("marks".into(), Value::Object(mark_sources));
     out.insert("warnings".into(), json!(warnings));
     out.insert("notes".into(), NOTES.into());
-    Ok(crate::contract::envelope(
-        backend.source(),
-        Value::Object(out),
-    ))
+    crate::contract::envelope(backend.source(), Value::Object(out))
 }
 
 #[cfg(test)]

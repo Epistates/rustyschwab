@@ -120,9 +120,23 @@ async fn every_expected_tool_is_registered() {
                 | "stream_unsubscribe"
                 | "stream_set_service_fields"
         );
+        let idempotent = !matches!(
+            tool.name.as_str(),
+            "place_order"
+                | "replace_order"
+                | "cancel_order"
+                | "stream_subscribe"
+                | "stream_unsubscribe"
+                | "stream_set_service_fields"
+        );
         assert_eq!(annotations.read_only_hint, Some(!mutates), "{}", tool.name);
         assert_eq!(annotations.destructive_hint, Some(mutates), "{}", tool.name);
-        assert_eq!(annotations.idempotent_hint, Some(!mutates), "{}", tool.name);
+        assert_eq!(
+            annotations.idempotent_hint,
+            Some(idempotent),
+            "{}",
+            tool.name
+        );
         assert_eq!(
             annotations.open_world_hint,
             Some(!matches!(

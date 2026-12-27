@@ -61,8 +61,11 @@ fn metrics_bind() -> anyhow::Result<Option<SocketAddr>> {
     std::env::var("SCHWAB_METRICS_BIND")
         .ok()
         .map(|bind| {
-            bind.parse()
-                .with_context(|| format!("SCHWAB_METRICS_BIND={bind:?} is not a valid host:port"))
+            let addr: SocketAddr = bind.parse().with_context(|| {
+                format!("SCHWAB_METRICS_BIND={bind:?} is not a valid host:port")
+            })?;
+            guard_network_bind("metrics", addr, remote_bind_allowed())?;
+            Ok(addr)
         })
         .transpose()
 }
@@ -164,9 +167,13 @@ async fn main() -> anyhow::Result<()> {
     install_prometheus()?;
 
     let switches = Switches::from_env();
-    let (backend, _recovery) = match std::env::var_os(PAPER_CONFIG_ENV) {
-        Some(config) => (paper_backend(PathBuf::from(config)).await?, None),
-        None => live_backend(switches).await?,
+    let (backend, _recovery) = match (
+        std::env::var_os(PAPER_CONFIG_ENV),
+        std::env::var_os(PAPER_STATE_ENV),
+    ) {
+        (Some(config), _) => (paper_backend(PathBuf::from(config)).await?, None),
+        (None, Some(_)) => anyhow::bail!("{PAPER_STATE_ENV} requires {PAPER_CONFIG_ENV}"),
+        (None, None) => live_backend(switches).await?,
     };
     tracing::info!(mode = backend.mode(), "MCP execution backend ready");
     let _health = if let Ok(bind) = std::env::var("SCHWAB_HEALTH_BIND") {
@@ -253,6 +260,7 @@ async fn main() -> anyhow::Result<()> {
     let notifier = rustyschwab_mcp::approvals::Notifier::from_env()
         .with_context(|| format!("Invalid {}", rustyschwab_mcp::approvals::WEBHOOK_ENV))?;
     let liveness = rustyschwab_mcp::dead_man::Liveness::default();
+    let active_attempts = rustyschwab_mcp::journal::ActiveAttempts::new();
     let servers: Vec<_> = policies
         .into_iter()
         .map(|policy| {
@@ -264,6 +272,7 @@ async fn main() -> anyhow::Result<()> {
             )
             .with_approval_notifier(notifier.clone())
             .with_liveness(liveness.clone())
+            .with_active_attempts(active_attempts.clone())
             .with_call_timeout(call_timeout)
         })
         .collect();
@@ -279,6 +288,12 @@ async fn main() -> anyhow::Result<()> {
         // dead-man switch has had its say.
         let watching = server.clone();
         server.run_stdio().await?;
+        backend.trading().begin_drain();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            active_attempts.wait_drained(),
+        )
+        .await;
         tokio::select! {
             () = watching.outlive_client() => {}
             () = rustyschwab_mcp::shutdown_signal() => {}
@@ -304,7 +319,8 @@ async fn main() -> anyhow::Result<()> {
             servers,
             identity,
             std::env::var_os("SCHWAB_MCP_POLICY_FILE").map(std::path::PathBuf::from),
-        );
+        )
+        .with_allowed_hosts(rustyschwab_mcp::network::allowed_hosts_from_env());
         let listener = tokio::net::TcpListener::bind(addr).await?;
         let stop = turbomcp::CancellationToken::new();
         let serving: std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>>>> =
@@ -334,6 +350,15 @@ async fn main() -> anyhow::Result<()> {
                 let grace = std::time::Duration::from_secs(30);
                 if let Ok(result) = tokio::time::timeout(grace, &mut serving).await {
                     result?;
+                }
+                if tokio::time::timeout(grace, active_attempts.wait_drained())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        in_flight = active_attempts.len(),
+                        "timed out waiting for detached write tasks to finish"
+                    );
                 }
             }
         }

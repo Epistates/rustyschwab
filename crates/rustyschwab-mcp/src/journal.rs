@@ -18,15 +18,18 @@
 //! how a working order the model was never told about surfaces here.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration};
+use parking_lot::Mutex;
 use rustyschwab::execution::{OrderJournal, SubmissionOutcome, SubmissionRecord};
 use rustyschwab_types::trading::{Order, OrderRequest, OrdersParams};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
 use turbomcp::prelude::*;
 
 use crate::backend::Backend;
@@ -130,6 +133,84 @@ impl Dispatch {
 pub const STRANDED_AFTER: Duration = Duration::minutes(2);
 
 const STRANDED: &str = "Dispatch interrupted; settled from the venue journal";
+
+/// Local in-flight dispatch `attempt_id`s: skipped by [`settle_stranded`]
+/// and waited on during graceful shutdown.
+#[derive(Clone, Default)]
+pub struct ActiveAttempts {
+    ids: Arc<Mutex<HashSet<String>>>,
+    drained: Arc<Notify>,
+}
+
+impl std::fmt::Debug for ActiveAttempts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveAttempts")
+            .field("count", &self.ids.lock().len())
+            .finish()
+    }
+}
+
+impl ActiveAttempts {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Track `attempt_id` until the returned guard is dropped.
+    pub fn track(&self, attempt_id: impl Into<String>) -> AttemptGuard {
+        let id = attempt_id.into();
+        self.ids.lock().insert(id.clone());
+        AttemptGuard {
+            active: self.clone(),
+            id,
+        }
+    }
+
+    /// Whether `attempt_id` currently has a live local dispatch task.
+    pub fn contains(&self, attempt_id: &str) -> bool {
+        self.ids.lock().contains(attempt_id)
+    }
+
+    /// Number of active local dispatch tasks.
+    pub fn len(&self) -> usize {
+        self.ids.lock().len()
+    }
+
+    /// Whether no local dispatch tasks are in flight.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Wait until all tracked local dispatch tasks have dropped their guards.
+    pub async fn wait_drained(&self) {
+        loop {
+            let notified = self.drained.notified();
+            if self.is_empty() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// RAII guard removing an `attempt_id` from [`ActiveAttempts`] on drop.
+#[derive(Debug)]
+pub struct AttemptGuard {
+    active: ActiveAttempts,
+    id: String,
+}
+
+impl Drop for AttemptGuard {
+    fn drop(&mut self) {
+        let empty = {
+            let mut ids = self.active.ids.lock();
+            ids.remove(&self.id);
+            ids.is_empty()
+        };
+        if empty {
+            self.active.drained.notify_waiters();
+        }
+    }
+}
 
 /// Settle `attempt_id`, a principal audit record its dispatch never
 /// finished (the process died mid-dispatch), from what the venue's own
@@ -430,13 +511,19 @@ pub async fn collect(
         ));
     }
     let mut warnings: Vec<ToolFailure> = Vec::new();
+    // Note: `cancel_order` rows are stored under `"{principal}:cancel:{uuid}"`
+    // so they can run concurrently with a pending submission audit; filtering
+    // `audit.records()` keeps both submissions and cancellations while scoping
+    // strictly to `principal` even if a journal is shared.
+    let cancel_prefix = format!("{principal}:cancel:");
     let records: Vec<SubmissionRecord> = audit
         .records()
         .await
         .map_err(|e| ToolFailure::internal("Audit journal unavailable", e))?
         .into_iter()
         .filter(|record| {
-            record.created_at >= since.timestamp_millis()
+            (record.account == principal || record.account.starts_with(&cancel_prefix))
+                && record.created_at >= since.timestamp_millis()
                 && record.request["arguments"]["account_hash"] == request.account_hash
         })
         .collect();
@@ -742,5 +829,29 @@ mod tests {
         assert_eq!(replaced.value[4], Value::Null);
         assert_eq!(replaced.value[5], "1");
         assert_eq!(replaced.value[6], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn active_attempts_guard_tracks_and_drains() {
+        let active = ActiveAttempts::new();
+        assert!(active.is_empty());
+        let g1 = active.track("attempt-1");
+        let g2 = active.track("attempt-2");
+        assert!(active.contains("attempt-1"));
+        assert!(active.contains("attempt-2"));
+        assert_eq!(active.len(), 2);
+
+        let waiter_active = active.clone();
+        let waiter = tokio::spawn(async move { waiter_active.wait_drained().await });
+        drop(g1);
+        assert!(!active.contains("attempt-1"));
+        assert!(active.contains("attempt-2"));
+        assert!(!waiter.is_finished());
+        drop(g2);
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(active.is_empty());
     }
 }
