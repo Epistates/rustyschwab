@@ -79,6 +79,16 @@ where
     Ok(Option::<String>::deserialize(de)?.map(SecretString::from))
 }
 
+/// Format a `serde_json::Error` without leaking quoted input values.
+pub(crate) fn json_error_summary(e: &serde_json::Error) -> String {
+    format!(
+        "{:?} error at line {} column {}",
+        e.classify(),
+        e.line(),
+        e.column()
+    )
+}
+
 /// The longest access-token lifetime taken from the token endpoint, in
 /// seconds. Schwab's is 1800; the bound only keeps a hostile or broken reply
 /// from overflowing date arithmetic.
@@ -167,7 +177,7 @@ impl TokenSet {
         // Normalize `issued_at` to whole seconds so in-memory equality checks
         // never drift against `ts_seconds`-persisted copies.
         let issued_at = DateTime::from_timestamp(issued_at.timestamp(), 0).unwrap_or(issued_at);
-        let expires_in = expires_in.min(MAX_ACCESS_TOKEN_LIFETIME_SECS);
+        let expires_in = expires_in.clamp(0, MAX_ACCESS_TOKEN_LIFETIME_SECS);
         Self {
             access_token: Some(access_token),
             refresh_token: Some(refresh_token),
@@ -227,7 +237,7 @@ impl TokenSet {
             );
         }
 
-        if buffer_seconds >= self.expires_in - 10 {
+        if buffer_seconds >= self.expires_in.saturating_sub(10) {
             tracing::warn!(
                 "Refresh buffer too large: {}s (token expires in {}s, buffer should be smaller)",
                 buffer_seconds,
@@ -235,7 +245,11 @@ impl TokenSet {
             );
         }
 
-        let refresh_time = self.expires_at - chrono::Duration::seconds(buffer_seconds);
+        if buffer_seconds >= MAX_ACCESS_TOKEN_LIFETIME_SECS {
+            return true;
+        }
+        let clamped = buffer_seconds.max(0);
+        let refresh_time = self.expires_at - chrono::Duration::seconds(clamped);
         Utc::now() >= refresh_time
     }
 
@@ -282,7 +296,7 @@ impl TokenStore for FileTokenStore {
         let json = token_json(tokens).map_err(|e| {
             AuthError::TokenStorage(std::io::Error::other(format!(
                 "Serialization failed: {}",
-                e
+                json_error_summary(&e)
             )))
         })?;
 
@@ -299,7 +313,7 @@ impl TokenStore for FileTokenStore {
         let tokens: TokenSet = serde_json::from_slice(&json).map_err(|e| {
             AuthError::TokenStorage(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("Deserialization failed: {}", e),
+                format!("Deserialization failed: {}", json_error_summary(&e)),
             ))
         })?;
 
@@ -404,13 +418,17 @@ impl TokenStore for EncryptedFileTokenStore {
     fn save(&self, tokens: &TokenSet) -> AuthResult<()> {
         let key = self.load_or_generate_key()?;
 
-        let json = token_json(tokens)
-            .map_err(|e| AuthError::EncryptionFailed(format!("Serialization failed: {}", e)))?;
+        let json = token_json(tokens).map_err(|e| {
+            AuthError::EncryptionFailed(format!("Serialization failed: {}", json_error_summary(&e)))
+        })?;
 
         let encrypted = to_auth_result(EncryptedToken::encrypt(&json, &key))?;
 
         let encrypted_json = serde_json::to_vec(&encrypted).map_err(|e| {
-            AuthError::EncryptionFailed(format!("Failed to serialize encrypted data: {}", e))
+            AuthError::EncryptionFailed(format!(
+                "Failed to serialize encrypted data: {}",
+                json_error_summary(&e)
+            ))
         })?;
 
         to_auth_result(secure_file_write(&self.path, &encrypted_json))?;
@@ -426,14 +444,18 @@ impl TokenStore for EncryptedFileTokenStore {
         let key = self.load_existing_key()?;
 
         let encrypted: EncryptedToken = serde_json::from_slice(&encrypted_json).map_err(|e| {
-            AuthError::DecryptionFailed(format!("Failed to parse encrypted data: {}", e))
+            AuthError::DecryptionFailed(format!(
+                "Failed to parse encrypted data: {}",
+                json_error_summary(&e)
+            ))
         })?;
 
         // Parse straight out of the zeroizing decryption buffer.
         let decrypted = to_auth_result(encrypted.decrypt(&key))?;
 
-        let tokens: TokenSet = serde_json::from_slice(decrypted.expose_secret())
-            .map_err(|e| AuthError::DecryptionFailed(format!("Failed to parse JSON: {}", e)))?;
+        let tokens: TokenSet = serde_json::from_slice(decrypted.expose_secret()).map_err(|e| {
+            AuthError::DecryptionFailed(format!("Failed to parse JSON: {}", json_error_summary(&e)))
+        })?;
 
         tracing::debug!("Decrypted tokens loaded from: {:?}", self.path);
         Ok(tokens)
@@ -501,8 +523,9 @@ impl KeychainTokenStore {
 
 impl TokenStore for KeychainTokenStore {
     fn save(&self, tokens: &TokenSet) -> AuthResult<()> {
-        let json = token_json(tokens)
-            .map_err(|e| AuthError::KeyringError(format!("Serialization failed: {}", e)))?;
+        let json = token_json(tokens).map_err(|e| {
+            AuthError::KeyringError(format!("Serialization failed: {}", json_error_summary(&e)))
+        })?;
         let json = std::str::from_utf8(&json)
             .map_err(|e| AuthError::KeyringError(format!("Serialization failed: {}", e)))?;
 
@@ -512,11 +535,7 @@ impl TokenStore for KeychainTokenStore {
             .set_password(json)
             .map_err(|e| AuthError::KeyringError(format!("Failed to save: {}", e)))?;
 
-        tracing::debug!(
-            "Tokens saved to keychain: service={}, account={}",
-            self.service,
-            self.account
-        );
+        tracing::debug!("Tokens saved to keychain: service={}", self.service);
         Ok(())
     }
 
@@ -531,14 +550,11 @@ impl TokenStore for KeychainTokenStore {
             e => AuthError::KeyringError(format!("Failed to load: {}", e)),
         })?);
 
-        let tokens: TokenSet = serde_json::from_str(&json)
-            .map_err(|e| AuthError::KeyringError(format!("Failed to parse: {}", e)))?;
+        let tokens: TokenSet = serde_json::from_str(&json).map_err(|e| {
+            AuthError::KeyringError(format!("Failed to parse: {}", json_error_summary(&e)))
+        })?;
 
-        tracing::debug!(
-            "Tokens loaded from keychain: service={}, account={}",
-            self.service,
-            self.account
-        );
+        tracing::debug!("Tokens loaded from keychain: service={}", self.service);
         Ok(tokens)
     }
 }
@@ -564,7 +580,9 @@ async fn refresh_lock_within(
     wait: std::time::Duration,
 ) -> AuthResult<std::fs::File> {
     let lock_path = path.with_extension("refresh.lock");
-    let file = open_lock_file(&lock_path)?;
+    let file = tokio::task::spawn_blocking(move || open_lock_file(&lock_path))
+        .await
+        .map_err(|e| AuthError::TokenStorage(std::io::Error::other(e)))??;
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         match file.try_lock() {
@@ -692,6 +710,27 @@ mod tests {
             Utc::now(),
         );
         assert_eq!(ordinary.expires_in, 1800);
+
+        let negative = TokenSet::new(
+            "a".into(),
+            "r".into(),
+            String::new(),
+            "Bearer".into(),
+            -50,
+            String::new(),
+            Utc::now(),
+        );
+        assert_eq!(negative.expires_in, 0);
+        assert!(negative.needs_refresh(i64::MAX));
+        assert!(negative.needs_refresh(i64::MIN));
+    }
+
+    #[test]
+    fn json_error_summary_strips_input_values() {
+        let err = serde_json::from_str::<TokenSet>(r#"{"access_token": "SUPER_SECRET_VALUE"}"#)
+            .unwrap_err();
+        let summary = json_error_summary(&err);
+        assert!(!summary.contains("SUPER_SECRET_VALUE"), "{summary}");
     }
 
     /// A missing token directory is created owner-only.

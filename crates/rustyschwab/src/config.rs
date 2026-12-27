@@ -400,8 +400,12 @@ impl SchwabConfig {
         let path = path.as_ref();
         let contents = crate::security::read_private_file(path)?;
 
-        let config: Self = serde_json::from_slice(&contents)
-            .map_err(|e| Error::Config(format!("Failed to parse config file: {}", e)))?;
+        let config: Self = serde_json::from_slice(&contents).map_err(|e| {
+            Error::Config(format!(
+                "Failed to parse config file: {}",
+                crate::auth::token_store::json_error_summary(&e)
+            ))
+        })?;
 
         // Validate all URLs are from allowed domains (SSRF prevention)
         config.validate_urls()?;
@@ -417,8 +421,12 @@ impl SchwabConfig {
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
         // Sized so it never reallocates, which would leave an unwiped copy.
         let mut json = zeroize::Zeroizing::new(Vec::with_capacity(64 * 1024));
-        serde_json::to_writer_pretty(&mut *json, self)
-            .map_err(|e| Error::Config(format!("Failed to serialize config: {}", e)))?;
+        serde_json::to_writer_pretty(&mut *json, self).map_err(|e| {
+            Error::Config(format!(
+                "Failed to serialize config: {}",
+                crate::auth::token_store::json_error_summary(&e)
+            ))
+        })?;
 
         crate::security::secure_file_write(path.as_ref(), &json)
             .map_err(|e| Error::Config(format!("Failed to write config file: {}", e)))?;

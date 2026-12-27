@@ -782,6 +782,7 @@ fn ratios(
     options: &PerformanceOptions,
     start: Decimal,
     end: Decimal,
+    daily_count: usize,
 ) -> Result<Ratios> {
     let mut result = Ratios {
         annualized_return: None,
@@ -797,18 +798,21 @@ fn ratios(
     let target = options.risk_free_rate / periods;
     let excess: Vec<f64> = returns.iter().map(|r| r - target).collect();
     let deviation = sample_deviation(&excess);
-    result.volatility = Some(deviation * annualize);
+    let vol = deviation * annualize;
+    result.volatility = vol.is_finite().then_some(vol);
     if deviation >= MIN_DEVIATION {
-        result.sharpe = Some(mean(&excess) / deviation * annualize);
+        let sharpe = mean(&excess) / deviation * annualize;
+        result.sharpe = sharpe.is_finite().then_some(sharpe);
     }
     let downside =
         (excess.iter().map(|r| r.min(0.0).powi(2)).sum::<f64>() / excess.len() as f64).sqrt();
     if downside >= MIN_DEVIATION {
-        result.sortino = Some(mean(&excess) / downside * annualize);
+        let sortino = mean(&excess) / downside * annualize;
+        result.sortino = sortino.is_finite().then_some(sortino);
     }
-    if end > Decimal::ZERO {
+    if end > Decimal::ZERO && daily_count > 0 {
         let growth = ratio(end, start)?;
-        let annual = growth.powf(periods / returns.len() as f64) - 1.0;
+        let annual = growth.powf(periods / daily_count as f64) - 1.0;
         result.annualized_return = annual.is_finite().then_some(annual);
     }
     Ok(result)
@@ -908,7 +912,7 @@ pub fn analyze(
     let drawdown = drawdown(start, &curve)?;
     let daily = daily_series(start, &curve)?;
     let returns: Vec<f64> = daily.iter().filter_map(|p| p.daily_return).collect();
-    let ratios = ratios(&returns, options, start, end_equity)?;
+    let ratios = ratios(&returns, options, start, end_equity, daily.len())?;
     let max_drawdown = float(drawdown.fraction)?;
     let calmar = match ratios.annualized_return {
         Some(annual) if max_drawdown > 0.0 => Some(annual / max_drawdown),
@@ -1594,5 +1598,25 @@ mod tests {
         assert!(value["net_return"].is_f64());
         assert!(value["sharpe"].is_null());
         assert_eq!(value["symbols"]["ABC"]["trades"]["wins"], 2);
+    }
+
+    #[test]
+    fn cagr_uses_full_daily_count_when_intermediate_day_is_non_positive() {
+        let curve = vec![
+            point(noon(0), "0"),
+            point(noon(1), "100"),
+            point(noon(2), "200"),
+            point(noon(3), "400"),
+        ];
+        // Daily returns: day0 (from 1000 -> 0) = -1.0, day1 (from 0) = None,
+        // day2 (100 -> 200) = 1.0, day3 (200 -> 400) = 1.0.
+        // 3 valid returns, 4 daily points; CAGR denominator must be 4, not 3.
+        let report = analyze(&[], &curve, &options()).unwrap();
+        let expected = (400.0_f64 / 1000.0).powf(252.0 / 4.0) - 1.0;
+        let actual = report.annualized_return.unwrap();
+        close(actual, expected, 1e-12);
+        assert!(report.volatility.is_none_or(f64::is_finite));
+        assert!(report.sharpe.is_none_or(f64::is_finite));
+        assert!(report.sortino.is_none_or(f64::is_finite));
     }
 }

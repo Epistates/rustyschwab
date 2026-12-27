@@ -17,10 +17,12 @@ pub struct WebSocketTransport {
 
 impl WebSocketTransport {
     pub fn new(url: impl Into<String>) -> Result<Self> {
-        let url = Url::parse(&url.into())
-            .map_err(|e| Error::Config(format!("Invalid WebSocket URL: {}", e)))?;
+        let raw = url.into();
+        crate::config::SchwabConfig::validate_url_domain(&raw, "websocket_url")?;
+        let url =
+            Url::parse(&raw).map_err(|e| Error::Config(format!("Invalid WebSocket URL: {}", e)))?;
 
-        if !url.scheme().starts_with("ws") {
+        if !matches!(url.scheme(), "ws" | "wss") {
             return Err(Error::Config(
                 "WebSocket URL must use ws:// or wss:// scheme".to_string(),
             ));
@@ -107,4 +109,17 @@ fn tls_connector() -> Result<Option<Connector>> {
 #[cfg(feature = "native-tls")]
 fn tls_connector() -> Result<Option<Connector>> {
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn websocket_transport_enforces_exact_scheme_and_domain() {
+        assert!(WebSocketTransport::new("wss://streamer-api.schwab.com/ws").is_ok());
+        assert!(WebSocketTransport::new("ws://127.0.0.1:8080/ws").is_ok());
+        assert!(WebSocketTransport::new("wsx://127.0.0.1:8080/ws").is_err());
+        assert!(WebSocketTransport::new("wss://evil.example.com/ws").is_err());
+    }
 }

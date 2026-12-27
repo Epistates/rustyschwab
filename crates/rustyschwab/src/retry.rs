@@ -168,7 +168,9 @@ impl RetryPolicy {
                         delay
                     };
 
-                    if deadline.is_some_and(|d| tokio::time::Instant::now() + delay >= d) {
+                    if deadline.is_some_and(|d| {
+                        d.saturating_duration_since(tokio::time::Instant::now()) <= delay
+                    }) {
                         debug!("Retry would outlast the caller's deadline; giving up");
                         return Err(error);
                     }
@@ -380,5 +382,27 @@ mod tests {
 
         assert!(matches!(result, Err(Error::RateLimit { retry_after: 60 })));
         assert!(last_failure.lock().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_huge_retry_after_does_not_overflow_deadline() {
+        let policy = RetryPolicy::new(&RetryConfig::default());
+        let last_failure = parking_lot::Mutex::new(None);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+
+        let result: Result<i32> = policy
+            .execute_until_recording(Some(deadline), &last_failure, || async {
+                Err(Error::RateLimit {
+                    retry_after: u64::MAX,
+                })
+            })
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(Error::RateLimit {
+                retry_after: u64::MAX
+            })
+        ));
     }
 }

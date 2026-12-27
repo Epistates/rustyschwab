@@ -106,7 +106,7 @@ fn signals(get: &dyn Fn(&str) -> Option<String>) -> Result<Signals, OtelError> {
         }
         for variable in [own, PROTOCOL] {
             if let Some(value) = get(variable).filter(|v| !v.trim().is_empty())
-                && value.trim() != "http/protobuf"
+                && !value.trim().eq_ignore_ascii_case("http/protobuf")
             {
                 return Err(OtelError::UnsupportedProtocol { variable, value });
             }
@@ -466,6 +466,8 @@ mod tests {
         assert!(signals(&metrics_only).is_ok());
         let ok = env(&[(ENDPOINT, "http://c"), (PROTOCOL, "http/protobuf")]);
         assert!(signals(&ok).is_ok());
+        let ok_upper = env(&[(ENDPOINT, "http://c"), (PROTOCOL, "HTTP/PROTOBUF")]);
+        assert!(signals(&ok_upper).is_ok());
     }
 
     #[test]

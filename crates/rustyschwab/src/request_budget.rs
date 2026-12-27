@@ -112,14 +112,12 @@ impl RequestBudget {
     pub async fn admit(&self, coordinator: &dyn Coordinator, priority: Priority) -> Result<()> {
         let (rps, burst) = self.configuration;
         loop {
-            self.wait_for_window(priority).await;
-            let Some(at) = self.try_record(priority) else {
-                continue;
-            };
+            let at = self.reserve_window(priority).await;
             let reservation = Reservation {
                 budget: self,
                 at: Some(at),
             };
+            self.limiter.until_ready().await;
             let wait = coordinator.quota(&self.key, rps, burst).await?;
             if wait.is_zero() {
                 reservation.keep();
@@ -139,7 +137,10 @@ impl RequestBudget {
             remaining: self.per_minute.saturating_sub(recent.len()),
         }
     }
-    async fn wait_for_window(&self, priority: Priority) {
+    /// Wait for the rolling-minute window and atomically reserve a slot
+    /// before consuming a governor token, so contending callers never burn
+    /// governor tokens only to lose a slot race.
+    async fn reserve_window(&self, priority: Priority) -> Instant {
         let ceiling = priority.ceiling(self.per_minute);
         loop {
             let wake = {
@@ -147,33 +148,15 @@ impl RequestBudget {
                 let mut recent = self.recent.lock();
                 prune(&mut recent, now);
                 if recent.len() < ceiling {
-                    None
-                } else {
-                    // The admission whose expiry brings the count under
-                    // this priority's ceiling.
-                    Some(recent[recent.len() - ceiling] + Duration::from_secs(60))
+                    recent.push_back(now);
+                    return now;
                 }
+                // The admission whose expiry brings the count under
+                // this priority's ceiling.
+                recent[recent.len() - ceiling] + Duration::from_secs(60)
             };
-            match wake {
-                Some(wake) => tokio::time::sleep_until(wake).await,
-                None => {
-                    self.limiter.until_ready().await;
-                    return;
-                }
-            }
+            tokio::time::sleep_until(wake).await;
         }
-    }
-    /// Record an admission now if this priority's ceiling allows one, and
-    /// return when it was recorded.
-    fn try_record(&self, priority: Priority) -> Option<Instant> {
-        let ceiling = priority.ceiling(self.per_minute);
-        let now = Instant::now();
-        let mut recent = self.recent.lock();
-        prune(&mut recent, now);
-        (recent.len() < ceiling).then(|| {
-            recent.push_back(now);
-            now
-        })
     }
     /// Give back an admission recorded at `at` that was not used.
     fn unrecord(&self, at: Instant) {
@@ -184,12 +167,13 @@ impl RequestBudget {
     }
     #[cfg(test)]
     async fn acquire(&self, priority: Priority) {
-        loop {
-            self.wait_for_window(priority).await;
-            if self.try_record(priority).is_some() {
-                return;
-            }
-        }
+        let at = self.reserve_window(priority).await;
+        let reservation = Reservation {
+            budget: self,
+            at: Some(at),
+        };
+        self.limiter.until_ready().await;
+        reservation.keep();
     }
 }
 

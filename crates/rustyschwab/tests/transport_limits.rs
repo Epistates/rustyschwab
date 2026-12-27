@@ -58,3 +58,48 @@ async fn retry_after_is_clamped() {
         other => panic!("expected Error::RateLimit, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn quotes_reject_commas_and_single_quote_refuses_ambiguous_multi_entry() {
+    let server = MockServer::start().await;
+    let (client, _dir, _) = mock_client(&server, false);
+    assert!(matches!(
+        client.get_quotes(&["AAPL,MSFT"]).await,
+        Err(Error::InvalidParameter(_))
+    ));
+
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "MSFT": {"symbol": "MSFT"},
+            "GOOG": {"symbol": "GOOG"}
+        })))
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        client.get_quote("AAPL").await,
+        Err(Error::Api { code, .. }) if code == "NOT_FOUND"
+    ));
+}
+
+#[tokio::test]
+async fn deadline_expired_during_429_wait_does_not_open_circuit_breaker() {
+    let server = MockServer::start().await;
+    let (client, _dir, _) = mock_client_with(&server, false, |config| {
+        config.client.timeout = std::time::Duration::from_millis(250);
+        config.client.retry.max_retries = 3;
+        config.client.circuit_breaker.failure_threshold = 1;
+    });
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "10"))
+        .mount(&server)
+        .await;
+    let err = client.get_quotes(&["AAPL"]).await.unwrap_err();
+    assert!(matches!(
+        err,
+        Error::RateLimit { .. } | Error::Timeout { .. }
+    ));
+    assert_eq!(
+        client.circuit_state(),
+        rustyschwab::circuit_breaker::CircuitState::Closed
+    );
+}

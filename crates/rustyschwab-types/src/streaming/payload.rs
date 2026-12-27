@@ -81,8 +81,15 @@ pub(super) fn csv(numbers: impl Iterator<Item = u32>) -> String {
 
 /// The table entry for wire key `key`, if it is a field number the table
 /// lists. Tables are in field order and mostly contiguous from 0, so the
-/// index is tried before a scan.
+/// index is tried before a scan. Rejects leading zeros (e.g. `"01"`), signs,
+/// and non-ASCII digits.
 fn lookup<'t>(key: &str, table: &'t [Field]) -> Option<&'t Field> {
+    if key.is_empty()
+        || !key.bytes().all(|b| b.is_ascii_digit())
+        || (key.len() > 1 && key.starts_with('0'))
+    {
+        return None;
+    }
     let number = key.parse::<u32>().ok()?;
     table
         .get(number as usize)
@@ -202,10 +209,7 @@ macro_rules! field_table {
 
             /// The name field `number` decodes to.
             pub fn name(number: u32) -> Option<&'static str> {
-                Self::FIELDS
-                    .iter()
-                    .find(|field| field.number == number)
-                    .map(|field| field.name)
+                lookup(&number.to_string(), Self::FIELDS).map(|field| field.name)
             }
 
             /// Every field number, comma-separated, for a subscription request.
@@ -571,7 +575,7 @@ field_table! {
 /// One market maker's quote inside a [`BookLevel`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 #[non_exhaustive]
 pub struct BookMarketMaker {
     pub market_maker_id: String,
@@ -592,13 +596,12 @@ impl BookMarketMaker {
 /// One price level of a [`Book`] side.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 #[non_exhaustive]
 pub struct BookLevel {
     pub price: f64,
     pub aggregate_size: i64,
     pub market_maker_count: i64,
-    #[serde(default)]
     pub market_makers: Vec<BookMarketMaker>,
 }
 
@@ -1055,5 +1058,37 @@ mod tests {
         assert_eq!(StreamService::Admin.default_fields(), "");
         assert_eq!(LevelOneEquityFields::name(0), Some("key"));
         assert_eq!(LevelOneEquityFields::name(52), None);
+    }
+
+    #[test]
+    fn lookup_rejects_leading_zero_and_book_fields_default() {
+        assert!(lookup("01", LevelOneEquityFields::FIELDS).is_none());
+        assert!(lookup("00", LevelOneEquityFields::FIELDS).is_none());
+        assert_eq!(
+            lookup("0", LevelOneEquityFields::FIELDS).map(|f| f.name),
+            Some("key")
+        );
+        assert_eq!(
+            lookup("1", LevelOneEquityFields::FIELDS).map(|f| f.name),
+            Some("bidPrice")
+        );
+        assert_eq!(LevelOneEquityFields::name(1), Some("bidPrice"));
+
+        let level: BookLevel = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(level.price, 0.0);
+        assert!(level.market_makers.is_empty());
+        let mm: BookMarketMaker = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(mm.market_maker_id, "");
+        assert_eq!(mm.size, 0);
+
+        let resp: super::super::StreamMessage = serde_json::from_value(json!({
+            "response": [{"requestid": null, "content": {"code": 0}}]
+        }))
+        .unwrap();
+        match resp {
+            super::super::StreamMessage::Response(r) => assert_eq!(r.response[0].requestid, ""),
+            other => panic!("expected response, got {other:?}"),
+        }
+        assert!(serde_json::from_value::<super::super::StreamMessage>(json!({})).is_err());
     }
 }

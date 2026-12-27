@@ -181,9 +181,12 @@ impl SchwabPaperFeed {
         match self.poll().await {
             Ok(()) => Ok(()),
             Err(error) => {
-                self.publish(PaperEventKind::Disconnect)
-                    .await
-                    .map_err(stopped)?;
+                if let Err(disconnect_err) = self.publish(PaperEventKind::Disconnect).await {
+                    tracing::error!(
+                        error = %disconnect_err,
+                        "paper feed: failed to publish disconnect after feed error"
+                    );
+                }
                 Err(stopped(error))
             }
         }
@@ -260,13 +263,10 @@ impl SchwabPaperFeed {
             }
             match self.publish(event).await {
                 Ok(_) => {}
-                // The venue's own state failing is the feed failing.
-                Err(error @ (Error::Storage(_) | Error::StateBusy(_) | Error::Io(_))) => {
-                    return Err(error);
-                }
-                Err(error) => {
+                Err(error @ Error::InvalidParameter(_)) => {
                     tracing::warn!(%symbol, %error, "paper feed: the venue refused a quote; skipped");
                 }
+                Err(error) => return Err(error),
             }
         }
         Ok(())

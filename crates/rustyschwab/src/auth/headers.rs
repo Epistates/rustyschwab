@@ -44,9 +44,8 @@ pub fn create_bearer_header(access_token: &str) -> String {
 /// assert_eq!(header, "Basic bXlfYXBwX2tleTpteV9zZWNyZXQ=");
 /// ```
 pub fn create_basic_header(app_key: &str, app_secret: &str) -> String {
-    let auth_string = format!("{}:{}", app_key, app_secret);
-    let auth_bytes = auth_string.as_bytes();
-    format!("Basic {}", BASE64.encode(auth_bytes))
+    let auth_string = zeroize::Zeroizing::new(format!("{}:{}", app_key, app_secret));
+    format!("Basic {}", BASE64.encode(auth_string.as_bytes()))
 }
 
 #[cfg(test)]

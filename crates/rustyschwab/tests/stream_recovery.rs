@@ -549,7 +549,7 @@ async fn replay_delivers_its_snapshots_and_drops_a_refused_service() {
         let chart = request(&mut ws).await;
         assert_eq!(chart["requests"][0]["service"], "CHART_EQUITY");
         ws.send(Message::Text(
-            json!({"response":[ack(&chart,24)]}).to_string().into(),
+            json!({"response":[ack(&chart,21)]}).to_string().into(),
         ))
         .await
         .unwrap();
@@ -593,7 +593,7 @@ async fn replay_delivers_its_snapshots_and_drops_a_refused_service() {
                     refusal |= response
                         .response
                         .iter()
-                        .any(|r| r.service == "CHART_EQUITY" && r.content.code == 24)
+                        .any(|r| r.service == "CHART_EQUITY" && r.content.code == 21)
                 }
                 _ => {}
             }
@@ -607,6 +607,58 @@ async fn replay_delivers_its_snapshots_and_drops_a_refused_service() {
             .contains_key("CHART_EQUITY")
     );
     assert!(client.status().ready);
+    client.disconnect().await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn replay_keeps_service_on_transient_error_24() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, _dir) = client(format!("ws://{}", listener.local_addr().unwrap()), 64);
+    let server = tokio::spawn(async move {
+        let mut ws = login(&listener).await;
+        let req = request(&mut ws).await;
+        ws.send(Message::Text(
+            json!({"response":[ack(&req,0)]}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        drop(ws);
+        let mut ws = login(&listener).await;
+        let chart = request(&mut ws).await;
+        assert_eq!(chart["requests"][0]["service"], "CHART_EQUITY");
+        ws.send(Message::Text(
+            json!({"response":[ack(&chart,24)]}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.next().await;
+    });
+    client.connect().await.unwrap();
+    let mut rx = client.get_receiver().unwrap();
+    client
+        .subscribe(StreamService::ChartEquity, vec!["AAPL".into()])
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let StreamMessage::Response(response) = rx.recv().await.unwrap()
+                && response
+                    .response
+                    .iter()
+                    .any(|r| r.service == "CHART_EQUITY" && r.content.code == 24)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        client
+            .confirmed_subscriptions()
+            .contains_key("CHART_EQUITY")
+    );
     client.disconnect().await;
     server.await.unwrap();
 }

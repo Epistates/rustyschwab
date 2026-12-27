@@ -63,7 +63,10 @@ pub enum OrderSpec {
     /// Fill at `price` or better.
     Limit {
         leg: LegSpec,
-        #[serde(deserialize_with = "crate::common::exact_decimal::deserialize")]
+        #[serde(
+            deserialize_with = "crate::common::exact_decimal::deserialize",
+            serialize_with = "crate::common::exact_decimal::serialize_string"
+        )]
         #[cfg_attr(feature = "schemars", schemars(with = "crate::common::DecimalString"))]
         price: Decimal,
         #[serde(default)]
@@ -78,7 +81,10 @@ pub enum OrderSpec {
     /// Fill in the closing auction at `price` or better.
     LimitOnClose {
         leg: LegSpec,
-        #[serde(deserialize_with = "crate::common::exact_decimal::deserialize")]
+        #[serde(
+            deserialize_with = "crate::common::exact_decimal::deserialize",
+            serialize_with = "crate::common::exact_decimal::serialize_string"
+        )]
         #[cfg_attr(feature = "schemars", schemars(with = "crate::common::DecimalString"))]
         price: Decimal,
         #[serde(default)]
@@ -87,7 +93,10 @@ pub enum OrderSpec {
     /// Become a market order once `stop_price` trades.
     Stop {
         leg: LegSpec,
-        #[serde(deserialize_with = "crate::common::exact_decimal::deserialize")]
+        #[serde(
+            deserialize_with = "crate::common::exact_decimal::deserialize",
+            serialize_with = "crate::common::exact_decimal::serialize_string"
+        )]
         #[cfg_attr(feature = "schemars", schemars(with = "crate::common::DecimalString"))]
         stop_price: Decimal,
         #[serde(default)]
@@ -96,10 +105,16 @@ pub enum OrderSpec {
     /// Become a limit order at `price` once `stop_price` trades.
     StopLimit {
         leg: LegSpec,
-        #[serde(deserialize_with = "crate::common::exact_decimal::deserialize")]
+        #[serde(
+            deserialize_with = "crate::common::exact_decimal::deserialize",
+            serialize_with = "crate::common::exact_decimal::serialize_string"
+        )]
         #[cfg_attr(feature = "schemars", schemars(with = "crate::common::DecimalString"))]
         stop_price: Decimal,
-        #[serde(deserialize_with = "crate::common::exact_decimal::deserialize")]
+        #[serde(
+            deserialize_with = "crate::common::exact_decimal::deserialize",
+            serialize_with = "crate::common::exact_decimal::serialize_string"
+        )]
         #[cfg_attr(feature = "schemars", schemars(with = "crate::common::DecimalString"))]
         price: Decimal,
         #[serde(default)]
@@ -110,7 +125,10 @@ pub enum OrderSpec {
         leg: LegSpec,
         basis: PriceLinkBasis,
         link: PriceLinkType,
-        #[serde(deserialize_with = "crate::common::exact_decimal::deserialize")]
+        #[serde(
+            deserialize_with = "crate::common::exact_decimal::deserialize",
+            serialize_with = "crate::common::exact_decimal::serialize_string"
+        )]
         #[cfg_attr(feature = "schemars", schemars(with = "crate::common::DecimalString"))]
         offset: Decimal,
         #[serde(default)]
@@ -119,7 +137,10 @@ pub enum OrderSpec {
     /// Multi-leg order paying at most `price` net.
     NetDebit {
         legs: Vec<LegSpec>,
-        #[serde(deserialize_with = "crate::common::exact_decimal::deserialize")]
+        #[serde(
+            deserialize_with = "crate::common::exact_decimal::deserialize",
+            serialize_with = "crate::common::exact_decimal::serialize_string"
+        )]
         #[cfg_attr(feature = "schemars", schemars(with = "crate::common::DecimalString"))]
         price: Decimal,
         #[serde(default)]
@@ -128,7 +149,10 @@ pub enum OrderSpec {
     /// Multi-leg order collecting at least `price` net.
     NetCredit {
         legs: Vec<LegSpec>,
-        #[serde(deserialize_with = "crate::common::exact_decimal::deserialize")]
+        #[serde(
+            deserialize_with = "crate::common::exact_decimal::deserialize",
+            serialize_with = "crate::common::exact_decimal::serialize_string"
+        )]
         #[cfg_attr(feature = "schemars", schemars(with = "crate::common::DecimalString"))]
         price: Decimal,
         #[serde(default)]
@@ -154,10 +178,16 @@ pub enum OrderSpec {
     /// pair that close the entry leg; see [`OrderRequest::bracket`].
     Bracket {
         entry: Box<OrderSpec>,
-        #[serde(deserialize_with = "crate::common::exact_decimal::deserialize")]
+        #[serde(
+            deserialize_with = "crate::common::exact_decimal::deserialize",
+            serialize_with = "crate::common::exact_decimal::serialize_string"
+        )]
         #[cfg_attr(feature = "schemars", schemars(with = "crate::common::DecimalString"))]
         take_profit: Decimal,
-        #[serde(deserialize_with = "crate::common::exact_decimal::deserialize")]
+        #[serde(
+            deserialize_with = "crate::common::exact_decimal::deserialize",
+            serialize_with = "crate::common::exact_decimal::serialize_string"
+        )]
         #[cfg_attr(feature = "schemars", schemars(with = "crate::common::DecimalString"))]
         stop_loss: Decimal,
     },
@@ -171,7 +201,10 @@ pub enum OrderSpec {
 pub struct LegSpec {
     pub instruction: OrderInstruction,
     /// Shares, or contracts for options.
-    #[serde(deserialize_with = "crate::common::exact_decimal::deserialize")]
+    #[serde(
+        deserialize_with = "crate::common::exact_decimal::deserialize",
+        serialize_with = "crate::common::exact_decimal::serialize_string"
+    )]
     #[cfg_attr(feature = "schemars", schemars(with = "crate::common::DecimalString"))]
     pub quantity: Decimal,
     pub instrument: InstrumentSpec,
@@ -207,7 +240,8 @@ pub enum InstrumentSpec {
         right: Option<PutCall>,
         #[serde(
             default,
-            deserialize_with = "crate::common::exact_decimal::option::deserialize"
+            deserialize_with = "crate::common::exact_decimal::option::deserialize",
+            serialize_with = "crate::common::exact_decimal::option::serialize_string"
         )]
         #[cfg_attr(
             feature = "schemars",
@@ -239,7 +273,8 @@ pub struct OrderSettings {
     pub cancel_time: Option<DateTime<Utc>>,
     #[serde(
         default,
-        deserialize_with = "crate::common::exact_decimal::option::deserialize"
+        deserialize_with = "crate::common::exact_decimal::option::deserialize",
+        serialize_with = "crate::common::exact_decimal::option::serialize_string"
     )]
     #[cfg_attr(
         feature = "schemars",
@@ -626,6 +661,10 @@ mod tests {
         let json = serde_json::to_value(&spec).unwrap();
         assert_eq!(json["kind"], "bracket");
         assert_eq!(json["entry"]["kind"], "limit");
+        assert_eq!(json["entry"]["price"], "150.25");
+        assert_eq!(json["entry"]["leg"]["quantity"], "10");
+        assert_eq!(json["take_profit"], "160");
+        assert_eq!(json["stop_loss"], "145");
         assert_eq!(json["entry"]["settings"]["duration"], "GOOD_TILL_CANCEL");
         assert_eq!(serde_json::from_value::<OrderSpec>(json).unwrap(), spec);
     }
