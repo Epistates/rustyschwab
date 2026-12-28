@@ -62,6 +62,7 @@ from nautilus_trader.model.identifiers import (
 from nautilus_trader.model.objects import Money
 from nautilus_trader.model.orders import Order
 
+from rustyschwab._time import datetime_to_ns
 from rustyschwab.errors import (
     BrokerError,
     RateLimited,
@@ -99,6 +100,7 @@ from .reports import (
 #: Individual reads per poll for working orders the list did not return.
 _STRAY_READS = 20
 _QUOTE_TOPIC = f"data.quotes.{SCHWAB}.*"
+_MAX_PENDING_QUOTES = 4096
 
 
 @dataclass
@@ -183,7 +185,8 @@ class SchwabExecutionClient(LiveExecutionClient):
         self._closing = False
         self._monitor: asyncio.Task[None] | None = None
         self._feeder: asyncio.Task[None] | None = None
-        self._quotes: asyncio.Queue[QuoteTick] = asyncio.Queue()
+        self._latest_quotes: dict[InstrumentId, QuoteTick] = {}
+        self._quotes_ready = asyncio.Event()
         self._orphans: set[str] = set()
         if backend.account_hash is not None:
             self._set_account_id(AccountId(f"{self.id.value}-{backend.account_hash}"))
@@ -224,6 +227,8 @@ class SchwabExecutionClient(LiveExecutionClient):
             *(t for t in (self._monitor, self._feeder) if t is not None), return_exceptions=True
         )
         self._monitor = self._feeder = None
+        self._latest_quotes.clear()
+        self._quotes_ready.clear()
         await self._backend.close()
 
     def _spawn(self, coro: Coroutine[Any, Any, None], name: str) -> asyncio.Task[None]:
@@ -412,13 +417,24 @@ class SchwabExecutionClient(LiveExecutionClient):
             )
             return
         try:
+            quantity_override: int | None = None
+            if command.quantity is not None:
+                qty = command.quantity.as_decimal()
+                if qty != qty.to_integral_value():
+                    raise UnsupportedOrder(f"fractional quantity {qty} is not supported")
+                quantity_override = int(qty)
             spec = spec_from_order(order, instrument).modified(
-                quantity=int(command.quantity.as_decimal()) if command.quantity else None,
+                quantity=quantity_override,
                 price=command.price.as_decimal() if command.price else None,
                 trigger_price=command.trigger_price.as_decimal() if command.trigger_price else None,
             )
             current = await self._backend.order(venue_order_id.value)
-            instruction = str(current["orderLegCollection"][0]["instruction"])
+            legs = current["orderLegCollection"]
+            if len(legs) != 1:
+                raise UnsupportedOrder(
+                    f"expected a single-leg order to replace, got {len(legs)} legs"
+                )
+            instruction = str(legs[0]["instruction"])
             ledger = self._ledger.get(order.client_order_id)
             revision = max(
                 split_tag(str(current.get("tag") or ""))[1], ledger.revision if ledger else 0
@@ -540,14 +556,23 @@ class SchwabExecutionClient(LiveExecutionClient):
     # -- finding what happened ---------------------------------------------------
 
     def _on_quote(self, tick: QuoteTick) -> None:
-        self._quotes.put_nowait(tick)
+        instrument_id = tick.instrument_id
+        if instrument_id not in self._latest_quotes and len(self._latest_quotes) >= _MAX_PENDING_QUOTES:
+            oldest = next(iter(self._latest_quotes))
+            self._latest_quotes.pop(oldest, None)
+        self._latest_quotes[instrument_id] = tick
+        self._quotes_ready.set()
 
     async def _feed_paper(self) -> None:
-        """Give the paper venue each quote the node publishes, in order."""
+        """Give the paper venue the latest quote per instrument."""
         backend = self._backend
         assert isinstance(backend, PaperBackend)  # noqa: S101 (set up in _connect)
         while True:
-            tick = await self._quotes.get()
+            while not self._latest_quotes:
+                self._quotes_ready.clear()
+                await self._quotes_ready.wait()
+            instrument_id = next(iter(self._latest_quotes))
+            tick = self._latest_quotes.pop(instrument_id)
             if await backend.venue.ingest(tick):
                 self._wake.set()
 
@@ -665,16 +690,6 @@ class SchwabExecutionClient(LiveExecutionClient):
             if view_rev <= confirmed_rev:
                 return False  # the superseded original
             self._emit_replaced(order, view, ts)
-            if ledger is not None and view_rev == ledger.revision and ledger.venue_order_id is None:
-                self._ledger.record(
-                    order.client_order_id,
-                    LedgerEntry(
-                        tag=ledger.tag,
-                        revision=ledger.revision,
-                        attempt_id=ledger.attempt_id,
-                        venue_order_id=view.order_id,
-                    ),
-                )
             progress.venue_order_id = view.order_id
             changed = True
         if not progress.accepted:
@@ -775,10 +790,21 @@ class SchwabExecutionClient(LiveExecutionClient):
             ts_event=ts,
             venue_order_id_modified=True,
         )
+        ledger = self._ledger.get(order.client_order_id)
         revision = split_tag(view.tag or "")[1]
+        attempt_id = (
+            ledger.attempt_id
+            if ledger is not None and revision == ledger.revision
+            else None
+        )
         self._ledger.record(
             order.client_order_id,
-            LedgerEntry(tag=view.tag or "", revision=revision, venue_order_id=view.order_id),
+            LedgerEntry(
+                tag=view.tag or "",
+                revision=revision,
+                attempt_id=attempt_id,
+                venue_order_id=view.order_id,
+            ),
         )
 
     def _emit_fill(self, order: Order, view: SchwabOrder, fill: SchwabFill, ts: int) -> None:
@@ -884,8 +910,8 @@ class SchwabExecutionClient(LiveExecutionClient):
             self._log_report_error(error, "FillReports")
             return []
         ts = self._ts()
-        start_ns = int(command.start.timestamp() * 1e9) if command.start else 0
-        end_ns = int(command.end.timestamp() * 1e9) if command.end else None
+        start_ns = datetime_to_ns(command.start) if command.start else 0
+        end_ns = datetime_to_ns(command.end) if command.end else None
         reports: list[FillReport] = []
         for view in views:
             if command.instrument_id is not None and view.instrument_id != command.instrument_id:

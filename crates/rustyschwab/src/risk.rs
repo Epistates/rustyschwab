@@ -231,14 +231,20 @@ pub struct PortfolioRisk {
     database: StateDatabase,
     accounts: HashMap<String, PortfolioLimits>,
 }
+/// Parse a decimal from a JSON string or number, including scientific-notation
+/// values such as `1e-5` or `1.5E+3`.
+pub(crate) fn parse_decimal(value: Option<&serde_json::Value>) -> Option<Decimal> {
+    let text = value.and_then(|v| {
+        v.as_str()
+            .map(str::to_owned)
+            .or_else(|| v.is_number().then(|| v.to_string()))
+    })?;
+    text.parse::<Decimal>()
+        .ok()
+        .or_else(|| Decimal::from_scientific(&text).ok())
+}
 fn decimal(value: Option<&serde_json::Value>) -> Option<Decimal> {
-    value
-        .and_then(|v| {
-            v.as_str()
-                .map(str::to_owned)
-                .or_else(|| v.is_number().then(|| v.to_string()))
-        })
-        .and_then(|v| v.parse().ok())
+    parse_decimal(value)
 }
 /// The `currentBalances` fields that value what an account holds, in a cash
 /// or a margin account.
@@ -398,7 +404,7 @@ impl PortfolioRisk {
     async fn instrument_type(&self, symbol: &str, market: &SchwabClient) -> Result<InstrumentType> {
         // The cache's one reading of the clock: it judges what is kept and
         // dates what is read.
-        let now = self.database.clock().now().timestamp_millis();
+        let now = self.database.clock().now().as_millisecond();
         let key = symbol.to_owned();
         let kept = self
             .database
@@ -491,7 +497,7 @@ impl PortfolioRisk {
                 };
                 let (at, valid, body) =
                     state.ok_or_else(|| stale("Account requires reconciliation before trading"))?;
-                let now = clock.now().timestamp_millis();
+                let now = clock.now().as_millisecond();
                 let revalidate = matches!(check, Check::Revalidate { .. });
                 let dry_run = matches!(check, Check::DryRun { .. });
                 if revalidate {
@@ -1231,5 +1237,22 @@ mod tests {
         assert_eq!(kept(at + 3_600_000).await, common);
         assert_eq!(kept(at + 3_600_001).await, None);
         assert_eq!(kept(at - 1).await, None);
+    }
+
+    #[test]
+    fn parse_decimal_handles_scientific_notation() {
+        assert_eq!(
+            parse_decimal(Some(&serde_json::json!(1e-5))),
+            Some(Decimal::new(1, 5))
+        );
+        assert_eq!(
+            parse_decimal(Some(&serde_json::json!("1e-5"))),
+            Some(Decimal::new(1, 5))
+        );
+        assert_eq!(
+            parse_decimal(Some(&serde_json::json!("1.5E+3"))),
+            Some(Decimal::from(1500))
+        );
+        assert_eq!(parse_decimal(Some(&serde_json::json!("1e1000"))), None);
     }
 }

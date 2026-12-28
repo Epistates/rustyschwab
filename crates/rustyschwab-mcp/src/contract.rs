@@ -334,14 +334,14 @@ impl From<rustyschwab_types::ValidationError> for ToolFailure {
 
 impl From<McpError> for ToolFailure {
     fn from(e: McpError) -> Self {
-        match e {
-            McpError::InvalidParams(message) => Self::invalid_arguments(message),
-            McpError::PermissionDenied(message) | McpError::Authentication(message) => {
-                Self::not_permitted(message)
+        match e.kind() {
+            McpErrorKind::InvalidParams => Self::invalid_arguments(e.message()),
+            McpErrorKind::PermissionDenied | McpErrorKind::Authentication => {
+                Self::not_permitted(e.message())
             }
-            McpError::Timeout(message) => Self::new(FailureCode::Timeout, message),
-            McpError::Transport(message) => Self::new(FailureCode::Unavailable, message),
-            e => Self::internal("MCP operation failed", e),
+            McpErrorKind::Timeout => Self::new(FailureCode::Timeout, e.message()),
+            McpErrorKind::Transport => Self::new(FailureCode::Unavailable, e.message()),
+            _ => Self::internal("MCP operation failed", e),
         }
     }
 }
@@ -358,18 +358,19 @@ fn truncate(text: &str, max: usize) -> String {
 }
 
 /// Wrap a Schwab or stream-cache response with its provenance, redacted.
-pub fn envelope<T: Serialize>(source: Source, value: T) -> Value {
-    let mut data = serde_json::to_value(value).unwrap_or(Value::Null);
+pub fn envelope<T: Serialize>(source: Source, value: T) -> Result<Value, ToolFailure> {
+    let mut data = serde_json::to_value(value)
+        .map_err(|e| ToolFailure::internal("Response serialization failed", e))?;
     redact::apply(&mut data);
-    json!({
-        "asOf": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    Ok(json!({
+        "asOf": rustyschwab_types::common::schwab_timestamp(jiff::Timestamp::now()),
         "source": source,
         "data": data,
-    })
+    }))
 }
 
 /// A Schwab REST response with its provenance, redacted.
-pub fn rest<T: Serialize>(value: T) -> Value {
+pub fn rest<T: Serialize>(value: T) -> Result<Value, ToolFailure> {
     envelope(Source::SchwabRest, value)
 }
 
@@ -604,11 +605,24 @@ mod tests {
         let value = envelope(
             Source::SchwabRest,
             json!({"accountNumber": "123456789", "streamerSocketUrl": "wss://x"}),
-        );
+        )
+        .unwrap();
         assert_eq!(value["source"], "schwab_rest");
         assert!(value["asOf"].as_str().unwrap().ends_with('Z'));
         assert_eq!(value["data"]["accountNumber"], "***6789");
         assert!(value["data"].get("streamerSocketUrl").is_none());
+    }
+
+    #[test]
+    fn envelope_returns_internal_error_when_serialization_fails() {
+        struct Unserializable;
+        impl Serialize for Unserializable {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("boom"))
+            }
+        }
+        let failure = envelope(Source::SchwabRest, Unserializable).unwrap_err();
+        assert_eq!(failure.code, FailureCode::Internal);
     }
 
     #[tokio::test]

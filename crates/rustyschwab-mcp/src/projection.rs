@@ -114,12 +114,16 @@ pub fn page<K: Ord + Display + FromStr>(
         .into_iter()
         .skip_while(|row| after.as_ref().is_some_and(|after| row.key <= *after))
         .peekable();
+    let overhead = serde_json::to_string(&header).map_or(0, |s| s.len())
+        + serde_json::to_string(&columns).map_or(0, |s| s.len())
+        + 256;
+    let row_budget = budget.saturating_sub(overhead);
     let mut taken = Vec::new();
     let mut used = 0;
     let mut last_key = None;
     while let Some(row) = remaining.peek() {
         let size = row.value.to_string().len() + 1;
-        if taken.len() >= limit || (!taken.is_empty() && used + size > budget) {
+        if taken.len() >= limit || (!taken.is_empty() && used + size > row_budget) {
             break;
         }
         let row = remaining.next().expect("peeked");
@@ -255,12 +259,15 @@ impl ContractKey {
 
 impl Display for ContractKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sign = if self.strike_milli < 0 { "-" } else { "" };
+        let abs = self.strike_milli.unsigned_abs();
         write!(
             f,
-            "{}|{}.{:03}|{}|{}",
+            "{}|{}{}.{:03}|{}|{}",
             self.expiration,
-            self.strike_milli / 1000,
-            self.strike_milli % 1000,
+            sign,
+            abs / 1000,
+            abs % 1000,
             if self.put_call == 0 { 'C' } else { 'P' },
             self.symbol
         )
@@ -272,7 +279,15 @@ impl FromStr for ContractKey {
     fn from_str(text: &str) -> Result<Self, ()> {
         let mut parts = text.splitn(4, '|');
         let expiration = parts.next().filter(|e| !e.is_empty()).ok_or(())?;
-        let strike: f64 = parts.next().and_then(|s| s.parse().ok()).ok_or(())?;
+        let strike: f64 = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .filter(|s: &f64| s.is_finite())
+            .ok_or(())?;
+        let scaled = (strike * 1000.0).round();
+        if !scaled.is_finite() || scaled < i64::MIN as f64 || scaled >= i64::MAX as f64 {
+            return Err(());
+        }
         let put_call = match parts.next() {
             Some("C") => 0,
             Some("P") => 1,
@@ -281,7 +296,7 @@ impl FromStr for ContractKey {
         let symbol = parts.next().ok_or(())?;
         Ok(Self {
             expiration: expiration.to_owned(),
-            strike_milli: (strike * 1000.0).round() as i64,
+            strike_milli: scaled as i64,
             put_call,
             symbol: symbol.to_owned(),
         })
@@ -872,8 +887,18 @@ mod tests {
         assert_eq!(rest.total, 5);
         assert!(!rest.truncated);
 
-        // Three rows fit in 30 bytes; a budget below one row still yields one.
-        let budgeted = page(numbered(5), &["i", "x"], Map::new(), None, None, 30).unwrap();
+        // Three rows fit in 30 bytes of row payload after header/columns/envelope
+        // overhead (`{}` + `["i","x"]` + 256 = 267); a budget below one row still yields one.
+        let overhead = 2 + r#"["i","x"]"#.len() + 256;
+        let budgeted = page(
+            numbered(5),
+            &["i", "x"],
+            Map::new(),
+            None,
+            None,
+            overhead + 30,
+        )
+        .unwrap();
         assert_eq!((budgeted.count, budgeted.truncated), (3, true));
         let tiny = page(numbered(5), &["i", "x"], Map::new(), None, None, 1).unwrap();
         assert_eq!((tiny.count, tiny.next_cursor.as_deref()), (1, Some("1")));
@@ -1273,5 +1298,39 @@ mod tests {
         );
         let fees: Vec<&Value> = rows.iter().map(|row| &row.value[12]).collect();
         assert_eq!(fees, [&json!(0.25), &json!(-0.4), &Value::Null]);
+    }
+
+    #[test]
+    fn contract_key_rejects_non_finite_strikes_and_formats_negatives() {
+        assert!("2025-01-17|NaN|C|AAPL".parse::<ContractKey>().is_err());
+        assert!("2025-01-17|inf|C|AAPL".parse::<ContractKey>().is_err());
+        assert!("2025-01-17|-inf|P|AAPL".parse::<ContractKey>().is_err());
+        let neg = ContractKey {
+            expiration: "2025-01-17".into(),
+            strike_milli: -1500,
+            put_call: 0,
+            symbol: "SYM".into(),
+        };
+        assert_eq!(neg.to_string(), "2025-01-17|-1.500|C|SYM");
+        assert_eq!(neg.to_string().parse::<ContractKey>().unwrap(), neg);
+    }
+
+    #[test]
+    fn page_budget_accounts_for_header_columns_and_envelope_overhead() {
+        let mut header = Map::new();
+        header.insert("blob".into(), json!("h".repeat(2000)));
+        let rows: Vec<Row<CandleKey>> = (0..5)
+            .map(|i| Row {
+                key: CandleKey {
+                    datetime: i,
+                    repeat: 0,
+                },
+                value: json!([i, "x".repeat(900)]),
+            })
+            .collect();
+        let paged = page(rows, CANDLE_COLUMNS, header, None, None, 4096).unwrap();
+        let serialized = serde_json::to_string(&paged).unwrap();
+        assert!(serialized.len() <= 4096, "len={}", serialized.len());
+        assert!(paged.truncated);
     }
 }

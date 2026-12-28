@@ -68,16 +68,15 @@ metrics-opentelemetry = { workspace = true, optional = true }
 metrics = { workspace = true }
 
 # Time and date
-chrono = { workspace = true }
-chrono-tz = { workspace = true }
-humantime-serde = { workspace = true }
+jiff = { workspace = true }
 
 # Utilities
 parking_lot = { workspace = true }
 uuid = { workspace = true }
 
 # Security
-ring = { workspace = true }
+sha2 = { workspace = true }
+getrandom = { workspace = true }
 rustls = { workspace = true, optional = true }
 rustls-platform-verifier = { workspace = true, optional = true }
 chacha20poly1305 = { workspace = true }
@@ -144,8 +143,4 @@ linux-keyutils-keyring-store = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = { workspace = true }
-windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_SystemServices", "Win32_System_Threading"] }
-
-# Used by serde(with) attributes in configuration types.
-[package.metadata.cargo-machete]
-ignored = ["humantime-serde"]
+windows-sys = { version = "0.101", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_SystemServices", "Win32_System_Threading"] }

@@ -25,11 +25,11 @@
 //! # Ok(()) }
 //! ```
 use crate::client::SchwabClient;
+use crate::clock::new_york;
 use crate::error::{Error, Result};
 use crate::storage::sql;
-use chrono::{TimeZone, Utc};
-use chrono_tz::America::New_York;
-use rusqlite::{Connection, params};
+use jiff::{Timestamp, ToSpan};
+use rusqlite::{Connection, OptionalExtension, params};
 use rustyschwab_types::market_data::{
     Candle, FrequencyType, PeriodType, PriceHistoryParams, PriceHistoryResponse,
 };
@@ -40,6 +40,11 @@ use std::sync::Arc;
 const DAY_MS: i64 = 86_400_000;
 /// Schema version kept in `PRAGMA user_version`.
 const SCHEMA: i64 = 1;
+/// How many times [`HistoryStore::load`] starts over when an
+/// [`invalidate`](HistoryStore::invalidate) lands while it fetches.
+const MAX_LOAD_ATTEMPTS: u32 = 3;
+/// Maximum rows returned by a single [`HistoryStore::recorded`] query.
+const MAX_RECORDED_ROWS: usize = 100_000;
 
 /// The width of one candle in a series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -146,9 +151,9 @@ impl HistoryRequest {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.symbol.trim().is_empty() || self.symbol.len() > 64 {
+        if self.symbol.trim().is_empty() || self.symbol.len() > 64 || self.symbol.contains('|') {
             return Err(Error::InvalidParameter(
-                "history symbol must be 1 to 64 characters".into(),
+                "history symbol must be 1 to 64 characters and must not contain '|'".into(),
             ));
         }
         if self.start_ms < 0 || self.start_ms > self.end_ms {
@@ -281,7 +286,7 @@ impl HistoryStore {
             ));
         }
         let series = request.series();
-        self.run(move |c| write_candles(c, &series, &candles, complete))
+        self.run(move |c| write_candles(c, &series, &candles, complete, None).map(drop))
             .await
     }
 
@@ -296,7 +301,7 @@ impl HistoryStore {
         source: &dyn HistorySource,
         request: &HistoryRequest,
     ) -> Result<PriceHistoryResponse> {
-        self.load_at(source, request, Utc::now().timestamp_millis())
+        self.load_at(source, request, Timestamp::now().as_millisecond())
             .await
     }
 
@@ -310,26 +315,102 @@ impl HistoryStore {
         let mut bounded = request.clone();
         bounded.end_ms = bounded.end_ms.min(now_ms);
         let settled = settled_before(bounded.bars, now_ms)?;
-        if bounded.start_ms <= bounded.end_ms {
-            for (gap_start, gap_end) in self.missing(&bounded).await? {
-                let mut start = gap_start;
-                while start <= gap_end {
-                    let end = start
-                        .saturating_add(bounded.bars.chunk_ms() - 1)
-                        .min(gap_end);
-                    let fetched = source.price_history(&bounded.params(start, end)).await?;
-                    let complete = (start < settled).then(|| (start, end.min(settled - 1)));
-                    self.put_candles(&bounded, fetched.candles, complete)
-                        .await?;
-                    if end >= gap_end || end == i64::MAX {
-                        break;
+        let mut attempts = 0;
+        let candles = loop {
+            let expected = if bounded.start_ms <= bounded.end_ms {
+                match self.fill_gaps(source, &bounded, settled).await? {
+                    Some(expected_gen) => Some(expected_gen),
+                    None => {
+                        attempts += 1;
+                        if attempts >= MAX_LOAD_ATTEMPTS {
+                            return Err(Error::StateBusy(format!(
+                                "history for {} was invalidated during each of {MAX_LOAD_ATTEMPTS} \
+                                 loads; try again",
+                                request.symbol
+                            )));
+                        }
+                        continue;
                     }
-                    start = end + 1;
                 }
+            } else {
+                None
+            };
+            let (series, symbol, start, end) = (
+                request.series(),
+                request.symbol.clone(),
+                request.start_ms,
+                request.end_ms,
+            );
+            let read = self
+                .run(move |c| {
+                    let tx = c.transaction().map_err(sql)?;
+                    if let Some(expected) = expected
+                        && generation(&tx, &symbol)? != expected
+                    {
+                        return Ok(None);
+                    }
+                    let candles = read_candles(&tx, &series, start, end)?;
+                    Ok(Some(candles))
+                })
+                .await?;
+            if let Some(candles) = read {
+                break candles;
+            }
+            attempts += 1;
+            if attempts >= MAX_LOAD_ATTEMPTS {
+                return Err(Error::StateBusy(format!(
+                    "history for {} was invalidated during each of {MAX_LOAD_ATTEMPTS} \
+                     loads; try again",
+                    request.symbol
+                )));
+            }
+        };
+        Ok(PriceHistoryResponse::new(request.symbol.clone(), candles))
+    }
+
+    /// Fetch and store the parts of `bounded` the cache lacks. Returns the
+    /// verified invalidation generation, or `None` if
+    /// [`invalidate`](Self::invalidate) ran for its symbol meanwhile: what
+    /// was fetched before it may be what it meant to drop, so the rest is
+    /// not stored and the caller starts over.
+    async fn fill_gaps(
+        &self,
+        source: &dyn HistorySource,
+        bounded: &HistoryRequest,
+        settled: i64,
+    ) -> Result<Option<i64>> {
+        let symbol = bounded.symbol.clone();
+        let generation = self.run(move |c| generation(c, &symbol)).await?;
+        for (gap_start, gap_end) in self.missing(bounded).await? {
+            let mut start = gap_start;
+            while start <= gap_end {
+                let end = start
+                    .saturating_add(bounded.bars.chunk_ms() - 1)
+                    .min(gap_end);
+                let fetched = source.price_history(&bounded.params(start, end)).await?;
+                let complete = (start < settled).then(|| (start, end.min(settled - 1)));
+                let (series, symbol) = (bounded.series(), bounded.symbol.clone());
+                let stored = self
+                    .run(move |c| {
+                        write_candles(
+                            c,
+                            &series,
+                            &fetched.candles,
+                            complete,
+                            Some((&symbol, generation)),
+                        )
+                    })
+                    .await?;
+                if !stored {
+                    return Ok(None);
+                }
+                if end >= gap_end || end == i64::MAX {
+                    break;
+                }
+                start = end + 1;
             }
         }
-        let candles = self.candles(request).await?;
-        Ok(PriceHistoryResponse::new(request.symbol.clone(), candles))
+        Ok(Some(generation))
     }
 
     /// Append one recorded stream payload.
@@ -381,39 +462,60 @@ impl HistoryStore {
         start_ms: i64,
         end_ms: i64,
     ) -> Result<Vec<Recorded>> {
+        if start_ms > end_ms {
+            return Err(Error::InvalidParameter(
+                "recorded start_ms must not be after end_ms".into(),
+            ));
+        }
         let kind = kind.to_owned();
-        let symbols = symbols.to_vec();
+        let mut symbols = symbols.to_vec();
+        symbols.sort_unstable();
+        symbols.dedup();
         self.run(move |c| {
             let mut statement = c
                 .prepare_cached(
-                    "SELECT symbol, at_ms, payload FROM recorded \
-                     WHERE kind = ?1 AND symbol = ?2 AND at_ms BETWEEN ?3 AND ?4 ORDER BY at_ms, id",
+                    "SELECT id, symbol, at_ms, payload FROM recorded \
+                     WHERE kind = ?1 AND symbol = ?2 AND at_ms BETWEEN ?3 AND ?4 \
+                     ORDER BY at_ms, id LIMIT ?5",
                 )
                 .map_err(sql)?;
-            let mut out = Vec::new();
+            let mut collected: Vec<(i64, Recorded)> = Vec::new();
             for symbol in &symbols {
+                let remaining = MAX_RECORDED_ROWS.saturating_sub(collected.len()) + 1;
                 let rows = statement
-                    .query_map(params![kind, symbol, start_ms, end_ms], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, String>(2)?,
-                        ))
-                    })
+                    .query_map(
+                        params![kind, symbol, start_ms, end_ms, remaining as i64],
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, String>(3)?,
+                            ))
+                        },
+                    )
                     .map_err(sql)?;
                 for row in rows {
-                    let (symbol, at_ms, payload) = row.map_err(sql)?;
-                    out.push(Recorded {
-                        kind: kind.clone(),
-                        symbol,
-                        at_ms,
-                        payload: serde_json::from_str(&payload)?,
-                    });
+                    let (id, symbol, at_ms, payload) = row.map_err(sql)?;
+                    if collected.len() >= MAX_RECORDED_ROWS {
+                        return Err(Error::InvalidParameter(format!(
+                            "recorded query exceeds maximum of {MAX_RECORDED_ROWS} rows"
+                        )));
+                    }
+                    collected.push((
+                        id,
+                        Recorded {
+                            kind: kind.clone(),
+                            symbol,
+                            at_ms,
+                            payload: serde_json::from_str(&payload)?,
+                        },
+                    ));
                 }
             }
-            // Stable, so one instant keeps each symbol's recording order.
-            out.sort_by_key(|r| r.at_ms);
-            Ok(out)
+            // Sort globally by timestamp, breaking ties by global insertion order.
+            collected.sort_by_key(|(id, r)| (r.at_ms, *id));
+            Ok(collected.into_iter().map(|(_, r)| r).collect())
         })
         .await
     }
@@ -423,8 +525,9 @@ impl HistoryStore {
     /// historical bars). Recorded stream payloads are untouched.
     ///
     /// `symbol` is matched as given, as the requests that cached it named
-    /// it. A load already in flight when this runs may store what it
-    /// fetched before the call: invalidate once such loads are done.
+    /// it. A [`load`](Self::load) of the symbol that is fetching when this
+    /// runs, in this process or another, stores none of what it fetched
+    /// afterwards and starts over.
     pub async fn invalidate(&self, symbol: &str) -> Result<()> {
         let symbol = symbol.to_owned();
         if symbol.trim().is_empty() || symbol.len() > 64 || symbol.contains('|') {
@@ -444,6 +547,12 @@ impl HistoryStore {
             tx.execute(
                 "DELETE FROM spans WHERE series >= ?1 AND series < ?2",
                 params![lower, upper],
+            )
+            .map_err(sql)?;
+            tx.execute(
+                "INSERT INTO invalidations(symbol, generation) VALUES (?1, 1) \
+                 ON CONFLICT(symbol) DO UPDATE SET generation = generation + 1",
+                params![symbol],
             )
             .map_err(sql)?;
             tx.commit().map_err(sql)
@@ -479,38 +588,40 @@ fn initialize(path: &Path) -> Result<Connection> {
             path.display()
         )));
     }
-    c.execute_batch(
-        "CREATE TABLE IF NOT EXISTS candles(series TEXT NOT NULL, at_ms INTEGER NOT NULL, \
-             open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, \
-             volume INTEGER NOT NULL, PRIMARY KEY(series, at_ms)) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS spans(series TEXT NOT NULL, start_ms INTEGER NOT NULL, \
-             end_ms INTEGER NOT NULL, PRIMARY KEY(series, start_ms));
-         CREATE TABLE IF NOT EXISTS recorded(id INTEGER PRIMARY KEY AUTOINCREMENT, \
-             kind TEXT NOT NULL, symbol TEXT NOT NULL, at_ms INTEGER NOT NULL, payload TEXT NOT NULL);
-         CREATE INDEX IF NOT EXISTS recorded_by_time ON recorded(kind, symbol, at_ms);
-         PRAGMA user_version = 1;",
-    )
-    .map_err(sql)?;
+    if version < SCHEMA {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS candles(series TEXT NOT NULL, at_ms INTEGER NOT NULL, \
+                 open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, \
+                 volume INTEGER NOT NULL, PRIMARY KEY(series, at_ms)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS spans(series TEXT NOT NULL, start_ms INTEGER NOT NULL, \
+                 end_ms INTEGER NOT NULL, PRIMARY KEY(series, start_ms));
+             CREATE TABLE IF NOT EXISTS recorded(id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                 kind TEXT NOT NULL, symbol TEXT NOT NULL, at_ms INTEGER NOT NULL, payload TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS recorded_by_time ON recorded(kind, symbol, at_ms);
+             CREATE TABLE IF NOT EXISTS invalidations(symbol TEXT PRIMARY KEY, \
+                 generation INTEGER NOT NULL) WITHOUT ROWID;
+             PRAGMA user_version = 1;",
+        )
+        .map_err(sql)?;
+    }
     Ok(c)
 }
 
 /// Midnight in New York on the date `at_ms` falls on, in epoch milliseconds.
 #[cfg(test)]
 fn new_york_midnight(at_ms: i64) -> Result<i64> {
-    let date = New_York
-        .timestamp_millis_opt(at_ms)
-        .single()
-        .ok_or_else(|| Error::InvalidParameter(format!("time {at_ms} is out of range")))?
-        .date_naive();
+    let date = Timestamp::from_millisecond(at_ms)
+        .map_err(|_| Error::InvalidParameter(format!("time {at_ms} is out of range")))?
+        .to_zoned_datetime(new_york().clone())
+        .date();
     midnight_of(date)
 }
 
-fn midnight_of(date: chrono::NaiveDate) -> Result<i64> {
-    New_York
-        .from_local_datetime(&date.and_time(chrono::NaiveTime::MIN))
-        .earliest()
-        .map(|midnight| midnight.timestamp_millis())
-        .ok_or_else(|| Error::InvalidParameter(format!("no New York midnight on {date}")))
+fn midnight_of(date: jiff::civil::Date) -> Result<i64> {
+    date.at(0, 0, 0, 0)
+        .to_zoned_datetime(new_york().clone())
+        .map(|midnight| midnight.timestamp().as_millisecond())
+        .map_err(|_| Error::InvalidParameter(format!("no New York midnight on {date}")))
 }
 
 /// The instant before which `bars` are final at `now_ms`: the start of the
@@ -518,17 +629,15 @@ fn midnight_of(date: chrono::NaiveDate) -> Result<i64> {
 /// month for weekly and monthly ones, since a weekly or monthly bar that
 /// began before today is still accumulating.
 fn settled_before(bars: BarSize, now_ms: i64) -> Result<i64> {
-    use chrono::Datelike;
-    let today = New_York
-        .timestamp_millis_opt(now_ms)
-        .single()
-        .ok_or_else(|| Error::InvalidParameter(format!("time {now_ms} is out of range")))?
-        .date_naive();
+    let today = Timestamp::from_millisecond(now_ms)
+        .map_err(|_| Error::InvalidParameter(format!("time {now_ms} is out of range")))?
+        .to_zoned_datetime(new_york().clone())
+        .date();
     let first_open_day = match bars.frequency_type {
-        FrequencyType::Weekly => {
-            today - chrono::Duration::days(i64::from(today.weekday().num_days_from_monday()))
-        }
-        FrequencyType::Monthly => today.with_day(1).unwrap_or(today),
+        FrequencyType::Weekly => today
+            .checked_sub(i64::from(today.weekday().to_monday_zero_offset()).days())
+            .map_err(|_| Error::InvalidParameter(format!("date {today} is out of range")))?,
+        FrequencyType::Monthly => today.first_of_month(),
         _ => today,
     };
     midnight_of(first_open_day)
@@ -566,13 +675,34 @@ fn read_spans(c: &Connection, series: &str) -> Result<Vec<(i64, i64)>> {
     rows.collect::<rusqlite::Result<_>>().map_err(sql)
 }
 
+/// How many times [`invalidate`](HistoryStore::invalidate) has run for
+/// `symbol`.
+fn generation(c: &Connection, symbol: &str) -> Result<i64> {
+    c.query_row(
+        "SELECT generation FROM invalidations WHERE symbol = ?1",
+        params![symbol],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(Option::unwrap_or_default)
+    .map_err(sql)
+}
+
+/// Store `candles` and the `complete` span. With `unless_invalidated`, only
+/// if the symbol's [`generation`] is still the one given; false if not.
 fn write_candles(
     c: &mut Connection,
     series: &str,
     candles: &[Candle],
     complete: Option<(i64, i64)>,
-) -> Result<()> {
+    unless_invalidated: Option<(&str, i64)>,
+) -> Result<bool> {
     let tx = write_transaction(c)?;
+    if let Some((symbol, expected)) = unless_invalidated
+        && generation(&tx, symbol)? != expected
+    {
+        return Ok(false);
+    }
     {
         let mut insert = tx
             .prepare_cached(
@@ -601,23 +731,47 @@ fn write_candles(
                 .map_err(sql)?;
         }
     }
-    if let Some(span) = complete {
-        let mut spans = read_spans(&tx, series)?;
-        spans.push(span);
-        tx.execute("DELETE FROM spans WHERE series = ?1", params![series])
-            .map_err(sql)?;
-        for (start, end) in merge(spans) {
-            tx.execute(
-                "INSERT INTO spans(series, start_ms, end_ms) VALUES (?1, ?2, ?3)",
-                params![series, start, end],
-            )
-            .map_err(sql)?;
-        }
+    if let Some((span_start, span_end)) = complete {
+        let q_start = span_start.saturating_sub(1);
+        let q_end = span_end.saturating_add(1);
+        let (merged_start, merged_end) = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT start_ms, end_ms FROM spans \
+                     WHERE series = ?1 AND end_ms >= ?2 AND start_ms <= ?3",
+                )
+                .map_err(sql)?;
+            let rows = stmt
+                .query_map(params![series, q_start, q_end], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(sql)?;
+            let mut min_start = span_start;
+            let mut max_end = span_end;
+            for row in rows {
+                let (s, e) = row.map_err(sql)?;
+                min_start = min_start.min(s);
+                max_end = max_end.max(e);
+            }
+            (min_start, max_end)
+        };
+        tx.execute(
+            "DELETE FROM spans WHERE series = ?1 AND end_ms >= ?2 AND start_ms <= ?3",
+            params![series, q_start, q_end],
+        )
+        .map_err(sql)?;
+        tx.execute(
+            "INSERT INTO spans(series, start_ms, end_ms) VALUES (?1, ?2, ?3)",
+            params![series, merged_start, merged_end],
+        )
+        .map_err(sql)?;
     }
-    tx.commit().map_err(sql)
+    tx.commit().map_err(sql)?;
+    Ok(true)
 }
 
 /// Sorted, non-overlapping, non-adjacent spans covering the same times.
+#[cfg(test)]
 fn merge(mut spans: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     spans.sort_unstable();
     let mut merged: Vec<(i64, i64)> = Vec::with_capacity(spans.len());
@@ -644,10 +798,10 @@ fn gaps(spans: &[(i64, i64)], start: i64, end: i64) -> Vec<(i64, i64)> {
         if span_start > cursor {
             out.push((cursor, span_start - 1));
         }
-        cursor = span_end.saturating_add(1);
-        if cursor > end {
+        if span_end >= end {
             return out;
         }
+        cursor = span_end.saturating_add(1);
     }
     out.push((cursor, end));
     out
@@ -899,7 +1053,7 @@ mod tests {
             .iter()
             .map(|r| (r.symbol.as_str(), r.at_ms))
             .collect();
-        assert_eq!(seen, vec![("A", 10), ("A", 20), ("B", 20)]);
+        assert_eq!(seen, vec![("A", 10), ("B", 20), ("A", 20)]);
         assert_eq!(replay[0].payload["bid"], 1.0);
         assert!(
             reopened
@@ -957,5 +1111,112 @@ mod tests {
             vec![(OPEN, OPEN + 2 * MINUTE)]
         );
         assert_eq!(store.candles(&msft).await.unwrap().len(), 1);
+    }
+
+    /// Invalidates the store's symbol during its first `invalidating`
+    /// fetches, which serve the price before a split; later ones serve the
+    /// price after it.
+    struct SplitMidLoad {
+        store: HistoryStore,
+        invalidating: Mutex<u32>,
+    }
+
+    #[async_trait::async_trait]
+    impl HistorySource for SplitMidLoad {
+        async fn price_history(&self, params: &PriceHistoryParams) -> Result<PriceHistoryResponse> {
+            let before = {
+                let mut left = self.invalidating.lock();
+                let before = *left > 0;
+                *left = left.saturating_sub(1);
+                before
+            };
+            if before {
+                self.store.invalidate(&params.symbol).await?;
+            }
+            let price = if before { 200.0 } else { 100.0 };
+            let (start, end) = (params.start_date.unwrap(), params.end_date.unwrap());
+            let candles = (start..=end)
+                .step_by(MINUTE as usize)
+                .map(|at| candle(at, price))
+                .collect();
+            Ok(PriceHistoryResponse::new(params.symbol.clone(), candles))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_load_that_an_invalidation_overtakes_starts_over() {
+        let (_dir, store) = store().await;
+        let source = SplitMidLoad {
+            store: store.clone(),
+            invalidating: Mutex::new(1),
+        };
+        let request = HistoryRequest::new("ABC", BarSize::MINUTE, OPEN, OPEN + 4 * MINUTE);
+        let loaded = store
+            .load_at(&source, &request, OPEN + 3 * DAY_MS)
+            .await
+            .unwrap();
+        assert_eq!(loaded.candles.len(), 5);
+        assert!(loaded.candles.iter().all(|c| c.close == 100.0));
+        assert!(store.missing(&request).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_load_invalidated_every_time_gives_up() {
+        let (_dir, store) = store().await;
+        let source = SplitMidLoad {
+            store: store.clone(),
+            invalidating: Mutex::new(u32::MAX),
+        };
+        let request = HistoryRequest::new("ABC", BarSize::MINUTE, OPEN, OPEN + 4 * MINUTE);
+        let error = store
+            .load_at(&source, &request, OPEN + 3 * DAY_MS)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::StateBusy(_)), "{error:?}");
+        assert!(store.candles(&request).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn history_wave2b_guards_pipe_gaps_merge_and_recorded_bounds() {
+        assert_eq!(gaps(&[(0, i64::MAX)], 0, i64::MAX), vec![]);
+        let (_dir, store) = store().await;
+        let bad_sym = HistoryRequest::new("A|B", BarSize::MINUTE, 0, 10);
+        assert!(store.candles(&bad_sym).await.is_err());
+
+        // Overlapping/adjacent merge leaves disjoint span untouched.
+        let req = HistoryRequest::new("AAPL", BarSize::MINUTE, 0, 100);
+        store
+            .put_candles(&req, vec![], Some((0, 10)))
+            .await
+            .unwrap();
+        store
+            .put_candles(&req, vec![], Some((20, 30)))
+            .await
+            .unwrap();
+        store
+            .put_candles(&req, vec![], Some((11, 15)))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.missing(&req).await.unwrap(),
+            vec![(16, 19), (31, 100)]
+        );
+
+        // recorded() validates start_ms <= end_ms and deduplicates symbols.
+        assert!(store.recorded("K", &["AAPL".into()], 20, 10).await.is_err());
+        store
+            .record(Recorded {
+                kind: "K".into(),
+                symbol: "AAPL".into(),
+                at_ms: 5,
+                payload: serde_json::json!({"ok": true}),
+            })
+            .await
+            .unwrap();
+        let rows = store
+            .recorded("K", &["AAPL".into(), "AAPL".into()], 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
     }
 }

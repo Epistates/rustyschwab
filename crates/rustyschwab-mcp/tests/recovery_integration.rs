@@ -29,7 +29,7 @@ async fn stream_recovery_seeds_baselines_and_never_gates_trading() {
         .respond_with(move |_: &wiremock::Request| {
             let mut quotes: Value =
                 serde_json::from_str(include_str!("../../../tools/fixtures/quotes.json")).unwrap();
-            quotes["AAPL"]["quote"]["quoteTime"] = json!(chrono::Utc::now().timestamp_millis());
+            quotes["AAPL"]["quote"]["quoteTime"] = json!(jiff::Timestamp::now().as_millisecond());
             ResponseTemplate::new(200).set_body_json(quotes).set_delay(
                 if response_health.load(Ordering::SeqCst) {
                     Duration::ZERO
@@ -73,7 +73,7 @@ async fn stream_recovery_seeds_baselines_and_never_gates_trading() {
                 // asks for it, so how long it takes the test to get from
                 // that frame to the REST baseline is the test's to control.
                 Some(()) = delta_requested.recv() => {
-                    let now = chrono::Utc::now().timestamp_millis();
+                    let now = jiff::Timestamp::now().as_millisecond();
                     let frame = json!({"data":[{
                         "service":"LEVELONE_EQUITIES","timestamp":now,"command":"SUBS",
                         "content":[{"key":"AAPL","delayed":false,"assetMainType":"EQUITY",
@@ -102,7 +102,7 @@ async fn stream_recovery_seeds_baselines_and_never_gates_trading() {
                 let mut frames = vec![ack];
                 // The account subscription is answered with one numbered data
                 // frame, as the broker sends them.
-                let now = chrono::Utc::now().timestamp_millis();
+                let now = jiff::Timestamp::now().as_millisecond();
                 if let (Some("ACCT_ACTIVITY"), Some("SUBS" | "ADD")) =
                     (r["service"].as_str(), r["command"].as_str())
                 {

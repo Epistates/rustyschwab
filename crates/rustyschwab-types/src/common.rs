@@ -3,19 +3,18 @@
 //! This module contains shared enumerations and structures used throughout
 //! the Schwab API, including:
 //!
-//! - Asset types: [`AssetType`](crate::common::AssetType) on the Trader API
+//! - Asset types: [`AssetType`] on the Trader API
 //!   (positions, order legs, transactions) and
-//!   [`AssetMainType`](crate::common::AssetMainType) on Market Data
-//! - [`AccountsInstrument`](crate::common::AccountsInstrument), the
+//!   [`AssetMainType`] on Market Data
+//! - [`AccountsInstrument`], the
 //!   instrument shape positions and order legs share
-//! - [`schwab_timestamp`](crate::common::schwab_timestamp), the one
+//! - [`schwab_timestamp`], the one
 //!   timestamp spelling the Trader API's time-window query parameters accept
 //! - Response headers
 //! - Pagination info
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_with::skip_serializing_none;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,7 +39,6 @@ pub struct ResponseHeaders {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[non_exhaustive]
 pub enum AssetType {
-    #[default]
     Equity,
     Option,
     Index,
@@ -52,6 +50,7 @@ pub enum AssetType {
     Future,
     Forex,
     Product,
+    #[default]
     #[serde(other)]
     #[cfg_attr(feature = "schemars", schemars(skip))]
     Unknown,
@@ -131,7 +130,6 @@ pub enum AssetMainType {
 ///
 /// The fields Schwab documents for every asset type are typed, plus the
 /// option and fixed-income extensions; anything else lands in `extra`.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 // A position or leg Schwab sends without a field must not fail the list.
@@ -140,26 +138,37 @@ pub enum AssetMainType {
 pub struct AccountsInstrument {
     pub asset_type: AssetType,
     pub symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cusip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub instrument_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub net_change: Option<f64>,
     /// Subtype whose value set depends on `asset_type` (`SWEEP_VEHICLE`
     /// for cash equivalents, `VANILLA` for options, …).
     #[serde(rename = "type")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub type_: Option<String>,
     /// Options only. `None` when Schwab reports `UNKNOWN`.
     #[serde(default, deserialize_with = "lenient")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub put_call: Option<PutCall>,
     /// Options only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub underlying_symbol: Option<String>,
     /// Options only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub option_multiplier: Option<i64>,
     /// Fixed income only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub maturity_date: Option<String>,
     /// Fixed income only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub factor: Option<f64>,
     /// Fixed income only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub variable_rate: Option<f64>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -258,8 +267,9 @@ pub fn optional_epoch_millis<'de, D: serde::Deserializer<'de>>(
             .as_i64()
             .map(Some)
             .ok_or_else(|| serde::de::Error::custom("Expected whole epoch milliseconds")),
-        Some(serde_json::Value::String(s)) => DateTime::parse_from_rfc3339(&s)
-            .map(|at| Some(at.timestamp_millis()))
+        Some(serde_json::Value::String(s)) => s
+            .parse::<Timestamp>()
+            .map(|at| Some(at.as_millisecond()))
             .map_err(|_| {
                 serde::de::Error::custom(
                     "Expected epoch milliseconds or an RFC 3339 time with an offset",
@@ -464,6 +474,52 @@ impl schemars::JsonSchema for QuantityNumber {
     }
 }
 
+/// JSON schemas for `jiff` date/time types (`schemars` 1.2.3 has no `jiff1` feature yet).
+#[cfg(feature = "schemars")]
+pub(crate) mod jiff_schema {
+    use std::borrow::Cow;
+
+    #[derive(Debug)]
+    pub struct TimestampSchema;
+
+    impl schemars::JsonSchema for TimestampSchema {
+        fn schema_name() -> Cow<'static, str> {
+            "Timestamp".into()
+        }
+
+        fn inline_schema() -> bool {
+            true
+        }
+
+        fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+            schemars::json_schema!({
+                "type": "string",
+                "format": "date-time"
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct DateSchema;
+
+    impl schemars::JsonSchema for DateSchema {
+        fn schema_name() -> Cow<'static, str> {
+            "Date".into()
+        }
+
+        fn inline_schema() -> bool {
+            true
+        }
+
+        fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+            schemars::json_schema!({
+                "type": "string",
+                "format": "date"
+            })
+        }
+    }
+}
+
 /// Format a timestamp for the Trader API's time-window query parameters
 /// (`fromEnteredTime`, `toEnteredTime`, `startDate`, `endDate`).
 ///
@@ -473,28 +529,49 @@ impl schemars::JsonSchema for QuantityNumber {
 /// so the crate never emits them.
 ///
 /// ```
-/// use chrono::{TimeZone, Utc};
 /// use rustyschwab_types::common::schwab_timestamp;
+/// use rustyschwab_types::jiff::civil::date;
+/// use rustyschwab_types::jiff::tz::TimeZone;
 ///
-/// let at = Utc.with_ymd_and_hms(2025, 1, 15, 9, 30, 0).unwrap();
+/// let at = date(2025, 1, 15).at(9, 30, 0, 0).to_zoned_datetime(TimeZone::UTC).unwrap().timestamp();
 /// assert_eq!(schwab_timestamp(at), "2025-01-15T09:30:00.000Z");
 /// ```
-pub fn schwab_timestamp(at: DateTime<Utc>) -> String {
-    at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+pub fn schwab_timestamp(at: Timestamp) -> String {
+    let dt = at.to_zoned_datetime(jiff::tz::TimeZone::UTC).datetime();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+        dt.subsec_nanosecond() / 1_000_000,
+    )
 }
 
 /// Parse a time as Schwab reports it on orders and transactions
 /// (`2025-01-15T14:31:22+0000`, with or without a fraction), or as RFC 3339.
-pub fn parse_schwab_time(text: &str) -> Result<DateTime<Utc>, chrono::ParseError> {
-    DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%z")
-        .or_else(|_| DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f%z"))
-        .or_else(|_| DateTime::parse_from_rfc3339(text))
-        .map(|at| at.with_timezone(&Utc))
+pub fn parse_schwab_time(text: &str) -> Result<Timestamp, jiff::Error> {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 5
+        && matches!(bytes[bytes.len() - 5], b'+' | b'-')
+        && bytes[bytes.len() - 4..].iter().all(u8::is_ascii_digit)
+    {
+        let mut normalized = String::with_capacity(text.len() + 1);
+        let split = text.len() - 2;
+        normalized.push_str(&text[..split]);
+        normalized.push(':');
+        normalized.push_str(&text[split..]);
+        normalized.parse::<Timestamp>()
+    } else {
+        text.parse::<Timestamp>()
+    }
 }
 
 /// `serialize_with` adapter for [`schwab_timestamp`].
 pub(crate) fn serialize_timestamp<S: serde::Serializer>(
-    at: &DateTime<Utc>,
+    at: &Timestamp,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&schwab_timestamp(*at))
@@ -502,11 +579,54 @@ pub(crate) fn serialize_timestamp<S: serde::Serializer>(
 
 /// [`serialize_timestamp`] for an optional field.
 pub(crate) fn serialize_optional_timestamp<S: serde::Serializer>(
-    at: &Option<DateTime<Utc>>,
+    at: &Option<Timestamp>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match at {
         Some(at) => serialize_timestamp(at, serializer),
         None => serializer.serialize_none(),
+    }
+}
+
+/// Deserialize an optional timestamp using [`parse_schwab_time`], accepting
+/// both Schwab's `+0000` spelling and RFC 3339.
+pub(crate) fn deserialize_optional_timestamp<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Timestamp>, D::Error> {
+    let text = Option::<String>::deserialize(deserializer)?;
+    text.map(|t| parse_schwab_time(&t).map_err(serde::de::Error::custom))
+        .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schwab_timestamp_and_parse_cover_compact_offsets_rfc3339_and_pre_epoch() {
+        let base: Timestamp = "2025-01-15T14:31:22Z".parse().unwrap();
+        assert_eq!(parse_schwab_time("2025-01-15T14:31:22+0000").unwrap(), base);
+        assert_eq!(parse_schwab_time("2025-01-15T09:31:22-0500").unwrap(), base);
+        assert_eq!(
+            parse_schwab_time("2025-01-15T09:31:22-05:00").unwrap(),
+            base
+        );
+        assert_eq!(parse_schwab_time("2025-01-15T14:31:22Z").unwrap(), base);
+
+        let with_ms = parse_schwab_time("2025-01-15T14:31:22.123+0000").unwrap();
+        assert_eq!(schwab_timestamp(with_ms), "2025-01-15T14:31:22.123Z");
+
+        let with_us = parse_schwab_time("2025-01-15T14:31:22.123456Z").unwrap();
+        assert_eq!(schwab_timestamp(with_us), "2025-01-15T14:31:22.123Z");
+
+        let pre_epoch = parse_schwab_time("1969-12-31T23:59:59.250Z").unwrap();
+        assert_eq!(schwab_timestamp(pre_epoch), "1969-12-31T23:59:59.250Z");
+        assert_eq!(
+            parse_schwab_time("1969-12-31T23:59:59.250+0000").unwrap(),
+            pre_epoch
+        );
+
+        assert!(parse_schwab_time("2025-01-15T14:31:22").is_err());
+        assert!(parse_schwab_time("not-a-timestamp").is_err());
     }
 }

@@ -132,6 +132,14 @@ fn schwab_mcp_digest(value: &Value) -> String {
 /// Keys one `stream_wait` may name.
 pub const MAX_WAIT_KEYS: usize = 1000;
 
+/// Maximum bytes emitted for `events()` / `wait()` payloads, leaving
+/// headroom for the MCP envelope (`asOf`, `source`, `data`) under
+/// [`crate::contract::MAX_RESPONSE_BYTES`].
+const MAX_PAYLOAD_BYTES: usize = crate::contract::MAX_RESPONSE_BYTES - 16 * 1024;
+
+/// Conservative byte allowance for fixed metadata fields around events/entries.
+const METADATA_OVERHEAD_BYTES: usize = 512;
+
 /// Keys kept across all non-activity services before the oldest are evicted.
 const MAX_SNAPSHOTS: usize = 10_000;
 
@@ -214,7 +222,13 @@ impl StreamCache {
     fn put(&self, service: String, key: String, value: Value, broker: i64) {
         let updated = {
             let mut cache = self.inner.write();
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = jiff::Timestamp::now().as_millisecond();
+            // Match `apply_baseline`: do not trust outlier future broker
+            // timestamps, which would corrupt `least_lag` and pin
+            // `existing_broker` against valid future updates.
+            if broker > now.saturating_add(FRESH_WINDOW_MS) {
+                return;
+            }
             let generation = cache.status.generation;
             if service == "ACCT_ACTIVITY" {
                 // Schwab may resend activity after a reconnect; the same
@@ -261,6 +275,8 @@ impl StreamCache {
                     by_age.select_nth_unstable_by_key(evict - 1, |(received, _)| *received);
                     for (_, stale) in by_age.into_iter().take(evict) {
                         cache.snapshots.remove(&stale);
+                        cache.baselines.remove(&stale);
+                        cache.baseline_missing.remove(&stale);
                     }
                 }
                 if broker > 0 {
@@ -338,7 +354,7 @@ impl StreamCache {
     }
     pub fn snapshot(&self, service: &str, keys: Option<&[String]>) -> HashMap<String, Value> {
         let cache = self.inner.read();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache
             .snapshots
             .iter()
@@ -387,28 +403,39 @@ impl StreamCache {
             }
             checked = Some(cache.seq);
             if activity {
-                let matching: Vec<Value> = cache
-                    .events
-                    .iter()
-                    .filter(|ev| match after {
-                        After::Revision(rev) => ev
-                            .get("revision")
-                            .and_then(Value::as_u64)
-                            .is_some_and(|at| at > rev),
-                        After::ReceivedAfter(ts) => ev
-                            .get("receivedAt")
-                            .and_then(Value::as_i64)
-                            .is_some_and(|at| at > ts),
-                    })
-                    .cloned()
-                    .collect();
-                if matching.is_empty() {
+                let mut matching = Vec::new();
+                let mut used = METADATA_OVERHEAD_BYTES;
+                let mut truncated = false;
+                let mut last_revision = cache.seq;
+                for ev in cache.events.iter().filter(|ev| match after {
+                    After::Revision(rev) => ev
+                        .get("revision")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|at| at > rev),
+                    After::ReceivedAfter(ts) => ev
+                        .get("receivedAt")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|at| at > ts),
+                }) {
+                    let size = ev.to_string().len() + 1;
+                    if used.saturating_add(size) > MAX_PAYLOAD_BYTES {
+                        truncated = true;
+                        break;
+                    }
+                    used += size;
+                    if let Some(rev) = ev.get("revision").and_then(Value::as_u64) {
+                        last_revision = rev;
+                    }
+                    matching.push(ev.clone());
+                }
+                if matching.is_empty() && !truncated {
                     return None;
                 }
                 let latest = matching
                     .iter()
                     .filter_map(|ev| ev.get("receivedAt").and_then(Value::as_i64))
                     .max();
+                let revision = if truncated { last_revision } else { cache.seq };
                 return Some(json!({
                     "service": service,
                     "events": matching,
@@ -416,7 +443,8 @@ impl StreamCache {
                     "lostMessages": cache.status.lost_messages,
                     "reconciliationRequired": cache.reconciled_generation != Some(cache.status.generation),
                     "latestReceivedAt": latest,
-                    "revision": cache.seq,
+                    "revision": revision,
+                    "truncated": truncated,
                     "timedOut": false,
                 }));
             }
@@ -426,7 +454,7 @@ impl StreamCache {
             };
             // With `keys`, look each one up instead of scanning every
             // service's snapshots under the lock.
-            let matched: Vec<(&String, &Entry)> = match keys {
+            let mut matched: Vec<(&String, &Entry)> = match keys {
                 Some(keys) => keys
                     .iter()
                     .filter_map(|key| {
@@ -447,18 +475,33 @@ impl StreamCache {
             if matched.is_empty() {
                 return None;
             }
-            let now = chrono::Utc::now().timestamp_millis();
-            let latest = matched.iter().map(|(_, entry)| entry.received).max();
-            let entries: HashMap<&String, Value> = matched
-                .into_iter()
-                .map(|(key, entry)| (key, Self::snapshot_value(&cache, service, key, entry, now)))
-                .collect();
+            matched.sort_by_key(|(_, entry)| entry.updated_seq);
+            let now = jiff::Timestamp::now().as_millisecond();
+            let mut used = METADATA_OVERHEAD_BYTES;
+            let mut truncated = false;
+            let mut last_seq = cache.seq;
+            let mut latest: Option<i64> = None;
+            let mut entries: HashMap<&String, Value> = HashMap::new();
+            for (key, entry) in matched {
+                let value = Self::snapshot_value(&cache, service, key, entry, now);
+                let size = key.len() + value.to_string().len() + 4;
+                if used.saturating_add(size) > MAX_PAYLOAD_BYTES {
+                    truncated = true;
+                    break;
+                }
+                used += size;
+                last_seq = entry.updated_seq;
+                latest = Some(latest.map_or(entry.received, |prev| prev.max(entry.received)));
+                entries.insert(key, value);
+            }
+            let revision = if truncated { last_seq } else { cache.seq };
             Some(json!({
                 "service": service,
                 "count": entries.len(),
                 "entries": entries,
                 "latestReceivedAt": latest,
-                "revision": cache.seq,
+                "revision": revision,
+                "truncated": truncated,
                 "timedOut": false,
             }))
         };
@@ -510,11 +553,24 @@ impl StreamCache {
     /// for an empty log, so it stays true.
     pub fn events(&self) -> Value {
         let cache = self.inner.read();
+        let mut events = Vec::new();
+        let mut used = METADATA_OVERHEAD_BYTES;
+        let mut truncated = false;
+        for ev in &cache.events {
+            let size = ev.to_string().len() + 1;
+            if used.saturating_add(size) > MAX_PAYLOAD_BYTES {
+                truncated = true;
+                break;
+            }
+            used += size;
+            events.push(ev.clone());
+        }
         json!({
-            "events": cache.events,
+            "events": events,
             "evicted": cache.events_evicted,
             "lostMessages": cache.status.lost_messages,
             "reconciliationRequired": cache.reconciled_generation != Some(cache.status.generation),
+            "truncated": truncated,
         })
     }
     pub fn require_baseline(&self) {
@@ -547,7 +603,7 @@ impl StreamCache {
         }
         // An old quote time is a quiet key, not a bad baseline: the entry's
         // age and lag report it. A time ahead of this host is not trusted.
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let broker = prices.get("quoteTime").and_then(Value::as_i64).unwrap_or(0);
         if broker <= 0 || broker > now + FRESH_WINDOW_MS {
             return false;
@@ -661,6 +717,7 @@ impl StreamCache {
             cache.baselines.clear();
             cache.baseline_missing.clear();
             cache.reconciled_generation = None;
+            cache.least_lag = None;
         }
         self.notify();
     }
@@ -869,7 +926,7 @@ mod tests {
             lost_messages: 0,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         for i in 0..MAX_SNAPSHOTS {
             cache.put("LEVELONE_EQUITIES".into(), format!("K{i}"), json!({}), now);
         }
@@ -891,7 +948,7 @@ mod tests {
             lost_messages: 0,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_EQUITIES".into(),
             "AAPL".into(),
@@ -922,7 +979,7 @@ mod tests {
             lost_messages: 0,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_EQUITIES".into(),
             "AAPL".into(),
@@ -955,7 +1012,7 @@ mod tests {
             lost_messages: 0,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_EQUITIES".into(),
             "AAPL".into(),
@@ -1006,7 +1063,7 @@ mod tests {
             lost_messages: 0,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_EQUITIES".into(),
             "AAPL".into(),
@@ -1034,7 +1091,7 @@ mod tests {
             lost_messages: 1,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_EQUITIES".into(),
             "AAPL".into(),
@@ -1139,7 +1196,7 @@ mod tests {
         };
         cache.update_status(ready(1));
         cache.observe_live(&ready(2));
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_EQUITIES".into(),
             "AAPL".into(),
@@ -1165,7 +1222,7 @@ mod tests {
             generation: 1,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_FUTURES".into(),
             "/ES".into(),
@@ -1238,7 +1295,7 @@ mod tests {
             generation: 1,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_EQUITIES".into(),
             "AAPL".into(),
@@ -1318,7 +1375,7 @@ mod tests {
             generation: 1,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         for key in ["AAPL", "MSFT", "NVDA"] {
             cache.put(
                 "LEVELONE_EQUITIES".into(),
@@ -1397,7 +1454,7 @@ mod tests {
         let writer = cache.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(15)).await;
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = jiff::Timestamp::now().as_millisecond();
             writer.put(
                 "LEVELONE_EQUITIES".into(),
                 "AAPL".into(),
@@ -1449,5 +1506,96 @@ mod tests {
             .await;
         assert!(!act_timeout);
         assert_eq!(act["events"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn put_rejects_outlier_future_timestamps_and_clear_resets_least_lag() {
+        let cache = StreamCache::new();
+        cache.update_status(StreamStatus {
+            ready: true,
+            generation: 1,
+            ..Default::default()
+        });
+        let now = jiff::Timestamp::now().as_millisecond();
+        cache.put(
+            "LEVELONE_EQUITIES".into(),
+            "AAPL".into(),
+            json!({"bidPrice": 100.0}),
+            now + 60_000,
+        );
+        assert!(cache.snapshot("LEVELONE_EQUITIES", None).is_empty());
+        assert_eq!(cache.inner.read().least_lag, None);
+
+        cache.put(
+            "LEVELONE_EQUITIES".into(),
+            "AAPL".into(),
+            json!({"bidPrice": 100.0}),
+            now,
+        );
+        assert!(cache.inner.read().least_lag.is_some());
+        cache.clear();
+        assert_eq!(cache.inner.read().least_lag, None);
+    }
+
+    #[test]
+    fn eviction_prunes_baselines_and_baseline_missing() {
+        let cache = StreamCache::new();
+        cache.update_status(StreamStatus {
+            ready: true,
+            generation: 1,
+            ..Default::default()
+        });
+        let now = jiff::Timestamp::now().as_millisecond();
+        for i in 0..MAX_SNAPSHOTS {
+            let key = format!("K{i}");
+            cache.put("LEVELONE_EQUITIES".into(), key.clone(), json!({}), now);
+            if i < 500 {
+                cache
+                    .inner
+                    .write()
+                    .baselines
+                    .insert(("LEVELONE_EQUITIES".into(), key), json!({}));
+            } else if i < 1000 {
+                cache.baseline_unavailable(1, "LEVELONE_EQUITIES", &key);
+            }
+        }
+        cache.put("LEVELONE_EQUITIES".into(), "NEW".into(), json!({}), now);
+        let state = cache.inner.read();
+        for key in state.baselines.keys() {
+            assert!(state.snapshots.contains_key(key));
+        }
+        for key in &state.baseline_missing {
+            assert!(state.snapshots.contains_key(key));
+        }
+    }
+
+    #[tokio::test]
+    async fn events_and_wait_bound_payload_bytes() {
+        let cache = StreamCache::new();
+        let big = "x".repeat(300_000);
+        for i in 0..5 {
+            cache.put(
+                "ACCT_ACTIVITY".into(),
+                "Account Activity".into(),
+                json!({"seq": i, "blob": big}),
+                i,
+            );
+        }
+        let ev = cache.events();
+        assert_eq!(ev["truncated"], true);
+        assert!(ev.to_string().len() < crate::contract::MAX_RESPONSE_BYTES);
+        assert!(ev["events"].as_array().unwrap().len() < 5);
+
+        let (waited, timed_out) = cache
+            .wait(
+                "ACCT_ACTIVITY",
+                None,
+                WaitAfter::Revision(0),
+                Duration::from_millis(20),
+            )
+            .await;
+        assert!(!timed_out);
+        assert_eq!(waited["truncated"], true);
+        assert!(waited.to_string().len() < crate::contract::MAX_RESPONSE_BYTES);
     }
 }

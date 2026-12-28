@@ -43,6 +43,28 @@ use crate::status::{self, SessionCalendar};
 use crate::stream_cache::{self, StreamCache, spawn_recovering_cache_feeder};
 
 mod hub;
+
+/// A calendar date (`YYYY-MM-DD`) parameter with `format: "date"` JSON Schema.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(transparent)]
+struct MarketDate(jiff::civil::Date);
+
+impl schemars::JsonSchema for MarketDate {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Date".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "format": "date"
+        })
+    }
+}
 pub use hub::{
     ALLOW_CANCEL_ENV, ALLOW_TRADING_ENV, RECOVERY_ACCOUNTS_ENV, RECOVERY_INTERVAL_ENV, StreamHub,
     Switches, parse_recovery_interval, recovery_accounts,
@@ -179,7 +201,7 @@ impl SchwabMcp {
                 .backend
                 .quotes(&refs, fields.as_deref().unwrap_or(&[]), indicative)
                 .await?;
-            Ok(contract::envelope(self.backend.source(), resp))
+            contract::envelope(self.backend.source(), resp)
         })
         .await
     }
@@ -202,7 +224,7 @@ impl SchwabMcp {
                 .backend
                 .quote(&symbol, fields.as_deref().unwrap_or(&[]))
                 .await?;
-            Ok(contract::envelope(self.backend.source(), resp))
+            contract::envelope(self.backend.source(), resp)
         })
         .await
     }
@@ -248,10 +270,7 @@ impl SchwabMcp {
                 limit,
                 projection::budget(),
             )?;
-            Ok(contract::envelope(
-                self.backend.source(),
-                page.into_payload()?,
-            ))
+            contract::envelope(self.backend.source(), page.into_payload()?)
         })
         .await
     }
@@ -277,7 +296,7 @@ impl SchwabMcp {
                 .market_data("get_price_history")?
                 .get_price_history(&params)
                 .await?;
-            Ok(contract::rest(resp))
+            contract::rest(resp)
         })
         .await
     }
@@ -317,7 +336,7 @@ impl SchwabMcp {
                 limit,
                 projection::budget(),
             )?;
-            Ok(contract::rest(page.into_payload()?))
+            contract::rest(page.into_payload()?)
         })
         .await
     }
@@ -336,7 +355,7 @@ impl SchwabMcp {
                 .market_data("get_option_chain")?
                 .get_option_chain(&params)
                 .await?;
-            Ok(contract::rest(resp))
+            contract::rest(resp)
         })
         .await
     }
@@ -378,7 +397,7 @@ impl SchwabMcp {
                 limit,
                 projection::budget(),
             )?;
-            Ok(contract::rest(page.into_payload()?))
+            contract::rest(page.into_payload()?)
         })
         .await
     }
@@ -397,7 +416,7 @@ impl SchwabMcp {
                 .market_data("get_option_expiration_chain")?
                 .get_option_expiration_chain(&symbol)
                 .await?;
-            Ok(contract::rest(resp))
+            contract::rest(resp)
         })
         .await
     }
@@ -423,7 +442,7 @@ impl SchwabMcp {
                 .market_data("get_movers")?
                 .get_movers(index, sort, frequency)
                 .await?;
-            Ok(contract::rest(resp))
+            contract::rest(resp)
         })
         .await
     }
@@ -446,7 +465,7 @@ impl SchwabMcp {
                 .market_data("search_instruments")?
                 .search_instruments(&symbol, projection)
                 .await?;
-            Ok(contract::rest(resp))
+            contract::rest(resp)
         })
         .await
     }
@@ -465,7 +484,7 @@ impl SchwabMcp {
                 .market_data("get_instrument")?
                 .get_instrument(&cusip)
                 .await?;
-            Ok(contract::rest(resp))
+            contract::rest(resp)
         })
         .await
     }
@@ -481,15 +500,15 @@ impl SchwabMcp {
     async fn get_markets(
         &self,
         markets: Vec<Market>,
-        date: Option<chrono::NaiveDate>,
+        date: Option<MarketDate>,
     ) -> McpResult<ToolResult> {
         contract::run("get_markets", async {
             let resp = self
                 .backend
                 .market_data("get_markets")?
-                .get_markets(&markets, date)
+                .get_markets(&markets, date.map(|d| d.0))
                 .await?;
-            Ok(contract::rest(resp))
+            contract::rest(resp)
         })
         .await
     }
@@ -501,18 +520,14 @@ impl SchwabMcp {
         idempotent = true,
         open_world = true
     )]
-    async fn get_market(
-        &self,
-        market: Market,
-        date: Option<chrono::NaiveDate>,
-    ) -> McpResult<ToolResult> {
+    async fn get_market(&self, market: Market, date: Option<MarketDate>) -> McpResult<ToolResult> {
         contract::run("get_market", async {
             let resp = self
                 .backend
                 .market_data("get_market")?
-                .get_market(market, date)
+                .get_market(market, date.map(|d| d.0))
                 .await?;
-            Ok(contract::rest(resp))
+            contract::rest(resp)
         })
         .await
     }
@@ -533,7 +548,7 @@ impl SchwabMcp {
     async fn get_account_numbers(&self) -> McpResult<ToolResult> {
         contract::run("get_account_numbers", async {
             let resp = self.backend.account_numbers().await?;
-            Ok(contract::envelope(self.backend.source(), resp))
+            contract::envelope(self.backend.source(), resp)
         })
         .await
     }
@@ -549,7 +564,7 @@ impl SchwabMcp {
     async fn get_accounts(&self, include_positions: bool) -> McpResult<ToolResult> {
         contract::run("get_accounts", async {
             let resp = self.backend.accounts(include_positions).await?;
-            Ok(contract::envelope(self.backend.source(), resp))
+            contract::envelope(self.backend.source(), resp)
         })
         .await
     }
@@ -572,7 +587,7 @@ impl SchwabMcp {
                 .backend
                 .account(&account_hash, include_positions)
                 .await?;
-            Ok(contract::envelope(self.backend.source(), resp))
+            contract::envelope(self.backend.source(), resp)
         })
         .await
     }
@@ -607,10 +622,7 @@ impl SchwabMcp {
                 limit,
                 projection::budget(),
             )?;
-            Ok(contract::envelope(
-                self.backend.source(),
-                page.into_payload()?,
-            ))
+            contract::envelope(self.backend.source(), page.into_payload()?)
         })
         .await
     }
@@ -634,7 +646,7 @@ impl SchwabMcp {
     async fn get_portfolio_summary(&self, account_hash: String) -> McpResult<ToolResult> {
         contract::run("get_portfolio_summary", async {
             let summary = portfolio::collect(&self.backend, &account_hash).await?;
-            Ok(contract::envelope(self.backend.source(), summary))
+            contract::envelope(self.backend.source(), summary)
         })
         .await
     }
@@ -651,7 +663,7 @@ impl SchwabMcp {
     async fn get_user_preferences(&self) -> McpResult<ToolResult> {
         contract::run("get_user_preferences", async {
             let resp = self.backend.user_preferences().await?;
-            Ok(contract::rest(resp))
+            contract::rest(resp)
         })
         .await
     }
@@ -671,7 +683,7 @@ impl SchwabMcp {
     async fn get_order(&self, account_hash: String, order_id: String) -> McpResult<ToolResult> {
         contract::run("get_order", async {
             let resp = self.backend.order(&account_hash, &order_id).await?;
-            Ok(contract::envelope(self.backend.source(), resp))
+            contract::envelope(self.backend.source(), resp)
         })
         .await
     }
@@ -701,7 +713,7 @@ impl SchwabMcp {
         contract::run("get_order_status", async {
             let report =
                 order_status::report(&self.backend, &account_hash, &order_id, wait_ms).await?;
-            Ok(contract::envelope(self.backend.source(), report))
+            contract::envelope(self.backend.source(), report)
         })
         .await
     }
@@ -730,7 +742,7 @@ impl SchwabMcp {
                 .map_err(ToolFailure::invalid_arguments)?;
             params.validate().map_err(ToolFailure::from)?;
             let resp = self.backend.account_orders(&account_hash, &params).await?;
-            Ok(contract::envelope(self.backend.source(), resp))
+            contract::envelope(self.backend.source(), resp)
         })
         .await
     }
@@ -754,7 +766,7 @@ impl SchwabMcp {
                 .map_err(ToolFailure::invalid_arguments)?;
             params.validate().map_err(ToolFailure::from)?;
             let resp = self.backend.all_orders(&params).await?;
-            Ok(contract::envelope(self.backend.source(), resp))
+            contract::envelope(self.backend.source(), resp)
         })
         .await
     }
@@ -794,10 +806,7 @@ impl SchwabMcp {
                 limit,
                 projection::budget(),
             )?;
-            Ok(contract::envelope(
-                self.backend.source(),
-                page.into_payload()?,
-            ))
+            contract::envelope(self.backend.source(), page.into_payload()?)
         })
         .await
     }
@@ -949,7 +958,7 @@ impl SchwabMcp {
                 .into_params(self.backend.now().await?)
                 .map_err(ToolFailure::invalid_arguments)?;
             let resp = self.backend.transactions(&account_hash, &params).await?;
-            Ok(contract::rest(resp))
+            contract::rest(resp)
         })
         .await
     }
@@ -984,7 +993,7 @@ impl SchwabMcp {
                 limit,
                 projection::budget(),
             )?;
-            Ok(contract::rest(page.into_payload()?))
+            contract::rest(page.into_payload()?)
         })
         .await
     }
@@ -1006,7 +1015,7 @@ impl SchwabMcp {
                 .backend
                 .transaction(&account_hash, &transaction_id)
                 .await?;
-            Ok(contract::rest(resp))
+            contract::rest(resp)
         })
         .await
     }
@@ -1095,7 +1104,7 @@ impl SchwabMcp {
     ) -> McpResult<ToolResult> {
         contract::run("preview_order", async {
             let resp = self.backend.preview_order(&account_hash, &order).await?;
-            Ok(contract::rest(resp))
+            contract::rest(resp)
         })
         .await
     }
@@ -1141,7 +1150,7 @@ impl SchwabMcp {
             journal::check_rationale(rationale.as_deref())?;
             policy::approval_wait(&json!({ "wait_ms": wait_ms }))?;
             let resp = self.backend.place_order(&account_hash, &order).await?;
-            Ok(contract::envelope(self.backend.source(), resp))
+            contract::envelope(self.backend.source(), resp)
         })
         .await
     }
@@ -1165,14 +1174,14 @@ impl SchwabMcp {
             self.switches.require("cancel_order")?;
             journal::check_rationale(rationale.as_deref())?;
             self.backend.cancel_order(&account_hash, &order_id).await?;
-            Ok(contract::envelope(
+            contract::envelope(
                 self.backend.source(),
                 json!({
                     "status": "canceled",
                     "account_hash": account_hash,
                     "order_id": order_id,
                 }),
-            ))
+            )
         })
         .await
     }
@@ -1204,7 +1213,7 @@ impl SchwabMcp {
                 .backend
                 .replace_order(&account_hash, &order_id, &order)
                 .await?;
-            Ok(contract::envelope(self.backend.source(), resp))
+            contract::envelope(self.backend.source(), resp)
         })
         .await
     }
@@ -1223,7 +1232,7 @@ impl SchwabMcp {
     #[tool(
         read_only = false,
         destructive = true,
-        idempotent = false,
+        idempotent = true,
         open_world = true
     )]
     async fn stream_connect(&self) -> McpResult<ToolResult> {
@@ -1259,7 +1268,7 @@ impl SchwabMcp {
     #[tool(
         read_only = false,
         destructive = true,
-        idempotent = false,
+        idempotent = true,
         open_world = true
     )]
     async fn stream_disconnect(&self) -> McpResult<ToolResult> {
@@ -1413,17 +1422,17 @@ impl SchwabMcp {
                 self.cache.observe_live(&client.status());
             }
             if matches!(service, StreamService::AcctActivity) {
-                return Ok(contract::envelope(Source::StreamCache, self.cache.events()));
+                return contract::envelope(Source::StreamCache, self.cache.events());
             }
             let snap = self.cache.snapshot(service.as_str(), keys.as_deref());
-            Ok(contract::envelope(
+            contract::envelope(
                 Source::StreamCache,
                 json!({
                     "service": service.as_str(),
                     "count": snap.len(),
                     "entries": snap,
                 }),
-            ))
+            )
         })
         .await
     }
@@ -1493,7 +1502,7 @@ impl SchwabMcp {
                     std::time::Duration::from_millis(ms),
                 )
                 .await;
-            Ok(contract::envelope(Source::StreamCache, payload))
+            contract::envelope(Source::StreamCache, payload)
         })
         .await
     }

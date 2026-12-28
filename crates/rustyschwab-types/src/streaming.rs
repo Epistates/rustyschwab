@@ -19,7 +19,7 @@
 //! ([`DataContent::fields`](crate::streaming::DataContent::fields));
 //! [`DataItem::decode`](crate::streaming::DataItem::decode) and the
 //! per-service `from_content` constructors turn them into
-//! [`StreamPayload`](crate::streaming::StreamPayload) values with named fields.
+//! [`StreamPayload`] values with named fields.
 
 mod payload;
 
@@ -103,16 +103,62 @@ impl std::fmt::Debug for StreamParameters {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 #[non_exhaustive]
 pub enum StreamMessage {
-    #[serde(skip_deserializing)]
     State(StreamStatus),
     Response(StreamResponse),
     Data(StreamData),
     Notify(StreamNotify),
+}
+
+impl<'de> Deserialize<'de> for StreamMessage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FrameVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for FrameVisitor {
+            type Value = StreamMessage;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a stream frame object containing 'data', 'notify', or 'response'")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut found: Option<StreamMessage> = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "data" if found.is_none() => {
+                            let data = map.next_value()?;
+                            found = Some(StreamMessage::Data(StreamData { data }));
+                        }
+                        "notify" if found.is_none() => {
+                            let notify = map.next_value()?;
+                            found = Some(StreamMessage::Notify(StreamNotify { notify }));
+                        }
+                        "response" if found.is_none() => {
+                            let response = map.next_value()?;
+                            found = Some(StreamMessage::Response(StreamResponse { response }));
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                found.ok_or_else(|| {
+                    serde::de::Error::custom(
+                        "expected stream frame containing 'data', 'notify', or 'response'",
+                    )
+                })
+            }
+        }
+
+        deserializer.deserialize_map(FrameVisitor)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,13 +181,17 @@ pub struct ResponseItem {
     pub service: String,
     #[serde(default)]
     pub command: String,
-    #[serde(default, deserialize_with = "crate::common::id")]
+    #[serde(default, deserialize_with = "id_or_null")]
     pub requestid: String,
     #[serde(default, rename = "SchwabClientCorrelId")]
     pub schwab_client_correl_id: String,
     #[serde(default)]
     pub timestamp: i64,
     pub content: ResponseContent,
+}
+
+fn id_or_null<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    Ok(crate::common::optional_id(de)?.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,7 +287,7 @@ pub enum StreamService {
 }
 
 impl StreamService {
-    pub fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             StreamService::Admin => "ADMIN",
             StreamService::LeveloneEquities => "LEVELONE_EQUITIES",

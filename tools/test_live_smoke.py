@@ -25,13 +25,32 @@ from live_smoke import (
 class HelperTests(unittest.TestCase):
     def test_far_limit_price_rounds_down_to_a_valid_tick(self):
         self.assertEqual(far_limit_price(Decimal("12.37")), Decimal("6.18"))
-        self.assertEqual(far_limit_price(Decimal("1.50")), Decimal("0.7500"))
-        self.assertEqual(far_limit_price(Decimal("0.01")), Decimal("0.01"))
-        with self.assertRaises(ValueError):
-            far_limit_price(Decimal(0))
+        self.assertEqual(far_limit_price(Decimal("2.00")), Decimal("1.00"))
+        for bad in (Decimal(0), Decimal("-1"), Decimal("1.99"), Decimal("1.50")):
+            with self.assertRaises(ValueError):
+                far_limit_price(bad)
 
-    def test_redact_keeps_only_the_last_four(self):
-        self.assertEqual(redact("acct ABCDEF123456 failed", ["ABCDEF123456"]), "acct …3456 failed")
+    def test_redact_hides_secrets_tokens_and_url_encoded_forms(self):
+        self.assertEqual(
+            redact("token=abc+def/123 failed", ["abc+def/123"]),
+            "token=[redacted] failed",
+        )
+        self.assertEqual(
+            redact("url=abc%2Bdef%2F123", ["abc+def/123"]),
+            "url=[redacted]",
+        )
+        self.assertEqual(
+            redact("pin=1234 leaked", ["1234"]),
+            "pin=[redacted] leaked",
+        )
+        self.assertEqual(
+            redact("acct ABCDEF123456 failed", [], display_accounts=["ABCDEF123456"]),
+            "acct …3456 failed",
+        )
+        self.assertEqual(
+            redact("acct 99 failed", [], display_accounts=["99"]),
+            "acct [redacted] failed",
+        )
         self.assertEqual(redact("nothing", ["", "zzzz"]), "nothing")
 
     def test_open_buys_include_children_and_skip_terminal_orders(self):

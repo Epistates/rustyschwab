@@ -670,3 +670,84 @@ async def test_periodic_ticks_count_each_session_once_with_a_close_margin() -> N
         max_sessions=2,
     )
     assert len(days) == 2
+
+
+async def test_fixed_schedule_handles_dst_spring_forward_safely() -> None:
+    from rustyschwab.schedule import FixedSchedule
+
+    spring = date(2026, 3, 8)  # America/New_York skips 02:00-03:00 (a Sunday).
+    # Start inside the skipped hour, end after it: snaps start to 03:00 EDT.
+    sched = FixedSchedule(start_time=time(2, 30), stop_time=time(3, 15), on_days=(6,))
+    (window,) = await sched.windows(spring)
+    assert window.start == datetime(2026, 3, 8, 7, 0, tzinfo=timezone.utc)
+    assert window.end == datetime(2026, 3, 8, 7, 15, tzinfo=timezone.utc)
+
+    # Both bounds inside the skipped hour: no window exists.
+    empty = FixedSchedule(start_time=time(2, 15), stop_time=time(2, 45), on_days=(6,))
+    assert await empty.windows(spring) == []
+
+
+async def test_periodic_jumps_over_many_missed_ticks_in_o1() -> None:
+    from rustyschwab.schedule import run_periodic_during_market_hours
+
+    now = [datetime(2026, 12, 14, 14, 30, tzinfo=timezone.utc)]
+    ran = 0
+
+    async def sleep(seconds: float) -> None:
+        now[0] += timedelta(seconds=seconds)
+
+    class Hours:
+        async def market_hours(self, _market: str, date: Any = None) -> dict[str, Any]:
+            return open_day(date.isoformat(), offset="-05:00")
+
+    async def slow_task(_client: Any, _window: Any) -> None:
+        nonlocal ran
+        ran += 1
+        # Jump 3 hours forward in a single invocation with 1s interval.
+        now[0] += timedelta(hours=3)
+
+    count = await run_periodic_during_market_hours(
+        Hours(),
+        slow_task,
+        interval=1.0,
+        clock=lambda: now[0],
+        sleep=sleep,
+        max_runs=2,
+    )
+    assert count == 2 and ran == 2
+
+
+async def test_scheduler_bounds_start_stream_by_window_end() -> None:
+    from rustyschwab.schedule import SessionWindow, _Scheduler
+
+    start = datetime(2026, 12, 14, 14, 30, tzinfo=timezone.utc)
+    end = start + timedelta(milliseconds=100)
+    window = SessionWindow(start, end, ("regularMarket",))
+
+    async def hanging_stream(_client: Any) -> Any:
+        await asyncio.sleep(10)
+
+    class DummySource:
+        lookback = 0
+
+        async def windows(self, _day: date) -> list[SessionWindow]:
+            return [window]
+
+    scheduler = _Scheduler(
+        DummySource(),
+        None,
+        hanging_stream,
+        lambda _msg: None,
+        receiver_kwargs=None,
+        lead=timedelta(0),
+        tz="UTC",
+        clock=None,
+        sleep=None,
+        on_error="log",
+        max_sessions=1,
+        lookahead_days=1,
+        retry_initial=0.1,
+        retry_max=1.0,
+        drain_timeout=0.1,
+    )
+    await asyncio.wait_for(scheduler.run_window(window), timeout=2.0)

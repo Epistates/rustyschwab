@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rustyschwab_types::trading::{Order, OrderActivityType, OrderLeg, OrderStatus};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -103,7 +103,7 @@ pub(crate) fn leg(leg: &OrderLeg) -> Map<String, Value> {
 
 /// Schwab writes order times as `2025-01-15T14:31:22+0000`; accept the
 /// RFC 3339 spellings too.
-fn parse_time(text: &str) -> Option<DateTime<Utc>> {
+fn parse_time(text: &str) -> Option<Timestamp> {
     rustyschwab_types::common::parse_schwab_time(text).ok()
 }
 

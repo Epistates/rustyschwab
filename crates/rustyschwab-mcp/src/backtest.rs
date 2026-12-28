@@ -39,10 +39,11 @@ const MAX_BARS_PER_SYMBOL: usize = 25_000;
 const MAX_TOTAL_BARS: usize = 100_000;
 /// Explicit `signals` orders in one run.
 const MAX_SIGNALS: usize = 10_000;
-/// Wall-clock time the replay may take before the run is refused. A bar time
-/// costs 2-3 ms (two durable SQLite commits), so this admits roughly 20,000
-/// bar times; it keeps one call from holding the server for minutes and returns
-/// a clear refusal before a typical client gives up on the call.
+/// Wall-clock time the replay may take before the run is refused. A release
+/// build replays a bar time in about 0.15 ms, so [`MAX_TOTAL_BARS`] binds
+/// long before this does; it is a backstop against a slow or contended disk
+/// (each bar time is two durable SQLite commits) holding the server for
+/// minutes, and returns a clear refusal before a typical client gives up.
 const REPLAY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_REJECTIONS_RECORDED: usize = 20;
 const MAX_BATCH: usize = 10_000;
@@ -65,6 +66,17 @@ impl BacktestCandle {
         if prices.iter().any(|p| !p.is_finite() || *p <= 0.0) || self.volume < 0 {
             return Err(ToolFailure::invalid_arguments(format!(
                 "Invalid candle at {}: prices must be finite and positive, volume non-negative",
+                self.datetime
+            )));
+        }
+        if self.high < self.low
+            || self.high < self.open
+            || self.high < self.close
+            || self.low > self.open
+            || self.low > self.close
+        {
+            return Err(ToolFailure::invalid_arguments(format!(
+                "Invalid OHLC invariants at {}: require low <= open, close <= high",
                 self.datetime
             )));
         }
@@ -188,7 +200,7 @@ pub enum BacktestStrategy {
         #[schemars(with = "DecimalString")]
         position_size: Decimal,
     },
-    /// Buy on the first bar (fixed `position_size` or maximum whole shares within 95% of cash) and hold.
+    /// Buy on the first bar (fixed `position_size` or maximum whole shares within 90% of cash per symbol) and hold.
     BuyAndHold {
         #[serde(default, deserialize_with = "exact_decimal::option::deserialize")]
         #[schemars(with = "Option<DecimalString>")]
@@ -498,6 +510,9 @@ fn validate_signal_times(
     Ok(())
 }
 
+/// The largest `candle_ms` accepted by [`SyntheticBbo`]: 31 days.
+const MAX_CANDLE_MS: i64 = 31 * 86_400_000;
+
 /// The venue's bounds on the simulation knobs, checked here so a refusal
 /// names the field. [`PaperBroker::open`] enforces the same bounds.
 fn validate_simulation(sim: &BacktestSimulation) -> Result<(), ToolFailure> {
@@ -511,6 +526,15 @@ fn validate_simulation(sim: &BacktestSimulation) -> Result<(), ToolFailure> {
             _ => Ok(()),
         }
     };
+    if let Some(ms) = sim.candle_ms
+        && !(4..=MAX_CANDLE_MS).contains(&ms)
+    {
+        return Err(ToolFailure::invalid_arguments(format!(
+            "simulation.candle_ms must be between 4 and {MAX_CANDLE_MS}"
+        )));
+    }
+    within(sim.spread_bps, "spread_bps", 1000)?;
+    within(sim.participation_bps, "participation_bps", 10_000)?;
     within(sim.slippage_bps, "slippage_bps", 100)?;
     within(sim.market_collar_bps, "market_collar_bps", 1000)?;
     within(sim.fee_per_share, "fee_per_share", 1)?;
@@ -523,6 +547,16 @@ fn validate_simulation(sim: &BacktestSimulation) -> Result<(), ToolFailure> {
         return Err(ToolFailure::invalid_arguments(
             "simulation.execution_latency_ms must be between 0 and 60000",
         ));
+    }
+    Ok(())
+}
+
+fn check_unique_timestamps(symbol: &str, bars: &[Candle]) -> Result<(), ToolFailure> {
+    if let Some(pair) = bars.windows(2).find(|w| w[0].datetime == w[1].datetime) {
+        return Err(ToolFailure::invalid_arguments(format!(
+            "{symbol} has duplicate candle timestamp {}",
+            pair[0].datetime
+        )));
     }
     Ok(())
 }
@@ -563,6 +597,11 @@ async fn run_within(
     };
     let mut total_bars = 0_usize;
 
+    if request.candles.is_some() && request.history.is_some() {
+        return Err(ToolFailure::invalid_arguments(
+            "Provide either `candles` or `history`, not both",
+        ));
+    }
     let mut histories: Vec<PriceHistoryResponse> = Vec::with_capacity(symbols.len());
     if let Some(inline) = request.candles {
         let upper_map: BTreeMap<String, Vec<BacktestCandle>> = inline
@@ -591,6 +630,7 @@ async fn run_within(
                 .map(BacktestCandle::into_candle)
                 .collect::<Result<_, _>>()?;
             bars.sort_by_key(|c| c.datetime);
+            check_unique_timestamps(symbol, &bars)?;
             histories.push(PriceHistoryResponse::new(symbol.clone(), bars));
         }
     } else {
@@ -613,6 +653,7 @@ async fn run_within(
                 .map_err(ToolFailure::invalid_arguments)?;
             let mut resp = client.get_price_history(&params).await?;
             resp.candles.sort_by_key(|c| c.datetime);
+            check_unique_timestamps(symbol, &resp.candles)?;
             if resp.candles.len() > MAX_BARS_PER_SYMBOL {
                 return Err(ToolFailure::invalid_arguments(format!(
                     "{symbol} returned {} candles; max is {MAX_BARS_PER_SYMBOL}",
@@ -948,7 +989,7 @@ async fn run_within(
                 }
             }
             BacktestStrategy::BuyAndHold { position_size } => {
-                let alloc = snap.available_cash / Decimal::from(symbols.len().max(1));
+                let alloc = starting_cash / Decimal::from(symbols.len().max(1));
                 for (symbol, candle) in bar_list {
                     if !bought_once.insert(symbol.clone()) {
                         continue;
@@ -1074,7 +1115,7 @@ async fn run_within(
         }),
     );
 
-    Ok(contract::envelope(Source::Paper, Value::Object(out)))
+    contract::envelope(Source::Paper, Value::Object(out))
 }
 
 #[cfg(test)]
@@ -1216,6 +1257,145 @@ mod tests {
         );
         // The same run inside the default budget completes.
         assert!(run(&backend, request()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn validates_ohlc_duplicates_simulation_and_mutual_exclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = offline_backend(dir.path());
+        let base = 1_767_625_200_000_i64;
+        let bar = |t: i64, o: f64, h: f64, l: f64, c: f64| BacktestCandle {
+            datetime: t,
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: 10_000,
+        };
+        let run_inline = |candles: Vec<BacktestCandle>,
+                          history: Option<BacktestHistoryOptions>,
+                          simulation: Option<BacktestSimulation>| {
+            let req = BacktestRequest {
+                symbols: vec!["AAPL".into()],
+                strategy: BacktestStrategy::BuyAndHold {
+                    position_size: None,
+                },
+                history,
+                candles: Some(BTreeMap::from([("AAPL".to_owned(), candles)])),
+                starting_cash: None,
+                simulation,
+            };
+            run(&backend, req)
+        };
+        // Mutual exclusion
+        assert!(
+            run_inline(
+                vec![bar(base, 100.0, 101.0, 99.0, 100.0)],
+                Some(BacktestHistoryOptions::default()),
+                None,
+            )
+            .await
+            .is_err()
+        );
+        // OHLC violation
+        assert!(
+            run_inline(vec![bar(base, 100.0, 99.0, 98.0, 99.0)], None, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            run_inline(vec![bar(base, 100.0, 101.0, 100.5, 100.5)], None, None)
+                .await
+                .is_err()
+        );
+        // Duplicate timestamps
+        assert!(
+            run_inline(
+                vec![
+                    bar(base, 100.0, 101.0, 99.0, 100.0),
+                    bar(base, 100.0, 101.0, 99.0, 100.0),
+                ],
+                None,
+                None,
+            )
+            .await
+            .is_err()
+        );
+        // Invalid candle_ms / spread_bps / participation_bps
+        for bad_sim in [
+            BacktestSimulation {
+                candle_ms: Some(0),
+                ..Default::default()
+            },
+            BacktestSimulation {
+                candle_ms: Some(MAX_CANDLE_MS + 1),
+                ..Default::default()
+            },
+            BacktestSimulation {
+                spread_bps: Some(Decimal::from(1001)),
+                ..Default::default()
+            },
+            BacktestSimulation {
+                participation_bps: Some(Decimal::from(-1)),
+                ..Default::default()
+            },
+            BacktestSimulation {
+                participation_bps: Some(Decimal::from(10_001)),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                run_inline(
+                    vec![bar(base, 100.0, 101.0, 99.0, 100.0)],
+                    None,
+                    Some(bad_sim),
+                )
+                .await
+                .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn buy_and_hold_splits_starting_cash_equally_across_symbols() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = offline_backend(dir.path());
+        let base = 1_767_625_200_000_i64;
+        let bars = |offset: i64| {
+            (0..4)
+                .map(|i| BacktestCandle {
+                    datetime: base + (i + offset) * 60_000,
+                    open: 100.0,
+                    high: 100.5,
+                    low: 99.5,
+                    close: 100.0,
+                    volume: 100_000,
+                })
+                .collect::<Vec<_>>()
+        };
+        let req = BacktestRequest {
+            symbols: vec!["AAA".into(), "BBB".into()],
+            strategy: BacktestStrategy::BuyAndHold {
+                position_size: None,
+            },
+            history: None,
+            candles: Some(BTreeMap::from([
+                ("AAA".to_owned(), bars(0)),
+                // Staggered start: BBB enters after AAA's cash is already committed.
+                ("BBB".to_owned(), bars(2)),
+            ])),
+            starting_cash: Some(Decimal::from(10_000)),
+            simulation: Some(BacktestSimulation {
+                execution_latency_ms: Some(0),
+                ..Default::default()
+            }),
+        };
+        let res = run(&backend, req).await.unwrap();
+        assert_eq!(res["data"]["fills"], 2, "{res}");
+        // Starting cash $10k / 2 symbols * 90% / $100 = 45 shares each (90 total).
+        // With 2 bps spread (1 bp = $0.01/share half-spread), mark-to-close unrealized
+        // PnL is 90 * -$0.01 = -$0.90 (vs -$0.69 if BBB saw remaining cash).
+        assert_eq!(res["data"]["unrealizedPnl"], "-0.90", "{res}");
     }
 
     #[tokio::test]

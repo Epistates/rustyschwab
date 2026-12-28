@@ -31,26 +31,74 @@ const MAX_PARSED_BYTES: usize = 64 * 1024;
 /// Characters of a refusal's message kept in the note.
 const MAX_MESSAGE_CHARS: usize = 300;
 
-/// Note one call of `tool` by `principal` in `journal`, on its own task.
-pub(crate) fn note(
-    journal: &OrderJournal,
-    principal: &str,
-    tool: &str,
-    arguments: Value,
-    result: &McpResult<ToolResult>,
-    took: Duration,
-) {
-    let payload = describe(tool, arguments, result, took);
-    let journal = journal.clone();
-    let principal = principal.to_owned();
-    tokio::spawn(async move {
-        if let Err(e) = journal
-            .record_activity(&principal, TOOL_CALL, payload)
-            .await
+/// Maximum queued activity notes before new notes are dropped rather than
+/// growing memory without bound.
+const QUEUE_CAPACITY: usize = 256;
+
+struct Entry {
+    journal: OrderJournal,
+    principal: String,
+    payload: Value,
+}
+
+/// Bounded background recorder for live activity entries.
+#[derive(Clone)]
+pub(crate) struct Recorder {
+    tx: Option<tokio::sync::mpsc::Sender<Entry>>,
+}
+
+impl std::fmt::Debug for Recorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recorder")
+            .field("enabled", &self.tx.is_some())
+            .finish()
+    }
+}
+
+impl Recorder {
+    pub(crate) fn new() -> Self {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return Self { tx: None };
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Entry>(QUEUE_CAPACITY);
+        handle.spawn(async move {
+            while let Some(entry) = rx.recv().await {
+                if let Err(e) = entry
+                    .journal
+                    .record_activity(&entry.principal, TOOL_CALL, entry.payload)
+                    .await
+                {
+                    tracing::debug!(error = %e, "a tool call was not noted in the activity log");
+                }
+            }
+        });
+        Self { tx: Some(tx) }
+    }
+
+    pub(crate) fn note(
+        &self,
+        journal: &OrderJournal,
+        principal: &str,
+        tool: &str,
+        arguments: Value,
+        result: &McpResult<ToolResult>,
+        took: Duration,
+    ) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        let payload = describe(tool, arguments, result, took);
+        if tx
+            .try_send(Entry {
+                journal: journal.clone(),
+                principal: principal.to_owned(),
+                payload,
+            })
+            .is_err()
         {
-            tracing::debug!(error = %e, "a tool call was not noted in the activity log");
+            tracing::debug!("activity log queue full or closed; dropping tool_call note");
         }
-    });
+    }
 }
 
 /// The `tool_call` payload: `tool`, `arguments`, `outcome` (`ok`, a failure
@@ -58,10 +106,11 @@ pub(crate) fn note(
 /// `source` and `orderId`.
 pub fn describe(
     tool: &str,
-    arguments: Value,
+    mut arguments: Value,
     result: &McpResult<ToolResult>,
     took: Duration,
 ) -> Value {
+    crate::redact::apply(&mut arguments);
     let arguments = match serde_json::to_string(&arguments) {
         Ok(text) if text.len() <= MAX_ARGUMENT_BYTES => arguments,
         Ok(text) => json!({"omittedBytes": text.len()}),
@@ -72,7 +121,11 @@ pub fn describe(
         "arguments": arguments,
         "durationMs": u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
     });
-    let clip = |text: &str| text.chars().take(MAX_MESSAGE_CHARS).collect::<String>();
+    let clip = |text: &str| {
+        crate::redact::mask_accounts_in_text(
+            &text.chars().take(MAX_MESSAGE_CHARS).collect::<String>(),
+        )
+    };
     match result {
         // An answer is the envelope as text; a large one (a chain, a
         // history) is not worth parsing for a note.
@@ -151,5 +204,26 @@ mod tests {
             Duration::ZERO,
         );
         assert!(big["arguments"]["omittedBytes"].as_u64().unwrap() > MAX_ARGUMENT_BYTES as u64);
+    }
+
+    #[test]
+    fn redacts_sensitive_arguments_and_protocol_errors() {
+        let described = describe(
+            "place_order",
+            json!({
+                "accountNumber": "123456789",
+                "access_token": "secret",
+                "description": "from 1234-5678"
+            }),
+            &Err(turbomcp::McpError::internal("failed for account 123456789")),
+            Duration::from_millis(5),
+        );
+        assert!(described["arguments"].get("access_token").is_none());
+        assert_eq!(described["arguments"]["accountNumber"], "***6789");
+        assert_eq!(described["arguments"]["description"], "from ***5678");
+        assert_eq!(described["outcome"], "protocol_error");
+        let msg = described["message"].as_str().unwrap();
+        assert!(!msg.contains("123456789"), "{msg}");
+        assert!(msg.contains("***6789"), "{msg}");
     }
 }

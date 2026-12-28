@@ -3,6 +3,7 @@ keep its orders, fills and account in step with the venue."""
 
 from __future__ import annotations
 
+import asyncio
 import time
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Protocol
@@ -232,6 +233,8 @@ class LiveVenue:
     # has not published yet before it is settled without them. Timed, not
     # counted, so a burst of account-activity syncs cannot use it up at once.
     _FILL_GRACE_SECONDS = 10.0
+    # The most order reads one sync has in flight at once.
+    _MAX_CONCURRENT_READS = 8
 
     def __init__(
         self,
@@ -245,6 +248,7 @@ class LiveVenue:
         self._sync_existing_orders = sync_existing_orders
         self._initialized = False
         self._seen: set[str] = set()
+        self._seen_by_order: dict[str, set[str]] = {}
         self._fill_grace: dict[str, float] = {}
 
     async def submit(self, order: Mapping[str, Any]) -> str | None:
@@ -285,6 +289,9 @@ class LiveVenue:
             tag = str(order.get("tag") or f"broker-{order_id}")
             if tag in tc.orders:
                 continue
+            seen_legs = list(self._execution_legs(order_id, order))
+            sum_of_seen = sum((dec(leg["quantity"]) for _, leg in seen_legs), Decimal(0))
+            reported_filled = dec(order.get("filledQuantity") or 0)
             tracked = TrackedOrder(
                 tag=tag,
                 symbol=symbol,
@@ -294,12 +301,15 @@ class LiveVenue:
                 placed_at=_epoch_ms(order.get("enteredTime")),
                 status=status,
                 order_id=order_id,
-                filled_quantity=dec(order.get("filledQuantity") or 0),
+                filled_quantity=max(reported_filled, sum_of_seen),
                 updated_at=_epoch_ms(order.get("enteredTime")),
             )
             # Its fills so far are in `filled_quantity`: they happened before
             # this session and are not new to it.
-            self._seen.update(key for key, _ in self._execution_legs(order_id, order))
+            keys = {key for key, _ in seen_legs}
+            self._seen.update(keys)
+            if keys:
+                self._seen_by_order.setdefault(order_id, set()).update(keys)
             tc.orders[tag] = tracked
             runner.bind(tracked, order_id)
 
@@ -312,6 +322,7 @@ class LiveVenue:
             if self._sync_existing_orders:
                 await self._discover_open_orders(tc, runner)
             self._initialized = True
+        polled: list[tuple[TrackedOrder, str]] = []
         for tracked in list(tc.orders.values()):
             if not tracked.is_open or tracked.status == "PENDING":
                 continue
@@ -319,8 +330,28 @@ class LiveVenue:
                 await self._find(tracked, runner)
                 if tracked.order_id is None:
                     continue
-            order = await self.client.order(self.account_hash, tracked.order_id)
-            fills = self._new_fills(runner, tracked.order_id, order)
+            polled.append((tracked, tracked.order_id))
+        # The reads go out together, so a sync costs about one round trip
+        # however many orders are open, and the caller's lock is held that
+        # long. They are applied one at a time, in order; one that failed is
+        # skipped and its error raised once the others are applied.
+        limit = asyncio.Semaphore(self._MAX_CONCURRENT_READS)
+
+        async def read(order_id: str) -> Mapping[str, Any]:
+            async with limit:
+                return await self.client.order(self.account_hash, order_id)
+
+        reads = await asyncio.gather(
+            *(read(order_id) for _, order_id in polled), return_exceptions=True
+        )
+        failure: Exception | None = None
+        for (tracked, order_id), order in zip(polled, reads, strict=True):
+            if isinstance(order, BaseException):
+                if not isinstance(order, Exception):
+                    raise order
+                failure = failure or order
+                continue
+            fills = self._new_fills(runner, order_id, order)
             fills.sort(key=lambda fill: fill["time"])
             await runner.record_fills(fills)
             status = str(order.get("status") or tracked.status)
@@ -334,12 +365,17 @@ class LiveVenue:
             # the filled quantity, keep polling for up to _FILL_GRACE_SECONDS
             # before settling the order without the rest.
             if status == "FILLED" and reported_filled > tracked.filled_quantity:
-                first = self._fill_grace.setdefault(tracked.order_id, time.monotonic())
+                first = self._fill_grace.setdefault(order_id, time.monotonic())
                 if time.monotonic() - first < self._FILL_GRACE_SECONDS:
                     continue
-            self._fill_grace.pop(tracked.order_id, None)
+            self._fill_grace.pop(order_id, None)
             tracked.reason = order.get("statusDescription") or tracked.reason
             runner.settle(tracked, status, tc.now)
+            if not tracked.is_open:
+                for key in self._seen_by_order.pop(order_id, ()):
+                    self._seen.discard(key)
+        if failure is not None:
+            raise failure
 
     async def _find(self, tracked: TrackedOrder, runner: Runner) -> None:
         """Look an order whose ID never came back up by its tag."""
@@ -373,7 +409,10 @@ class LiveVenue:
             for leg_index, leg in enumerate(activity.get("executionLegs") or ()):
                 if leg.get("quantity") is None or leg.get("price") is None:
                     continue
-                yield f"{order_id}:{base}:{leg_index}", leg
+                leg_key = leg.get("legId")
+                if leg_key is None:
+                    leg_key = leg_index
+                yield f"{order_id}:{base}:{leg_key}", leg
 
     def _new_fills(self, runner: Runner, order_id: str, order: Mapping[str, Any]) -> list[Fill]:
         out = []
@@ -381,6 +420,7 @@ class LiveVenue:
             if key in self._seen:
                 continue
             self._seen.add(key)
+            self._seen_by_order.setdefault(order_id, set()).add(key)
             fill = runner.fill_for(
                 order_id, _epoch_ms(leg.get("time")), leg["quantity"], leg["price"]
             )
@@ -421,19 +461,29 @@ def apply_account(tc: Context, account: Mapping[str, Any]) -> None:
         tc._ledger_cash = dec(balances["cashBalance"])
     positions: dict[str, Decimal] = {}
     for position in securities.get("positions") or ():
-        symbol = (position.get("instrument") or {}).get("symbol")
+        instrument = position.get("instrument") or {}
+        symbol = instrument.get("symbol")
         if not symbol:
             continue
+        sym = str(symbol)
+        raw_mult = instrument.get("multiplier")
+        if raw_mult is not None and dec(raw_mult) > 0:
+            mult = dec(raw_mult)
+        elif instrument.get("assetType") == "OPTION":
+            mult = Decimal(100)
+        else:
+            mult = Decimal(1)
+        tc._multipliers[sym] = mult
         quantity = dec(position.get("longQuantity") or 0) - dec(position.get("shortQuantity") or 0)
         if quantity:
-            positions[str(symbol)] = positions.get(str(symbol), Decimal(0)) + quantity
+            positions[sym] = positions.get(sym, Decimal(0)) + quantity
         # The account's valuation marks a position the strategy gets no
         # market data for, and is refreshed on every sync; a symbol marked by
         # a candle or trade keeps that fresher price.
         if (
             position.get("marketValue") is not None
             and quantity
-            and str(symbol) not in tc._market_marked
+            and sym not in tc._market_marked
         ):
-            tc._marks[str(symbol)] = abs(dec(position["marketValue"]) / quantity)
+            tc._marks[sym] = abs(dec(position["marketValue"]) / (quantity * mult))
     tc.positions = positions

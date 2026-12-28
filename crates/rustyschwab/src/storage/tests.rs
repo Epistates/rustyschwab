@@ -768,3 +768,121 @@ fn a_process_killed_at_any_instant_leaves_no_file_or_a_complete_one() {
         assert_recovers(&dir);
     }
 }
+
+#[tokio::test]
+async fn open_connection_sets_hardening_pragmas() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDatabase::new(dir.path().join("state.json"));
+    let (trusted_schema, secure_delete): (i64, i64) = db
+        .run(|c| {
+            let trusted: i64 = c
+                .query_row("PRAGMA trusted_schema", [], |r| r.get(0))
+                .map_err(sql)?;
+            let secure: i64 = c
+                .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+                .map_err(sql)?;
+            Ok((trusted, secure))
+        })
+        .await
+        .unwrap();
+    assert_eq!(trusted_schema, 0);
+    assert_eq!(secure_delete, 1);
+}
+
+#[tokio::test]
+async fn backup_and_restore_are_atomic_and_leave_no_tmp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDatabase::new(dir.path().join("src/state.json"));
+    db.write(|c| insert(c, "marker")).await.unwrap();
+    let backup_dir = dir.path().join("backups");
+    let backup_path = backup_dir.join("state.sqlite3");
+    db.backup(backup_path.clone()).await.unwrap();
+    assert!(backup_path.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&backup_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // Restoring to a fresh path succeeds and leaves no .tmp files.
+    let restore_path = dir.path().join("restored/state.sqlite3");
+    let restored = StateDatabase::restore(backup_path.clone(), restore_path.clone())
+        .await
+        .unwrap();
+    assert!(restored.run(|c| meta::exists(c, "marker")).await.unwrap());
+    let restore_leftovers: Vec<_> = std::fs::read_dir(restore_path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(restore_leftovers.is_empty(), "{restore_leftovers:?}");
+
+    // Restoring a backup with a non-canonical order ID at current schema fails cleanly.
+    let bad_backup = backup_dir.join("bad.sqlite3");
+    std::fs::copy(&backup_path, &bad_backup).unwrap();
+    {
+        let conn = Connection::open(&bad_backup).unwrap();
+        conn.execute(
+            "INSERT INTO orders VALUES('A','007',0,'{\"orderId\":\"007\",\"status\":\"WORKING\"}')",
+            [],
+        )
+        .unwrap();
+    }
+    let bad_target = dir.path().join("bad-restored/state.sqlite3");
+    assert!(
+        StateDatabase::restore(bad_backup, bad_target.clone())
+            .await
+            .is_err()
+    );
+    assert!(!bad_target.exists());
+    if let Some(parent) = bad_target.parent().filter(|p| p.exists()) {
+        let bad_leftovers: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(bad_leftovers.is_empty(), "{bad_leftovers:?}");
+    }
+}
+
+#[test]
+fn import_legacy_ignores_duplicate_order_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("legacy.json");
+    let records = serde_json::json!({
+        "a1": {
+            "attempt_id": "a1",
+            "account": "A",
+            "operation": "place_order",
+            "request": {"tag": "dup-tag"},
+            "created_at": 1,
+            "outcome": {"status": "rejected"},
+            "dedup_key": null,
+            "armed": false
+        },
+        "a2": {
+            "attempt_id": "a2",
+            "account": "A",
+            "operation": "place_order",
+            "request": {"tag": "dup-tag"},
+            "created_at": 2,
+            "outcome": {"status": "rejected"},
+            "dedup_key": null,
+            "armed": false
+        }
+    });
+    crate::security::secure_file_write(&legacy, records.to_string().as_bytes()).unwrap();
+    let db_path = dir.path().join("state.sqlite3");
+    let mut conn = Connection::open(&db_path).unwrap();
+    migrate(&mut conn).unwrap();
+    import_legacy(&mut conn, &legacy).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM used_order_tags WHERE account='A' AND tag='dup-tag'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}

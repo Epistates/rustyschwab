@@ -236,7 +236,10 @@ pub(super) fn open_connection(path: &Path) -> Result<Connection> {
     let connection = Connection::open(path).map_err(sql)?;
     connection.busy_timeout(BUSY_TIMEOUT).map_err(sql)?;
     connection
-        .execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
+        .execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; \
+             PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;",
+        )
         .map_err(sql)?;
     Ok(connection)
 }
@@ -341,7 +344,7 @@ pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
             rusqlite::params![
                 migration.version,
                 migration.name,
-                chrono::Utc::now().timestamp_millis()
+                jiff::Timestamp::now().as_millisecond()
             ],
         )
         .map_err(sql)?;
@@ -379,7 +382,7 @@ pub(super) fn import_legacy(connection: &mut Connection, legacy: &Path) -> Resul
             .and_then(serde_json::Value::as_str)
         {
             tx.execute(
-                "INSERT INTO used_order_tags VALUES(?1,?2)",
+                "INSERT OR IGNORE INTO used_order_tags VALUES(?1,?2)",
                 rusqlite::params![record.account, tag],
             )
             .map_err(sql)?;
@@ -480,7 +483,7 @@ pub fn audit(
     subject: &str,
     payload: &serde_json::Value,
 ) -> Result<()> {
-    let at = chrono::Utc::now().timestamp_millis();
+    let at = jiff::Timestamp::now().as_millisecond();
     let payload = serde_json::to_string(payload)?;
     if !conn.is_autocommit() {
         if conn.transaction_state(None::<&str>).map_err(sql)? != rusqlite::TransactionState::Write {

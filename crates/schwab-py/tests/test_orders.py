@@ -809,3 +809,34 @@ async def test_a_template_matches_the_hand_written_order(broker: PaperBroker) ->
     assert placed["order_id"]
     working = await broker.snapshot(ACCOUNT)
     assert [o["order_id"] for o in working["working_orders"]] == [placed["order_id"]]
+
+
+def test_on_close_net_zero_and_extended_order_options() -> None:
+    moc = orders.market_on_close(
+        "AAPL",
+        10,
+        instruction="SELL",
+        release_time="2026-12-18T19:45:00Z",
+        cancel_time="2026-12-18T20:00:00Z",
+    )
+    assert moc["orderType"] == "MARKET_ON_CLOSE"
+    assert moc["orderLegCollection"][0]["instruction"] == "SELL"
+    assert "releaseTime" in moc and "cancelTime" in moc
+
+    loc = orders.limit_on_close(
+        "AAPL",
+        5,
+        "195.50",
+        activation_price="195.00",
+    )
+    assert loc["orderType"] == "LIMIT_ON_CLOSE"
+    assert loc["price"] == "195.50"
+    assert loc["activationPrice"] == "195.00"
+
+    nz = orders.net_zero(
+        [("BUY_TO_OPEN", CALL_190, 1), ("SELL_TO_OPEN", CALL_195, 1)],
+        complex_strategy="VERTICAL",
+    )
+    assert nz["orderType"] == "NET_ZERO"
+    assert nz["complexOrderStrategyType"] == "VERTICAL"
+    assert len(nz["orderLegCollection"]) == 2

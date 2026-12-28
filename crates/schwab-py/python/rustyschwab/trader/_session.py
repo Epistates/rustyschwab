@@ -102,31 +102,47 @@ def parse(message: StreamMessage) -> _Parsed:
     return parsed
 
 
+_BBO_FIELDS = ("bidPrice", "askPrice", "bidSize", "askSize")
+
+
 class _QuoteFeed:
     """Merges level-one deltas into whole quotes for the paper venue."""
 
     def __init__(self, size_multiplier: Decimal) -> None:
         self.size_multiplier = size_multiplier
         self.book: dict[str, dict[str, Any]] = {}
+        self._last_quote: dict[str, tuple[Decimal, Decimal, Decimal, Decimal]] = {}
 
     def update(self, symbol: str, at_ms: int, content: Mapping[str, Any]) -> dict[str, Any] | None:
         merged = self.book.setdefault(symbol, {})
+        bbo_present = any(
+            name in content and content[name] is not None for name in _BBO_FIELDS
+        )
         merged.update({k: v for k, v in content.items() if v is not None})
-        needed = ("bidPrice", "askPrice", "bidSize", "askSize")
-        if any(merged.get(name) is None for name in needed):
+        if not bbo_present:
+            return None
+        if any(merged.get(name) is None for name in _BBO_FIELDS):
             return None
         bid, ask = dec(merged["bidPrice"]), dec(merged["askPrice"])
-        if bid <= 0 or ask <= 0 or bid > ask:
+        bid_size = dec(merged["bidSize"]) * self.size_multiplier
+        ask_size = dec(merged["askSize"]) * self.size_multiplier
+        if bid <= 0 or ask <= 0 or bid > ask or bid_size < 0 or ask_size < 0:
             return None
+        snapshot = (bid, ask, bid_size, ask_size)
+        if self._last_quote.get(symbol) == snapshot:
+            return None
+        self._last_quote[symbol] = snapshot
+        quote_time = content.get("quoteTime")
+        source_ms = int(quote_time) if quote_time is not None else at_ms
         return {
             "kind": "quote",
             "symbol": symbol,
             # Never after the venue's clock, which is this machine's.
-            "source_at_ms": min(at_ms, now_ms()),
+            "source_at_ms": min(source_ms, now_ms()),
             "bid": str(bid),
             "ask": str(ask),
-            "bid_size": str(dec(merged["bidSize"]) * self.size_multiplier),
-            "ask_size": str(dec(merged["askSize"]) * self.size_multiplier),
+            "bid_size": str(bid_size),
+            "ask_size": str(ask_size),
         }
 
 
@@ -232,55 +248,62 @@ class Session:
 
     async def run(self, *, until: datetime | None = None) -> RunResult:
         """Run until :meth:`stop`, ``until`` or cancellation."""
+        if until is not None and (until.tzinfo is None or until.utcoffset() is None):
+            raise ValueError("until must be a timezone-aware datetime")
         directory: Path | None = None
         broker: PaperBroker | None = None
-        venue: Venue
-        if self.mode == "paper":
-            directory = self.state or Path(tempfile.mkdtemp(prefix="rustyschwab-paper-"))
-            if self.state is not None:
-                self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
-            cash = self.cash if self.cash is not None else Decimal(10_000)
-            quote_age = (
-                self.simulation.quote_max_age_ms
-                if self.simulation.quote_max_age_ms is not None
-                else 5_000
-            )
-            broker = await PaperBroker.open(
-                directory / "venue.sqlite3",
-                self.simulation.paper_config(
-                    cash, clock="wall", quote_max_age_ms=quote_age, limits=self.limits
-                ),
-            )
-            venue = PaperVenue(broker, ACCOUNT)
-        else:
-            assert self.account_hash is not None
-            venue = LiveVenue(
-                self.client,
-                self.account_hash,
-                sync_existing_orders=self.sync_existing_orders,
-            )
-            cash = Decimal(0)
-        tc = Context(self.mode, self.symbols, cash, max_candles=self.max_candles)
-        runner = Runner(self.strategy, tc, venue)
-        tc.now = now_ms()
-        if self.warmup_days > 0:
-            await self._warm_up(tc)
-        if isinstance(venue, LiveVenue):
-            await venue.sync(tc, runner)
-            tc.starting_cash = tc.equity()
-        self.tc, self.runner = tc, runner
-        feed = _QuoteFeed(self.size_multiplier)
-        calendar = MarketCalendar(self.client)
-        initial_session_open: bool | None = None
-        if broker is not None:
-            initial_session_open = await self._sync_paper_session(
-                broker, calendar, initial_session_open
-            )
-        started = self._started = now_ms()
-        stream = await self.client.open_stream(named_fields=True)
+        venue: Venue | None = None
+        tc: Context | None = None
+        runner: Runner | None = None
+        stream: Any = None
         state_lock = asyncio.Lock()
         background: list[asyncio.Task[None]] = []
+        started = 0
+        started_runner = False
         try:
+            if self.mode == "paper":
+                directory = self.state or Path(tempfile.mkdtemp(prefix="rustyschwab-paper-"))
+                if self.state is not None:
+                    self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+                cash = self.cash if self.cash is not None else Decimal(10_000)
+                quote_age = (
+                    self.simulation.quote_max_age_ms
+                    if self.simulation.quote_max_age_ms is not None
+                    else 5_000
+                )
+                broker = await PaperBroker.open(
+                    directory / "venue.sqlite3",
+                    self.simulation.paper_config(
+                        cash, clock="wall", quote_max_age_ms=quote_age, limits=self.limits
+                    ),
+                )
+                venue = PaperVenue(broker, ACCOUNT)
+            else:
+                assert self.account_hash is not None
+                venue = LiveVenue(
+                    self.client,
+                    self.account_hash,
+                    sync_existing_orders=self.sync_existing_orders,
+                )
+                cash = Decimal(0)
+            tc = Context(self.mode, self.symbols, cash, max_candles=self.max_candles)
+            runner = Runner(self.strategy, tc, venue)
+            tc.now = now_ms()
+            if self.warmup_days > 0:
+                await self._warm_up(tc)
+            if isinstance(venue, LiveVenue):
+                await venue.sync(tc, runner)
+                tc.starting_cash = tc.equity()
+            self.tc, self.runner = tc, runner
+            feed = _QuoteFeed(self.size_multiplier)
+            calendar = MarketCalendar(self.client)
+            initial_session_open: bool | None = None
+            if broker is not None:
+                initial_session_open = await self._sync_paper_session(
+                    broker, calendar, initial_session_open
+                )
+            started = self._started = now_ms()
+            stream = await self.client.open_stream(named_fields=True)
             await self._subscribe(stream)
             if broker is not None:
                 background.append(
@@ -290,6 +313,7 @@ class Session:
                 )
             if isinstance(venue, LiveVenue):
                 background.append(asyncio.create_task(self._poll(venue, tc, runner, state_lock)))
+            started_runner = True
             await runner.start()
             deadline = None if until is None else until.timestamp() * 1000
             messages = stream.__aiter__()
@@ -307,17 +331,21 @@ class Session:
         finally:
             for task in background:
                 task.cancel()
-            await asyncio.gather(*background, return_exceptions=True)
+            if background:
+                await asyncio.gather(*background, return_exceptions=True)
             try:
-                await runner.stop()
-                async with state_lock:
-                    if isinstance(venue, (PaperVenue, LiveVenue)):
-                        await venue.sync(tc, runner)
-                    runner.mark_equity()
+                if started_runner and runner is not None and tc is not None and venue is not None:
+                    await runner.stop()
+                    async with state_lock:
+                        if isinstance(venue, (PaperVenue, LiveVenue)):
+                            await venue.sync(tc, runner)
+                        runner.mark_equity()
             finally:
-                await stream.close()
+                if stream is not None:
+                    await stream.close()
                 if directory is not None and self.state is None:
                     shutil.rmtree(directory, ignore_errors=True)
+        assert tc is not None and runner is not None
         return _result(self.mode, self.symbols, tc, runner, started, self.simulation, self.state)
 
     async def _subscribe(self, stream: Any) -> None:
@@ -405,7 +433,12 @@ class Session:
         is_open = initial_open
         while True:
             await asyncio.sleep(15)
-            is_open = await self._sync_paper_session(broker, calendar, is_open)
+            try:
+                is_open = await self._sync_paper_session(broker, calendar, is_open)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("unexpected error syncing paper session")
 
     async def _poll(
         self,
@@ -526,6 +559,8 @@ async def record(
 ) -> int:
     """Write the stream to ``store`` until ``until`` (or cancellation); the
     number of payloads written."""
+    if until is not None and (until.tzinfo is None or until.utcoffset() is None):
+        raise ValueError("until must be a timezone-aware datetime")
     plan = Subscriptions(named_fields=True)
     keys = list(symbols)
     if chart:

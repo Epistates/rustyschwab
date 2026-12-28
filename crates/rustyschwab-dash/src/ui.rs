@@ -1,7 +1,6 @@
 //! Drawing the dashboard: amber on black, gains green, losses red.
 
-use chrono::Utc;
-use chrono_tz::America::New_York;
+use jiff::Timestamp;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -9,7 +8,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use rustyschwab_console::Mode;
 
-use crate::app::{App, Modal, ModeChoice, Pane, Purpose};
+use crate::app::{App, Modal, ModeChoice, Pane, Purpose, new_york};
 
 const AMBER: Color = Color::Rgb(255, 176, 0);
 const DIM: Color = Color::Rgb(150, 105, 0);
@@ -32,7 +31,46 @@ fn signed(value: Option<f64>) -> Style {
 }
 
 fn money(value: Option<f64>) -> String {
-    value.map_or_else(|| "-".into(), |v| format!("{v:.2}"))
+    value
+        .filter(|v| v.is_finite())
+        .map_or_else(|| "-".into(), |v| format!("{v:.2}"))
+}
+
+/// Remove ANSI CSI sequences, terminal control characters (C0/C1, DEL), and
+/// Unicode bidi override characters from untrusted text before rendering it.
+fn sanitize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{001B}' {
+            // Skip CSI sequence: ESC [ <params> <final byte 0x40..=0x7E>
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let code = c as u32;
+        let is_ctrl = matches!(code, 0x00..=0x1F | 0x7F..=0x9F);
+        let is_bidi = matches!(
+            code,
+            0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+        );
+        if is_bidi {
+            continue;
+        } else if is_ctrl {
+            if matches!(c, '\t' | '\n' | '\r') {
+                out.push(' ');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A pane's frame; `key` is the digit that focuses it, if any.
@@ -119,9 +157,9 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
 
 fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let s = &app.snapshot;
-    let clock = Utc::now()
-        .with_timezone(&New_York)
-        .format("%a %b %d %H:%M:%S ET");
+    let clock = Timestamp::now()
+        .to_zoned_datetime(new_york().clone())
+        .strftime("%a %b %d %H:%M:%S ET");
     let bar = Style::new()
         .fg(BLACK)
         .bg(AMBER)
@@ -138,20 +176,27 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     ];
     match &s.halt {
         Some(reason) => spans.push(Span::styled(
-            format!(" HALTED: {reason} "),
+            format!(" HALTED: {} ", sanitize(reason)),
             Style::new().fg(WHITE).bg(RED).add_modifier(Modifier::BOLD),
         )),
         None => spans.push(Span::styled(" TRADING ", Style::new().fg(BLACK).bg(GREEN))),
     }
     spans.push(Span::styled(
-        format!("  operator {}  ", s.operator),
+        format!("  operator {}  ", sanitize(&s.operator)),
         Style::new().fg(DIM),
     ));
     if !s.warnings.is_empty() {
-        spans.push(Span::styled(
-            format!(" {} warning(s): {} ", s.warnings.len(), s.warnings[0]),
-            Style::new().fg(RED),
-        ));
+        let label = if s.warnings.len() == 1 {
+            format!(" 1 warning: {} ", sanitize(&s.warnings[0]))
+        } else {
+            format!(
+                " {} warnings (+{} more): {} ",
+                s.warnings.len(),
+                s.warnings.len() - 1,
+                sanitize(&s.warnings[0])
+            )
+        };
+        spans.push(Span::styled(label, Style::new().fg(RED)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)).style(amber()), area);
 }
@@ -167,14 +212,14 @@ fn render_agents(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 || "policy".to_owned(),
                 |g| {
                     g.until
-                        .and_then(chrono::DateTime::from_timestamp_millis)
+                        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
                         .map_or_else(
                             || format!("by {} GTC", g.operator),
                             |at| {
                                 format!(
                                     "by {} to {}",
                                     g.operator,
-                                    at.with_timezone(&New_York).format("%H:%M")
+                                    at.to_zoned_datetime(new_york().clone()).strftime("%H:%M")
                                 )
                             },
                         )
@@ -183,7 +228,10 @@ fn render_agents(frame: &mut Frame<'_>, app: &App, area: Rect) {
             let dead_man = p.dead_man.as_ref().map_or_else(
                 || Cell::from("-"),
                 |d| {
-                    let elapsed = (Utc::now() - app.snapshot.at).num_seconds().max(0) as u64;
+                    let elapsed = Timestamp::now()
+                        .duration_since(app.snapshot.at)
+                        .as_secs()
+                        .max(0) as u64;
                     let remaining = d.seconds_left.saturating_sub(elapsed);
                     let style = if remaining < 60 {
                         Style::new().fg(RED).add_modifier(Modifier::BOLD)
@@ -214,7 +262,7 @@ fn render_agents(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     }
                 },
                 |at| {
-                    let ago = (Utc::now() - at).num_seconds().max(0);
+                    let ago = Timestamp::now().duration_since(at).as_secs().max(0);
                     format!("{ago}s ago")
                 },
             );
@@ -278,11 +326,18 @@ fn render_tape(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .rev()
         .map(|a| {
             Row::new(vec![
-                Cell::from(a.at.with_timezone(&New_York).format("%H:%M:%S").to_string()),
-                Cell::from(Span::styled(a.principal.clone(), Style::new().fg(CYAN))),
-                Cell::from(Span::styled(a.tool.clone(), Style::new().fg(WHITE))),
-                Cell::from(Span::styled(a.outcome.clone(), outcome_style(&a.outcome))),
-                Cell::from(a.summary.clone()),
+                Cell::from(
+                    a.at.to_zoned_datetime(new_york().clone())
+                        .strftime("%H:%M:%S")
+                        .to_string(),
+                ),
+                Cell::from(Span::styled(sanitize(&a.principal), Style::new().fg(CYAN))),
+                Cell::from(Span::styled(sanitize(&a.tool), Style::new().fg(WHITE))),
+                Cell::from(Span::styled(
+                    sanitize(&a.outcome),
+                    outcome_style(&a.outcome),
+                )),
+                Cell::from(sanitize(&a.summary)),
             ])
         })
         .collect();
@@ -308,28 +363,28 @@ fn render_tape(frame: &mut Frame<'_>, app: &App, area: Rect) {
         Some(a) => {
             let mut lines = vec![Line::from(vec![
                 Span::styled(
-                    format!("{} {} ", a.principal, a.tool),
+                    format!("{} {} ", sanitize(&a.principal), sanitize(&a.tool)),
                     Style::new().fg(CYAN),
                 ),
                 Span::styled(
-                    format!("{} in {} ms", a.outcome, a.duration_ms),
+                    format!("{} in {} ms", sanitize(&a.outcome), a.duration_ms),
                     outcome_style(&a.outcome),
                 ),
                 Span::raw(
                     a.order_id
                         .as_ref()
-                        .map_or(String::new(), |id| format!("  order {id}")),
+                        .map_or(String::new(), |id| format!("  order {}", sanitize(id))),
                 ),
             ])];
             if let Some(rationale) = &a.rationale {
                 lines.push(Line::from(vec![
                     Span::styled("WHY ", Style::new().fg(DIM)),
-                    Span::styled(rationale.clone(), Style::new().fg(WHITE)),
+                    Span::styled(sanitize(rationale), Style::new().fg(WHITE)),
                 ]));
             }
             if let Some(message) = &a.message {
                 lines.push(Line::from(Span::styled(
-                    message.clone(),
+                    sanitize(message),
                     Style::new().fg(RED),
                 )));
             }
@@ -364,9 +419,12 @@ fn render_approvals(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .iter()
         .map(|a| {
             Row::new(vec![
-                Cell::from(Span::styled(a.principal.clone(), Style::new().fg(CYAN))),
-                Cell::from(Span::styled(a.description.clone(), Style::new().fg(WHITE))),
-                Cell::from(a.rationale.clone().unwrap_or_default()),
+                Cell::from(Span::styled(sanitize(&a.principal), Style::new().fg(CYAN))),
+                Cell::from(Span::styled(
+                    sanitize(&a.description),
+                    Style::new().fg(WHITE),
+                )),
+                Cell::from(a.rationale.as_deref().map(sanitize).unwrap_or_default()),
             ])
         })
         .collect();
@@ -405,22 +463,37 @@ fn render_orders(frame: &mut Frame<'_>, app: &App, area: Rect) {
             } else {
                 Style::new().fg(DIM)
             };
-            let price = o
-                .price
-                .or(o.stop_price)
-                .map_or_else(|| "MKT".into(), |p| format!("{p:.2}"));
+            let price = match (
+                o.order_type.as_str(),
+                o.price.filter(|v| v.is_finite()),
+                o.stop_price.filter(|v| v.is_finite()),
+            ) {
+                ("STOP_LIMIT", Some(limit), Some(stop)) => format!("{stop:.2}/{limit:.2}"),
+                (_, Some(limit), Some(stop)) => format!("{stop:.2}/{limit:.2}"),
+                (_, Some(limit), None) => format!("{limit:.2}"),
+                (_, None, Some(stop)) => format!("STP {stop:.2}"),
+                ("MARKET", None, None) => "MKT".into(),
+                (_, None, None) => "-".into(),
+            };
             Row::new(vec![
-                Cell::from(o.order_id.clone()),
-                Cell::from(Span::styled(o.status.clone(), status)),
-                Cell::from(Span::styled(o.legs.clone(), Style::new().fg(WHITE))),
-                Cell::from(format!("{} {price}", o.order_type)),
+                Cell::from(sanitize(&o.order_id)),
+                Cell::from(Span::styled(sanitize(&o.status), status)),
+                Cell::from(Span::styled(sanitize(&o.legs), Style::new().fg(WHITE))),
+                Cell::from(format!("{} {price}", sanitize(&o.order_type))),
                 Cell::from(format!(
                     "{}/{}",
-                    o.filled.map_or("-".into(), |f| f.to_string()),
-                    o.quantity.map_or("-".into(), |q| q.to_string())
+                    o.filled
+                        .filter(|v| v.is_finite())
+                        .map_or("-".into(), |f| f.to_string()),
+                    o.quantity
+                        .filter(|v| v.is_finite())
+                        .map_or("-".into(), |q| q.to_string())
                 )),
                 Cell::from(Span::styled(
-                    o.principal.clone().unwrap_or_else(|| "-".into()),
+                    o.principal
+                        .as_deref()
+                        .map(sanitize)
+                        .unwrap_or_else(|| "-".into()),
                     Style::new().fg(CYAN),
                 )),
             ])
@@ -429,12 +502,12 @@ fn render_orders(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let table = Table::new(
         rows,
         [
-            Constraint::Length(9),
-            Constraint::Length(10),
-            Constraint::Fill(1),
-            Constraint::Length(14),
             Constraint::Length(7),
-            Constraint::Length(10),
+            Constraint::Length(9),
+            Constraint::Fill(1),
+            Constraint::Length(24),
+            Constraint::Length(6),
+            Constraint::Length(8),
         ],
     )
     .header(
@@ -498,7 +571,9 @@ fn render_quotes(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 Cell::from(Span::styled(q.symbol.clone(), Style::new().fg(CYAN))),
                 Cell::from(Span::styled(money(q.last), Style::new().fg(WHITE))),
                 Cell::from(Span::styled(
-                    q.change_percent.map_or("-".into(), |p| format!("{p:+.2}%")),
+                    q.change_percent
+                        .filter(|p| p.is_finite())
+                        .map_or("-".into(), |p| format!("{p:+.2}%")),
                     signed(q.change_percent),
                 )),
                 Cell::from(format!("{}x{}", money(q.bid), money(q.ask))),
@@ -571,7 +646,7 @@ fn render_account(frame: &mut Frame<'_>, app: &App, area: Rect) {
             signed(account.open_pnl),
         ));
         if let Some(at) = account.observed_at {
-            let age = (Utc::now() - at).num_seconds().max(0);
+            let age = Timestamp::now().duration_since(at).as_secs().max(0);
             lines.push(Line::from(Span::styled(
                 format!("as of {age}s ago"),
                 Style::new().fg(DIM),
@@ -597,7 +672,65 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Span::styled(format!(" {label} "), Style::new().fg(AMBER)),
         ]
     };
-    let mut spans: Vec<Span<'_>> = [
+    let status_span = if app.busy {
+        Some(Span::styled(" working… ", Style::new().fg(AMBER)))
+    } else {
+        app.status.as_ref().map(|status| {
+            Span::styled(
+                format!(
+                    " {} {} ",
+                    status
+                        .at
+                        .to_zoned_datetime(new_york().clone())
+                        .strftime("%H:%M:%S"),
+                    sanitize(&status.text)
+                ),
+                Style::new().fg(if status.ok { GREEN } else { RED }),
+            )
+        })
+    };
+    if let Some(status) = status_span {
+        let hints: Vec<Span<'_>> = [("?", "help"), ("q", "quit")]
+            .iter()
+            .flat_map(|(k, l)| key(k, l))
+            .collect();
+        let full_hints: Vec<Span<'_>> = [
+            ("a", "approve"),
+            ("x", "refuse"),
+            ("c", "cancel"),
+            ("d", "delegate"),
+            ("u", "end deleg."),
+            ("h", "halt"),
+            ("r", "resume"),
+            ("K", "kill"),
+            ("?", "help"),
+            ("q", "quit"),
+        ]
+        .iter()
+        .flat_map(|(k, l)| key(k, l))
+        .collect();
+        let full_hints_width: usize = full_hints.iter().map(|s| s.content.chars().count()).sum();
+        let status_width = status.content.chars().count();
+        if (area.width as usize) >= full_hints_width + status_width {
+            let mut spans = full_hints;
+            spans.push(status);
+            frame.render_widget(Paragraph::new(Line::from(spans)).style(amber()), area);
+        } else {
+            let hints_width: usize = hints.iter().map(|s| s.content.chars().count()).sum();
+            let [status_area, hint_area] = Layout::horizontal([
+                Constraint::Fill(1),
+                Constraint::Length((hints_width as u16).min(area.width)),
+            ])
+            .areas(area);
+            frame.render_widget(
+                Paragraph::new(Line::from(status)).style(amber()),
+                status_area,
+            );
+            frame.render_widget(Paragraph::new(Line::from(hints)).style(amber()), hint_area);
+        }
+        return;
+    }
+    let spans: Vec<Span<'_>> = [
         ("a", "approve"),
         ("x", "refuse"),
         ("c", "cancel"),
@@ -612,18 +745,6 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     .iter()
     .flat_map(|(k, l)| key(k, l))
     .collect();
-    if app.busy {
-        spans.push(Span::styled(" working… ", Style::new().fg(AMBER)));
-    } else if let Some(status) = &app.status {
-        spans.push(Span::styled(
-            format!(
-                " {} {} ",
-                status.at.with_timezone(&New_York).format("%H:%M:%S"),
-                status.text
-            ),
-            Style::new().fg(if status.ok { GREEN } else { RED }),
-        ));
-    }
     frame.render_widget(Paragraph::new(Line::from(spans)).style(amber()), area);
 }
 
@@ -638,22 +759,50 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 }
 
 fn render_modal(frame: &mut Frame<'_>, app: &App, modal: &Modal) {
+    if let Modal::Confirm { title, body, .. } = modal {
+        let wrap_width = frame.area().width.min(76).saturating_sub(4).max(16) as usize;
+        let sanitized_lines: Vec<Line<'_>> =
+            body.lines().map(|l| Line::from(sanitize(l))).collect();
+        let wrapped_rows: usize = body
+            .lines()
+            .map(|l| sanitize(l).chars().count().max(1).div_ceil(wrap_width))
+            .sum();
+        let height = (wrapped_rows + 6).min(frame.area().height as usize) as u16;
+        let area = centered(frame.area(), 76, height.max(6));
+        let block = Block::bordered()
+            .border_type(BorderType::Double)
+            .border_style(Style::new().fg(AMBER))
+            .title(Span::styled(
+                format!(" {} ", sanitize(title)),
+                Style::new()
+                    .fg(BLACK)
+                    .bg(AMBER)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .style(amber());
+        let inner = block.inner(area);
+        frame.render_widget(Clear, area);
+        frame.render_widget(block, area);
+        let [body_area, footer_area] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(2)]).areas(inner);
+        frame.render_widget(
+            Paragraph::new(sanitized_lines)
+                .wrap(Wrap { trim: false })
+                .style(amber()),
+            body_area,
+        );
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(""),
+                Line::from(Span::styled("[y] yes   [n] no", Style::new().fg(AMBER))),
+            ])
+            .style(amber()),
+            footer_area,
+        );
+        return;
+    }
     let (title, lines, height): (String, Vec<Line<'_>>, u16) = match modal {
-        Modal::Confirm { title, body, .. } => {
-            let wrap_width = frame.area().width.min(76).saturating_sub(4).max(16) as usize;
-            let wrapped_rows: usize = body
-                .lines()
-                .map(|l| l.chars().count().max(1).div_ceil(wrap_width))
-                .sum();
-            let mut lines: Vec<Line<'_>> = body.lines().map(|l| Line::from(l.to_owned())).collect();
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "[y] yes   [n] no",
-                Style::new().fg(AMBER),
-            )));
-            let height = (wrapped_rows + 6).min(u16::MAX as usize) as u16;
-            (title.clone(), lines, height)
-        }
+        Modal::Confirm { .. } => unreachable!(),
         Modal::Prompt { purpose, text } => {
             let title = match purpose {
                 Purpose::HaltReason => "Halt all trading",
@@ -663,7 +812,10 @@ fn render_modal(frame: &mut Frame<'_>, app: &App, modal: &Modal) {
                 title.into(),
                 vec![
                     Line::from("Reason (recorded in the audit trail):"),
-                    Line::from(Span::styled(format!("> {text}_"), Style::new().fg(WHITE))),
+                    Line::from(Span::styled(
+                        format!("> {}_", sanitize(text)),
+                        Style::new().fg(WHITE),
+                    )),
                     Line::from(""),
                     Line::from(Span::styled(
                         "[Enter] continue   [Esc] cancel",
@@ -676,13 +828,16 @@ fn render_modal(frame: &mut Frame<'_>, app: &App, modal: &Modal) {
         Modal::KillConfirm { reason, typed } => (
             "KILL".into(),
             vec![
-                Line::from(format!("Reason: {reason}")),
+                Line::from(format!("Reason: {}", sanitize(reason))),
                 Line::from(Span::styled(
                     "Halts every server, then cancels every working order on every account shown.",
                     Style::new().fg(RED),
                 )),
                 Line::from("Type kill and press Enter to confirm:"),
-                Line::from(Span::styled(format!("> {typed}_"), Style::new().fg(WHITE))),
+                Line::from(Span::styled(
+                    format!("> {}_", sanitize(typed)),
+                    Style::new().fg(WHITE),
+                )),
                 Line::from(Span::styled("[Esc] cancel", Style::new().fg(AMBER))),
             ],
             9,
@@ -711,33 +866,42 @@ fn render_modal(frame: &mut Frame<'_>, app: &App, modal: &Modal) {
                 ModeChoice::Threshold => "◀ threshold: approve orders over $ ▶",
                 ModeChoice::Autonomous => "◀ autonomous: no approvals ▶",
             };
-            (
-                format!("Delegate to {}", form.principal),
-                vec![
-                    row(0, "Mode", mode.into()),
-                    row(
-                        1,
-                        "Over $",
-                        if form.mode == ModeChoice::Threshold {
-                            format!("{}_", form.amount)
-                        } else {
-                            "-".into()
-                        },
+            let mut lines = vec![
+                row(0, "Mode", mode.into()),
+                row(
+                    1,
+                    "Over $",
+                    if form.mode == ModeChoice::Threshold {
+                        format!("{}_", form.amount)
+                    } else {
+                        "-".into()
+                    },
+                ),
+                row(2, "Until", format!("◀ {} ▶", form.until.label())),
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!(
+                        "The policy allows at most: {ceiling}. Risk limits apply in every mode."
                     ),
-                    row(2, "Until", format!("◀ {} ▶", form.until.label())),
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        format!(
-                            "The policy allows at most: {ceiling}. Risk limits apply in every mode."
-                        ),
-                        Style::new().fg(DIM),
-                    )),
-                    Line::from(Span::styled(
-                        "[↑↓] field  [←→] change  [Enter] grant  [Esc] cancel",
-                        Style::new().fg(AMBER),
-                    )),
-                ],
-                10,
+                    Style::new().fg(DIM),
+                )),
+            ];
+            let mut height = 10;
+            if let Some(error) = &form.error {
+                lines.push(Line::from(Span::styled(
+                    sanitize(error),
+                    Style::new().fg(RED).add_modifier(Modifier::BOLD),
+                )));
+                height = 11;
+            }
+            lines.push(Line::from(Span::styled(
+                "[↑↓] field  [←→] change  [Enter] grant  [Esc] cancel",
+                Style::new().fg(AMBER),
+            )));
+            (
+                format!("Delegate to {}", sanitize(&form.principal)),
+                lines,
+                height,
             )
         }
         Modal::Help => (
@@ -802,13 +966,135 @@ mod tests {
         text
     }
 
+    fn screen_sized(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| render(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let mut text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn sanitize_strips_control_and_bidi_chars() {
+        let raw = "hello\u{001b}[31m\u{202e}world\u{0085}!\nnext";
+        let cleaned = sanitize(raw);
+        assert!(!cleaned.contains('\u{001b}'));
+        assert!(!cleaned.contains('\u{202e}'));
+        assert!(!cleaned.contains('\u{0085}'));
+        assert!(cleaned.contains("helloworld!"));
+        assert!(cleaned.contains("next"));
+    }
+
+    #[test]
+    fn money_guards_non_finite_values() {
+        assert_eq!(money(Some(f64::NAN)), "-");
+        assert_eq!(money(Some(f64::INFINITY)), "-");
+        assert_eq!(money(Some(f64::NEG_INFINITY)), "-");
+        assert_eq!(money(Some(12.3)), "12.30");
+    }
+
+    #[test]
+    fn confirm_modal_pins_yes_no_even_with_long_body() {
+        let mut app = App::new(Arc::new(Snapshot::empty("paper", "ops")));
+        let body = (0..40)
+            .map(|i| format!("line {i} with long rationale text"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.modal = Some(Modal::Confirm {
+            title: "Approve".into(),
+            body,
+            command: rustyschwab_console::Command::Resume,
+        });
+        let text = screen_sized(&app, 80, 20);
+        assert!(text.contains("[y] yes   [n] no"), "{text}");
+    }
+
+    #[test]
+    fn footer_shows_error_status_on_80_col_terminal() {
+        let mut app = App::new(Arc::new(Snapshot::empty("paper", "ops")));
+        app.status = Some(crate::app::Status {
+            at: Timestamp::now(),
+            ok: false,
+            text: "Boom failed".into(),
+        });
+        let text = screen_sized(&app, 80, 24);
+        assert!(text.contains("Boom failed"), "{text}");
+    }
+
+    #[test]
+    fn stop_limit_displays_both_prices_and_missing_limit_is_not_mkt() {
+        let mut snapshot = Snapshot::empty("paper", "ops");
+        snapshot
+            .orders
+            .push(rustyschwab_console::snapshot::OrderView {
+                account: "A".into(),
+                order_id: "1".into(),
+                principal: None,
+                working: true,
+                status: "WORKING".into(),
+                legs: "SELL 1 XYZ".into(),
+                leg_symbols: vec!["XYZ".into()],
+                order_type: "STOP_LIMIT".into(),
+                price: Some(99.5),
+                stop_price: Some(100.0),
+                quantity: Some(1.0),
+                filled: Some(0.0),
+                entered: None,
+            });
+        snapshot
+            .orders
+            .push(rustyschwab_console::snapshot::OrderView {
+                account: "A".into(),
+                order_id: "2".into(),
+                principal: None,
+                working: true,
+                status: "WORKING".into(),
+                legs: "BUY 1 ABC".into(),
+                leg_symbols: vec!["ABC".into()],
+                order_type: "LIMIT".into(),
+                price: None,
+                stop_price: None,
+                quantity: Some(1.0),
+                filled: Some(0.0),
+                entered: None,
+            });
+        snapshot
+            .orders
+            .push(rustyschwab_console::snapshot::OrderView {
+                account: "A".into(),
+                order_id: "3".into(),
+                principal: None,
+                working: true,
+                status: "WORKING".into(),
+                legs: "BUY 1 DEF".into(),
+                leg_symbols: vec!["DEF".into()],
+                order_type: "MARKET".into(),
+                price: None,
+                stop_price: None,
+                quantity: Some(1.0),
+                filled: Some(0.0),
+                entered: None,
+            });
+        let app = App::new(Arc::new(snapshot));
+        let text = screen(&app);
+        assert!(text.contains("100.00/99.50"), "{text}");
+        assert!(text.contains("LIMIT -"), "{text}");
+        assert!(text.contains("MARKET MKT"), "{text}");
+    }
+
     #[test]
     fn the_screen_shows_the_tape_the_queue_and_the_halt() {
         let mut snapshot = Snapshot::empty("paper", "ops");
         snapshot.halt = Some("lunch".into());
         snapshot.activity.push(ActivityView {
             sequence: 1,
-            at: Utc::now(),
+            at: Timestamp::now(),
             principal: "desk".into(),
             tool: "place_order".into(),
             outcome: "approval_required".into(),
@@ -824,7 +1110,7 @@ mod tests {
             tool: "place_order".into(),
             description: "BUY 1 ABC LIMIT 9".into(),
             rationale: None,
-            first_seen: Utc::now(),
+            first_seen: Timestamp::now(),
             seen: 1,
         });
         let mut app = App::new(Arc::new(snapshot));

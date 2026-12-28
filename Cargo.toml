@@ -29,7 +29,7 @@ categories = ["api-bindings", "finance"]
 rand = "0.10.5"
 
 # Async runtime
-tokio = { version = "1.54", features = ["full"] }
+tokio = { version = "1.55", features = ["full"] }
 # TLS backends are chosen per crate (rustyschwab `rustls` / `native-tls`
 # features), never here: a backend listed at the workspace level is on for
 # every consumer and makes the other feature meaningless.
@@ -45,7 +45,7 @@ axum = "0.8.9"
 # TLS for the local OAuth callback server (Schwab requires an https
 # callback URL, so the capture server must terminate TLS itself).
 axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 urlencoding = "2.1"
 
 # Serialization
@@ -53,7 +53,6 @@ serde = { version = "1.0.230", features = ["derive"] }
 # `float_roundtrip`: Schwab's JSON floats must parse to the nearest f64 in
 # every build, not only where another dependency happens to enable it.
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
-serde_with = "3.25"
 
 # Encoding
 base64 = "0.23.1"
@@ -98,20 +97,19 @@ tracing-opentelemetry = { version = "0.34", default-features = false }
 metrics-opentelemetry = "0.25033"
 
 # Time and date
-chrono = { version = "0.4.46", features = ["serde"] }
-chrono-tz = "0.10"
-humantime-serde = "1.1"
+jiff = { version = "1.1", features = ["serde", "tzdb-bundle-always"] }
 
 # Utilities
 parking_lot = "0.13.0"
-uuid = { version = "1.29", features = ["v4", "serde"] }
+uuid = { version = "1.30", features = ["v4", "serde"] }
 
 # Rate limiting
 governor = "0.10.4"
 tower = "0.5.3"
 
 # Security - Best-in-class 2026
-ring = "0.17"
+sha2 = "0.11"
+getrandom = "0.4"
 # "aws_lc_rs" feature: the callback server and the streamer name the
 # aws-lc-rs CryptoProvider (post-quantum key exchange by default). rustls
 # 0.23.48 deprecated the ring provider for its lack of post-quantum
@@ -149,10 +147,10 @@ tempfile = "3.27"
 # develop against a local checkout, add a `[patch.crates-io]` section:
 #   [patch.crates-io]
 #   turbomcp = { path = "../turbomcp/crates/turbomcp" }
-turbomcp = { version = "=4.0.0-beta.4", default-features = false }
+turbomcp = { version = "4.0", default-features = false }
 
 # JSON-Schema for MCP tool parameter schemas (must match turbomcp's schemars version)
-schemars = { version = "1.2.3", features = ["chrono04"] }
+schemars = "1.2.3"
 
 # Shared lint policy; each crate opts in with `[lints] workspace = true`.
 [workspace.lints.rust]

@@ -13,5 +13,10 @@ fuzz_target!(|data: &[u8]| {
     let _ = serde_json::from_value::<Vec<Account>>(value.clone());
     let _ = serde_json::from_value::<market_data::QuotesResponse>(value.clone());
     let _ = serde_json::from_value::<market_data::OptionChainResponse>(value.clone());
+    let _ = serde_json::from_value::<market_data::PriceHistoryResponse>(value.clone());
+    let _ = serde_json::from_value::<market_data::MoversResponse>(value.clone());
+    let _ = serde_json::from_value::<market_data::MarketsHoursResponse>(value.clone());
+    let _ = serde_json::from_value::<market_data::Instrument>(value.clone());
+    let _ = serde_json::from_value::<trading::Transaction>(value.clone());
     let _ = serde_json::from_value::<trading::OrderPreview>(value);
 });

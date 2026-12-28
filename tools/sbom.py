@@ -47,6 +47,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=pathlib.Path)
     parser.add_argument(
+        "--lockfile",
+        type=pathlib.Path,
+        default=pathlib.Path(__file__).resolve().parents[1] / "Cargo.lock",
+        help="Path to Cargo.lock (defaults to the repository root Cargo.lock).",
+    )
+    parser.add_argument(
         "--package",
         action="append",
         dest="packages",
@@ -57,7 +63,7 @@ def main():
 
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--format-version", "1", "--locked"], text=True))
-    lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text())
+    lock = tomllib.loads(args.lockfile.read_text())
     checksums = {(p["name"], p["version"]): p["checksum"]
                  for p in lock["package"] if "checksum" in p}
 

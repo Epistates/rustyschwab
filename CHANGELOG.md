@@ -7,13 +7,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Upgrading
+## [0.4.0] - 2026-12-28
 
+### Upgrading from 0.3
+
+What to change when you upgrade. The entries below give the details and
+each migration.
+
+- **Rust 1.95** is the minimum, for the five crates and for building the
+  Python bindings from source. Release binaries and wheels build with Rust
+  `1.101.0`.
+- **Breaking (Rust, all crates) — `jiff 1.1.1` replaces `chrono` /
+  `chrono-tz` / `humantime-serde`:** `chrono::DateTime<Utc>` /
+  `DateTime<FixedOffset>` are now `jiff::Timestamp`, `chrono::NaiveDate` is
+  now `jiff::civil::Date`, and `Clock::now()` returns `jiff::Timestamp`.
+  `rustyschwab_types::jiff` is re-exported, and
+  `rustyschwab::clock::new_york()` returns the bundled `America/New_York`
+  time zone. Configuration durations now use
+  `jiff::fmt::serde::unsigned_duration::friendly::compact::required`.
 - **Breaking (Rust, `rustyschwab-types`):** `OrderSettings` has five new
   public fields (`release_time`, `cancel_time`, `activation_price`,
   `price_link_basis`, `price_link_type`). A struct literal that names every
   field no longer compiles; add `..Default::default()` or use the builders.
+- **Breaking (MCP JSON):** `PaperLedger::realized_pnl` and
+  `PaperLedger::fees` (the `paper.realizedPnl` and `paper.fees` fields in
+  `get_portfolio_summary`) are now `rust_decimal::Decimal` and serialize as
+  decimal strings rather than `f64`, matching the SDK and the rest of the
+  MCP money schema.
+- **Policy files:** each principal that holds `place_order` or
+  `replace_order` must set `price_collar_bps`, or the file is refused at
+  startup and on reload.
+- **WebSocket clients** connect to `ws://host:port/`, and a missing or bad
+  credential is an HTTP `401` before the upgrade, where it was a close with
+  `1008` after it.
+- **Windows:** the MCP policy, grants, identity and risk files are refused
+  when another account can change them or their directory (see Security).
+- **Rust API:**
+  - `Error::Timeout` has a `source` field and is `#[non_exhaustive]`: match
+    it as `Error::Timeout { duration, .. }` and build one with
+    `Error::timeout(duration)`.
+  - A state file whose lock is not granted in time fails with
+    `Error::StateBusy`, where it failed with `Error::Storage`.
+  - `contract::FailureCode` has a `Cancelled` variant and is
+    `#[non_exhaustive]`.
+  - The order builders return `rustyschwab_types::ValidationError` instead
+    of `String`.
+  - Eight modules of `rustyschwab-mcp` are private.
+  - `SchwabConfig` and `ClientConfig` are `#[non_exhaustive]`: build a
+    `SchwabConfig` with `config::ConfigBuilder`, or start from `default()`
+    and set its fields.
 - **Behaviour changes callers can see:**
+  - `OrderJournal::refund_approval` refuses `Accepted`, armed, revoked, or
+    non-lowercase-hex/idempotency keys; `approve`/`revoke_approval` require
+    lowercase 64-hex digests; `rustyschwab-admin resolve` requires `--operator`.
+  - `SchwabClient` quota and execution lease keys hash `app_key` with SHA-256.
+  - `OrderRequest::validate` enforces `NORMAL`/`DAY`/`MARKET` for mutual funds,
+    `to_symbol` rules, `activation_price` ticks, and leg/node caps.
+  - `defined_risk` rejects non-`Single`, child strategies, `<2` or `>32` legs,
+    and mismatched `order.quantity`.
+  - `AssetType`, `OrderLegType`, and `OrderInstruction` default to `Unknown`
+    instead of `Equity`/`Buy` when omitted in inbound JSON.
   - `Error::Http`'s `ErrorEnvelope` message is "HTTP request failed with
     status …" and no longer carries Schwab's response body.
   - A stream whose first connection fails without a login denial reports
@@ -29,19 +82,125 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `activationPrice`: it has none of those, and filled such orders at
     once as if they were absent.
 
-### Security
+### Security — audit & hardening
 
-- `serde_json` 1.0.157 is the minimum, fixing RUSTSEC-2026-0650 (a crafted
-  message nesting `RawValue` wrappers overflowed the stack and aborted the
-  process; `turbomcp` enables `raw_value`) and RUSTSEC-2026-0649.
-- `turbomcp` 4.0.0-beta.4, which requires the fixed `serde_json`.
+- **Upgraded `turbomcp` to `4.0.0` GA** (dropping the `=4.0.0-beta.4`
+  prerelease pin and shedding unused transitive dependencies) and
+  `serde_json` 1.0.157 (RUSTSEC-2026-0650 / RUSTSEC-2026-0649).
+- **Fixed yanked crates in `fuzz/Cargo.lock`** (`serde`/`serde_core`/`serde_derive`
+  `1.0.229` -> `1.0.230`) and added `fuzz/deny.toml` + `license` so CI and
+  daily `security.yml` audit all three lockfiles with `--locked`.
+- **CI workflow hardening:** bumped `github/codeql-action/*` to `v4.39.7`
+  (`GHSA-r4rr-x8p7-qv2x`), `trufflesecurity/trufflehog` to `v3.101.0`, added
+  `python` to CodeQL, added `persist-credentials: false` to all checkouts,
+  fixed `release.yml` `SHA256SUMS` asset names, and validated `publish.yml`
+  tags.
+- **MCP price collar & transport guards:** `SELL STOP_LIMIT` orders now have
+  both `price` and `stop_price` collared against the bid (closing a bypass on
+  marketable sells); live collar quotes enforce a 60 s staleness bound; HTTP
+  and WebSocket transports enforce explicit body, concurrency, `Origin`, and
+  `Host` allowlists (`SCHWAB_MCP_ALLOWED_HOSTS` for remote proxy deploys);
+  policy reload resets `StreamHub` when streaming ownership changes.
+- **Approval & authority hardening:** `OrderJournal::refund_approval` now
+  enforces `armed == 0`, `outcome IN ('rejected', 'reconciled')`, lowercase
+  64-hex digests, and refuses tag/key release on revoked approvals;
+  `authority::admit` bounds unauthenticated auth checks behind dedicated
+  semaphores and verifies JWT/grants once per request; in-flight local
+  `attempt_id`s are shielded from premature `settle_stranded`.
+- **Secrets, file security & Windows ACL soundness:** SHA-256 hashed
+  `app_key` in quota/execution lease keys; redacted `customer_id`/`correl_id`
+  in `StreamerIdentity` `Debug`, `app_key` in `KeychainTokenStore` logs,
+  `access_token`/`refresh_token`/`id_token` and dashed/ERROR-frame account
+  numbers in MCP redaction, and activity log arguments; validated
+  `WebSocketTransport` scheme and domain allowlist; zeroized auth header
+  strings; used `openat` on Unix and 16 MiB cap in `read_private_file`;
+  fixed Windows `ACE_HEADER.AceSize` / `IsValidSid` and
+  `GetTokenInformation` length checks in `security_windows.rs`.
+- **Operator tools:** `tools/live_smoke.py` enforces `reference >= $2` in
+  `far_limit_price` and fully redacts credentials/tokens (including
+  URL-encoded forms); `rustyschwab-admin resolve` requires `--operator`.
 
-### Dependencies
+### Dependencies & Toolchains
 
+- **Breaking — migrated `chrono` / `chrono-tz` / `humantime-serde` → `jiff 1.1.1`**
+  (with `serde` and `tzdb-bundle-always`) across every crate, `crates/schwab-py`,
+  `examples/*`, and `fuzz`; cleared `[advisories] ignore = []` in `deny.toml`
+  and `fuzz/deny.toml` (zero ignored RustSec notices). Public APIs now use
+  `jiff::Timestamp` and `jiff::civil::Date`; `rustyschwab_types::jiff` is
+  re-exported, and `rustyschwab::clock::new_york()` returns the bundled
+  `America/New_York` time zone. Configuration durations now use
+  `jiff::fmt::serde::unsigned_duration::friendly::compact::required`.
+- **Removed `serde_with` from `rustyschwab-types`:** replaced
+  `#[skip_serializing_none]` across 44 types with standard
+  `#[serde(skip_serializing_if = "Option::is_none")]`, removing the last
+  inactive `chrono` lockfile record across root (`526` crates),
+  `crates/schwab-py` (`289`), and `fuzz` (`71`). `cargo audit --deny
+  warnings` now passes with zero warnings on all three lockfiles.
+- **Migrated off `ring`:** replaced `ring` with pure-Rust `sha2 0.11.3` and
+  `getrandom 0.4.4`, and switched `rcgen 0.14` to `default-features = false,
+  features = ["aws_lc_rs", "pem"]` to match `rustls` and `jsonwebtoken`.
+- **Bumped `windows-sys` `0.61.2 → 0.101`** in `crates/rustyschwab` (verified
+  signature-compatible against all 82 Win32/WDK symbols and 25 functions used
+  in `security_windows.rs`).
+- Bumped `rust-toolchain.toml` to `1.101.0` (MSRV remains `1.95.0`),
+  `tokio` to `1.55`, `uuid` to `1.30`, and semver-compatible patches across
+  root, `crates/schwab-py`, and `fuzz` lockfiles.
+- Refreshed `crates/schwab-py/requirements/{ci,ci-nautilus,runtime}.txt` to
+  latest stable releases without cooldown (`maturin 1.17.1`, `mypy 2.5.0`,
+  `pyarrow 27.0.0`, `pygments 2.21.1`, `portion 2.6.4`, `tqdm 4.70.2`;
+  `nautilus-trader` held at `1.231.0`).
+- Bumped `taiki-e/install-action` to `v2.91.11` (all other pinned GitHub
+  Actions confirmed at latest stable tags).
 - `rusqlite` 0.44, `metrics` 0.25 with `metrics-exporter-prometheus` 0.19,
   `metrics-util` 0.21 and `metrics-opentelemetry` 0.25033, `rustls`
   0.23.49, and every semver-compatible update; the Python bindings' lock,
   the Python CI requirement locks and the pinned GitHub Actions likewise.
+
+### Fixed — audit & hardening
+
+- **Core SDK & wire types:** additive Schwab `ExtendedMarket` fields on
+  `QuoteExtended` and typed `OptionContract` fields; `MarketHours::phase_at`
+  overlapping-window fix; `TryFrom<&Order> for OrderRequest` preserves
+  `cancel_time`/`to_symbol`/`div_cap_gains` and fails on invalid times;
+  strict `defined_risk` strategy/child/leg-count checks; `OrderSpec` string
+  decimal serialization; `StreamClient` stops cleanly on dropped receiver and
+  preserves services on transient replay errors; `delivery.rs` overflow race
+  fix; key-dispatched `StreamMessage` deserialization; detached token refresh;
+  early `submission_admission()` pre-check; circuit-breaker `429` deadline fix;
+  `HistoryStore` generation check + O(1) span merge + bounded `recorded()`;
+  `PaperBroker` coalesced `pending_cash`, closed-position pruning, and
+  `PaperBroker::open_read_only`; `performance.rs` CAGR denominator and finite
+  ratio guards; atomic `StateDatabase::backup`/`restore`; cached read probe in
+  `healthcheck()`; `PRAGMA trusted_schema=OFF` and `secure_delete=ON`.
+- Added direct unit coverage for `OrderJournal::recent_activity` (ordering
+  and limit clamping).
+- **MCP server:** offloaded `dead_man` FS I/O (`O_NOFOLLOW`, `0o600`),
+  continuous backoff retries while working orders remain, and
+  `retire_missing` on reload; `stream_cache` future-timestamp clamp, `clear()`
+  reset, baseline eviction, and byte-bounded `events`/`wait`; JWK `kty`/`use`/
+  `alg` checks and unknown-`kid` refresh throttling; `backtest` validation and
+  multi-symbol `BuyAndHold` allocation fix; bounded `activity` worker;
+  single-flight `SessionCalendar`; strict `contract` serialization errors;
+  `SCHWAB_METRICS_BIND` loopback guard and graceful shutdown drain.
+- **Python & Nautilus (`crates/schwab-py`):** preserved `attempt_id` on
+  unknown replacement discovery; rejected fractional modify qty; coalesced
+  Nautilus quote queue and guarded stream reconnect race; hashed client cache
+  key; calendar-month backtest boundaries across February; per-symbol option
+  multipliers in `Context.equity()`; `CancelledError` propagation in
+  `LiveVenue.sync`; BBO-only quote timestamps; DST spring-forward handling in
+  `schedule.py`; `sync.py` self-join/deadline/strong-ref fixes; PyO3
+  recursion, `utcoffset()`, `Decimal`, `PyBool`, timeout, and `py.detach`
+  guards; `OrderOptions` schedule fields and `market_on_close`/`limit_on_close`
+  helpers.
+- **Console, dashboard, ops, fuzz & docs:** `Console::open` opens paper
+  venues strictly read-only (lazy write upgrade on mutating commands) and
+  decouples live HTTP from urgent `Halt`/`Kill`; `Command::Deny` validates
+  64-hex digest and ownership; `read.rs` caps recursion depth; `rustyschwab-dash`
+  uses stable-ID selection, weekend-aware non-GTC `Until::MarketClose`,
+  control/bidi sanitization, pinned confirm footer, inline delegate errors,
+  modifier filtering, and `SIGTERM`/`SIGHUP` terminal restore; added missing
+  Prometheus alerts/panels, expanded fuzz targets, cleaned examples, and
+  aligned docs (`45` MCP tools, `5` crates, `turbomcp 4.0.0`).
 
 ### Fixed — found auditing the changes below
 
@@ -53,7 +212,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   order the broker rejected was only logged; it is returned again.
 - **`HistoryStore::invalidate`** matches the symbol as the cached requests
   named it (it trimmed it, so a series cached under an untrimmed name was
-  missed) and refuses a symbol containing `|`.
+  missed) and refuses a symbol containing `|`. A `load` of the symbol that
+  is fetching when it runs, in this process or another, no longer stores
+  the bars it fetched before the invalidation: it starts over, and after
+  three invalidations in a row fails with `StateBusy`. The history file
+  gains an `invalidations` table; earlier releases open it as before.
 - **Python `rustyschwab.trader`:** an order adopted with
   `sync_existing_orders` no longer has the fills it had before the session
   reported again (a half-filled order came out fully filled, with a
@@ -61,6 +224,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   execution legs Schwab has not published yet, even when some arrived; a
   failed read of the open orders is retried on the next sync; the
   account's valuation no longer overwrites marks from candles and trades.
+  A live sync reads the open orders concurrently (at most 8 at a time), so
+  it holds the session's lock for about one round trip instead of one per
+  open order; a read that fails no longer stops the orders after it from
+  being applied, and its error is raised once they are.
 - **Python `schedule.run_periodic_during_market_hours`:** with
   `before_close`, one trading session was counted twice toward
   `max_sessions`; a tick due after a window's end no longer sleeps past it.
@@ -95,17 +262,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Extended `OrderSpec` and `OrderRequest` schedules (`rustyschwab-types`):** Added `market_on_close` / `limit_on_close` constructors (`OrderSpec::MarketOnClose` / `OrderSpec::LimitOnClose`) plus `release_time`, `cancel_time`, `activation_price`, `price_link_basis`, and `price_link_type` builders/settings and MCP grammar docs.
 - **Targeted cache invalidation and Python strategy scheduling (`rustyschwab`, `schwab-py`):** Added `HistoryStore::invalidate(&str)` (`HistoryStore.invalidate(symbol)` in Python); added `daily`/`weekly`/`monthly` backtesting support and `Simulation.quote_max_age_ms` in `rustyschwab.trader`; added `schedule.run_periodic_during_market_hours`, `schedule.run_at_session_times`, and blocking `sync.Client.run_periodic_during_market_hours`.
 
-### Fixed
+### Fixed — post-audit follow-ups
 
 - **Python runtime, Nautilus, and sync fixes (`schwab-py`):** Normalized compact `[+-]HHMM` offsets and exact pre-1970 timestamps in `_time.py`; serialized `PaperBackend.order()`, decimalized and protected newer live deltas in `LevelOneDecoder.seed()`, and serialized subscribe/resubscribe/reopen ops in `nautilus.data`; serialized `Client.authorize()` with `RLock` and preserved `Stream.error` across `join()` until `stop()` clears it in `sync.py`; added delayed-`orderActivityCollection` grace polls, `sync_existing_orders` opt-in, synchronous initial paper sync, updated position marks, and atomic `Session.snapshot()` in `rustyschwab.trader`.
 - **Workspace build, SBOM, example, and CI hygiene:** Fixed `examples/streaming` to use `subscribe_account_activity()`, updated `.github/workflows` (`scheduled.yml`, `qualification.yml`, `release.yml`), extended `tools/sbom.py` to accept repeatable `--package` targets (`rustyschwab-mcp` + `rustyschwab-dash`), and added audit/lock/sqlite temp patterns to `.gitignore`.
 
 ### Changed — audit fixes and decimal precision
 
-- **Breaking (MCP JSON):** `PaperLedger::realized_pnl` and `PaperLedger::fees`
-  (the `paper.realizedPnl` and `paper.fees` fields in `get_portfolio_summary`)
-  are now `rust_decimal::Decimal` and serialize as decimal strings rather than
-  `f64`, matching the SDK and the rest of the MCP money schema.
 - Added `OrderStatus::is_working()` / `OrderStatus::OPEN_API_NAMES` in
   `rustyschwab-types`, `OrderJournal::recent_activity()` in `rustyschwab`, and
   `PaperBroker::fills_for_orders()` (also exposed on Python `PaperBroker`) to
@@ -121,38 +284,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   guard, hash-suffixed `TradeId`), Python `trader.Session` concurrency locking
   and candle batching, and `Console`/`rustyschwab-dash` startup, PnL summation,
   countdown, and multi-account rendering.
-
-## [0.4.0] - 2026-11-29
-
-### Upgrading from 0.3
-
-What to change when you upgrade. The entries below give the details and
-each migration.
-
-- **Rust 1.95** is the minimum, for the five crates and for building the
-  Python bindings from source.
-- **Policy files:** each principal that holds `place_order` or
-  `replace_order` must set `price_collar_bps`, or the file is refused at
-  startup and on reload.
-- **WebSocket clients** connect to `ws://host:port/`, and a missing or bad
-  credential is an HTTP `401` before the upgrade, where it was a close with
-  `1008` after it.
-- **Windows:** the MCP policy, grants, identity and risk files are refused
-  when another account can change them or their directory (see Security).
-- **Rust API:**
-  - `Error::Timeout` has a `source` field and is `#[non_exhaustive]`: match
-    it as `Error::Timeout { duration, .. }` and build one with
-    `Error::timeout(duration)`.
-  - A state file whose lock is not granted in time fails with
-    `Error::StateBusy`, where it failed with `Error::Storage`.
-  - `contract::FailureCode` has a `Cancelled` variant and is
-    `#[non_exhaustive]`.
-  - The order builders return `rustyschwab_types::ValidationError` instead
-    of `String`.
-  - Eight modules of `rustyschwab-mcp` are private.
-  - `SchwabConfig` and `ClientConfig` are `#[non_exhaustive]`: build a
-    `SchwabConfig` with `config::ConfigBuilder`, or start from `default()`
-    and set its fields.
 
 ### Changed — the clock is part of the configuration
 

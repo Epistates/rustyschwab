@@ -3,7 +3,17 @@
 //! guards that stop bad requests before any bytes are sent.
 mod common;
 
-use chrono::{Duration, TimeZone, Utc};
+use jiff::civil::date;
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
+
+fn utc(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> Timestamp {
+    date(y, mo, d)
+        .at(h, mi, s, 0)
+        .to_zoned_datetime(TimeZone::UTC)
+        .unwrap()
+        .timestamp()
+}
 use common::mock_client;
 use rustyschwab::Error;
 use rustyschwab::types::trading::{OrderStatus, OrdersParams, TransactionType, TransactionsParams};
@@ -47,8 +57,8 @@ async fn account_orders_send_schwab_timestamps_and_typed_status() {
         .mount(&server)
         .await;
 
-    let from = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
-    let to = Utc.with_ymd_and_hms(2025, 1, 15, 16, 0, 0).unwrap() + Duration::milliseconds(250);
+    let from = utc(2025, 1, 1, 0, 0, 0);
+    let to = utc(2025, 1, 15, 16, 0, 0) + SignedDuration::from_millis(250);
     let orders = client
         .get_account_orders(
             "HASH",
@@ -75,8 +85,8 @@ async fn all_orders_omit_unset_options() {
         .mount(&server)
         .await;
 
-    let from = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
-    let to = from + Duration::days(30);
+    let from = utc(2025, 1, 1, 0, 0, 0);
+    let to = from + SignedDuration::from_hours(30 * 24);
     client
         .get_all_orders(&OrdersParams::new(from, to))
         .await
@@ -104,7 +114,7 @@ async fn transactions_join_types_with_commas() {
         .mount(&server)
         .await;
 
-    let start = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+    let start = utc(2025, 1, 1, 0, 0, 0);
     let transactions = client
         .get_transactions(
             "HASH",
@@ -112,7 +122,7 @@ async fn transactions_join_types_with_commas() {
                 symbol: Some("AAPL".into()),
                 ..TransactionsParams::new(
                     start,
-                    start + Duration::days(30),
+                    start + SignedDuration::from_hours(30 * 24),
                     [TransactionType::Trade, TransactionType::DividendOrInterest],
                 )
             },
@@ -126,8 +136,8 @@ async fn transactions_join_types_with_commas() {
 async fn invalid_listing_params_never_reach_the_server() {
     let server = MockServer::start().await;
     let (client, _dir, _) = mock_client(&server, false);
-    let earlier = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
-    let later = earlier + Duration::days(1);
+    let earlier = utc(2025, 1, 1, 0, 0, 0);
+    let later = earlier + SignedDuration::from_hours(24);
 
     assert!(matches!(
         client

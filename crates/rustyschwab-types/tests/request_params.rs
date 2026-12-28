@@ -2,8 +2,10 @@
 //! puts on the query string, and the param validators must enforce Schwab's
 //! documented combination tables before a request leaves the process.
 
-use chrono::{NaiveDate, TimeZone, Utc};
 use rustyschwab_types::common::schwab_timestamp;
+use rustyschwab_types::jiff::civil::date;
+use rustyschwab_types::jiff::tz::TimeZone;
+use rustyschwab_types::jiff::{SignedDuration, Timestamp};
 use rustyschwab_types::market_data::{
     Candle, Entitlement, FrequencyType, Market, MoverFrequency, MoverIndex, MoverSort,
     OptionChainParams, OptionType, PeriodType, PriceHistoryParams, Projection, QuoteField,
@@ -333,8 +335,8 @@ fn option_chain_validate() {
     );
 
     let params = OptionChainParams {
-        from_date: NaiveDate::from_ymd_opt(2025, 2, 1),
-        to_date: NaiveDate::from_ymd_opt(2025, 1, 1),
+        from_date: Some(date(2025, 2, 1)),
+        to_date: Some(date(2025, 1, 1)),
         ..OptionChainParams::new("AAPL")
     };
     assert!(
@@ -348,7 +350,7 @@ fn option_chain_validate() {
     let params = OptionChainParams {
         entitlement: Some(Entitlement::PayingPro),
         option_type: Some(OptionType::Standard),
-        from_date: NaiveDate::from_ymd_opt(2025, 1, 15),
+        from_date: Some(date(2025, 1, 15)),
         ..OptionChainParams::new("AAPL")
     };
     assert_eq!(params.validate(), Ok(()));
@@ -359,11 +361,19 @@ fn option_chain_validate() {
     assert!(value.get("toDate").is_none(), "None fields must be omitted");
 }
 
+fn utc(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> Timestamp {
+    date(y, mo, d)
+        .at(h, mi, s, 0)
+        .to_zoned_datetime(TimeZone::UTC)
+        .unwrap()
+        .timestamp()
+}
+
 #[test]
 fn schwab_timestamps_always_carry_three_fractional_digits() {
-    let whole = Utc.with_ymd_and_hms(2025, 1, 15, 9, 30, 0).unwrap();
+    let whole = utc(2025, 1, 15, 9, 30, 0);
     assert_eq!(schwab_timestamp(whole), "2025-01-15T09:30:00.000Z");
-    let nanos = whole + chrono::Duration::nanoseconds(123_456_789);
+    let nanos = whole + SignedDuration::from_nanos(123_456_789);
     assert_eq!(schwab_timestamp(nanos), "2025-01-15T09:30:00.123Z");
 }
 
@@ -393,9 +403,8 @@ fn transaction_type_wire_names() {
 
 #[test]
 fn orders_params_serialize_with_schwab_query_names() {
-    let from = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
-    let to =
-        Utc.with_ymd_and_hms(2025, 1, 15, 16, 0, 0).unwrap() + chrono::Duration::milliseconds(250);
+    let from = utc(2025, 1, 1, 0, 0, 0);
+    let to = utc(2025, 1, 15, 16, 0, 0) + SignedDuration::from_millis(250);
     let params = OrdersParams {
         max_results: Some(50),
         status: Some(OrderStatus::Filled),
@@ -426,8 +435,8 @@ fn orders_params_serialize_with_schwab_query_names() {
 
 #[test]
 fn orders_params_validate() {
-    let from = Utc.with_ymd_and_hms(2025, 1, 15, 0, 0, 0).unwrap();
-    let to = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+    let from = utc(2025, 1, 15, 0, 0, 0);
+    let to = utc(2025, 1, 1, 0, 0, 0);
     assert!(
         OrdersParams::new(from, to)
             .validate()
@@ -451,8 +460,8 @@ fn orders_params_validate() {
 
 #[test]
 fn transactions_params_join_types_and_read_either_form_back() {
-    let start = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
-    let end = Utc.with_ymd_and_hms(2025, 1, 31, 23, 59, 59).unwrap();
+    let start = utc(2025, 1, 1, 0, 0, 0);
+    let end = utc(2025, 1, 31, 23, 59, 59);
     let params = TransactionsParams {
         symbol: Some("AAPL".into()),
         ..TransactionsParams::new(
@@ -501,8 +510,8 @@ fn transactions_params_join_types_and_read_either_form_back() {
 
 #[test]
 fn transactions_params_validate() {
-    let start = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
-    let end = Utc.with_ymd_and_hms(2025, 1, 31, 0, 0, 0).unwrap();
+    let start = utc(2025, 1, 1, 0, 0, 0);
+    let end = utc(2025, 1, 31, 0, 0, 0);
     assert!(
         TransactionsParams::new(end, start, [TransactionType::Trade])
             .validate()

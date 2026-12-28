@@ -15,6 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
@@ -57,6 +59,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
@@ -64,7 +68,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
           tool: cargo-auditable,cargo-audit
       # Embeds the dependency list in each binary, so `cargo audit bin` can
@@ -112,7 +116,13 @@ jobs:
             target=${dir#dist/}
             target=${target%-release-evidence}
             for file in "$dir"/*; do
-              cp "$file" "assets/$target-$(basename "$file")"
+              name=$(basename "$file")
+            if [ "$name" = SHA256SUMS ]; then
+              # Rewrite internal filenames so `sha256sum -c` verifies the prefixed release assets.
+              sed -E "s|^([0-9a-fA-F]+[[:space:]][ *])|\1$target-|" "$file" > "assets/$target-$name"
+            else
+              cp "$file" "assets/$target-$name"
+            fi
             done
           done
           gh release create "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes

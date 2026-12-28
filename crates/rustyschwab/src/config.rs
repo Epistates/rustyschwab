@@ -48,7 +48,7 @@ pub struct ClientConfig {
     /// submission's wait for its turn at the credential's order lock (up
     /// to this long again), come before it; a submission with under 5 s
     /// (or half this) left is refused unsent.
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub timeout: Duration,
     pub retry: RetryConfig,
     pub rate_limit: RateLimitConfig,
@@ -85,9 +85,9 @@ pub const DEFAULT_STREAMER_URL: &str = "wss://streamer-api.schwab.com/ws";
 pub struct StreamConfig {
     pub websocket_url: String,
     pub reconnect: ReconnectConfig,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub heartbeat_interval: Duration,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub ping_timeout: Duration,
     pub max_subscriptions: usize,
     /// Channel capacity (default: Bounded(4096)).
@@ -98,9 +98,9 @@ pub struct StreamConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetryConfig {
     pub max_retries: u32,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub initial_backoff: Duration,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub max_backoff: Duration,
     pub backoff_multiplier: f64,
     pub retry_on_status: Vec<u16>,
@@ -113,9 +113,9 @@ pub struct ReconnectConfig {
     /// `ReconnectExhausted`; a session that logs in starts the count over.
     /// `None` (the default) never gives up.
     pub max_retries: Option<usize>,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub initial_backoff: Duration,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub max_backoff: Duration,
     pub backoff_multiplier: f64,
     /// Each reconnect delay is drawn uniformly from ±this fraction of the
@@ -149,7 +149,7 @@ pub struct CircuitBreakerConfig {
     /// Number of successes in half-open state to close the circuit. Default: 3
     pub success_threshold: u32,
     /// Duration to wait in open state before transitioning to half-open
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub open_duration: Duration,
     /// Maximum requests to allow through in half-open state. Default: 1
     pub half_open_max_requests: u32,
@@ -400,8 +400,12 @@ impl SchwabConfig {
         let path = path.as_ref();
         let contents = crate::security::read_private_file(path)?;
 
-        let config: Self = serde_json::from_slice(&contents)
-            .map_err(|e| Error::Config(format!("Failed to parse config file: {}", e)))?;
+        let config: Self = serde_json::from_slice(&contents).map_err(|e| {
+            Error::Config(format!(
+                "Failed to parse config file: {}",
+                crate::auth::token_store::json_error_summary(&e)
+            ))
+        })?;
 
         // Validate all URLs are from allowed domains (SSRF prevention)
         config.validate_urls()?;
@@ -417,8 +421,12 @@ impl SchwabConfig {
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
         // Sized so it never reallocates, which would leave an unwiped copy.
         let mut json = zeroize::Zeroizing::new(Vec::with_capacity(64 * 1024));
-        serde_json::to_writer_pretty(&mut *json, self)
-            .map_err(|e| Error::Config(format!("Failed to serialize config: {}", e)))?;
+        serde_json::to_writer_pretty(&mut *json, self).map_err(|e| {
+            Error::Config(format!(
+                "Failed to serialize config: {}",
+                crate::auth::token_store::json_error_summary(&e)
+            ))
+        })?;
 
         crate::security::secure_file_write(path.as_ref(), &json)
             .map_err(|e| Error::Config(format!("Failed to write config file: {}", e)))?;
@@ -657,7 +665,7 @@ mod tests {
     /// by, and `client` replaces the clock set before it.
     #[test]
     fn the_builder_sets_the_clock_the_client_judges_by() {
-        let at = chrono::DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        let at = jiff::Timestamp::from_millisecond(1_800_000_000_000).unwrap();
         let stopped = || -> Arc<dyn Clock> { Arc::new(crate::clock::ManualClock::new(at)) };
         let config = ConfigBuilder::new()
             .app_key("key")

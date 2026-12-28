@@ -110,14 +110,14 @@ digits). It rejects roots longer than six alphanumerics and strikes the
 format cannot represent.
 
 ```rust
-use chrono::NaiveDate;
 use rustyschwab::types::Decimal;
+use rustyschwab::types::jiff::civil::date;
 use rustyschwab::types::trading::{
     ComplexOrderStrategyType, OptionSymbol, OrderInstruction, OrderRequest, OrderRequestLeg,
     PositionEffect,
 };
 
-let expiry = NaiveDate::from_ymd_opt(2024, 5, 17).unwrap();
+let expiry = date(2024, 5, 17);
 let put = OptionSymbol::put("AAPL", expiry, Decimal::from(190))?;
 assert_eq!(put.to_string(), "AAPL  240517P00190000");
 

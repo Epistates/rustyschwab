@@ -5,18 +5,18 @@
 //! - **Symbols.** `allowed_symbols` (empty: any) and `denied_symbols` name
 //!   equities, and options by their underlying or their own OSI symbol.
 //!   Every leg of every order in the strategy is judged; a denial wins.
-//! - **Price collar.** `price_collar_bps` refuses a limit order (`LIMIT` or
-//!   `LIMIT_ON_CLOSE`) priced more than that many basis points through the
-//!   far side of the market: a buy above the ask, or a sell below the bid,
-//!   by more than the collar. A passive price is never refused. The quote is
-//!   read when the order is judged; with no two-sided market the mark, then
-//!   the last trade, stands in, and with neither the order is refused. A
-//!   principal that can trade must set one: the notional caps and the daily
-//!   budget value an order at its limit, and a sell's limit is only a floor,
-//!   so it is the collar that keeps a sell's counted notional near what it
-//!   fills for. A stop-limit's limit is set against its stop, not today's
-//!   market, so the collar leaves it alone and the caps count it at the
-//!   higher of its stop and its limit.
+//! - **Price collar.** `price_collar_bps` refuses a limit order (`LIMIT`,
+//!   `LIMIT_ON_CLOSE`, or `STOP_LIMIT`) priced more than that many basis
+//!   points through the far side of the market: a buy above the ask, or a
+//!   sell below the bid, by more than the collar. For a sell `STOP_LIMIT`,
+//!   both `price` and `stop_price` are checked against the bid; for a buy
+//!   `STOP_LIMIT`, `price` is checked against the ask. A passive price is
+//!   never refused. The quote is read when the order is judged; with no
+//!   two-sided market the mark, then the last trade, stands in, and with
+//!   neither the order is refused. A principal that can trade must set one:
+//!   the notional caps and the daily budget value an order at its limit,
+//!   and a sell's limit is only a floor, so it is the collar that keeps a
+//!   sell's counted notional near what it fills for.
 //! - **Daily budget.** `max_daily_orders` and `max_daily_notional` bound the
 //!   submissions (`place_order` and `replace_order`) a principal starts in
 //!   a New York trading day, by the audit journal's clock (the client's),
@@ -109,6 +109,11 @@ pub(crate) async fn check_collar(
     }
 }
 
+/// Refuse a live quote older than this when judging the price collar.
+/// Paper venues already filter stale quotes inside `PaperBroker::touch`
+/// against their own (possibly replayed) clock.
+const MAX_LIVE_COLLAR_QUOTE_AGE_MS: i64 = 60_000;
+
 /// Refuse a limit order in `order` priced more than `bps` basis points
 /// through the far side of the market, reading the quotes from `venue`.
 async fn collar(venue: &dyn TradingBackend, order: &OrderRequest, bps: u32) -> Result<()> {
@@ -127,27 +132,54 @@ async fn collar(venue: &dyn TradingBackend, order: &OrderRequest, bps: u32) -> R
         let touch = venue.touch(symbol).await.inspect_err(|e| {
             tracing::warn!(%symbol, error = %e, "the price collar could not read a quote");
         })?;
-        let Some(reference) = touch.and_then(|touch| touch.reference(buys)) else {
+        let Some(touch) = touch else {
             return Err(Error::RiskDenied(format!(
                 "The price collar has no market for {symbol} to judge the price against"
             )));
         };
-        let (bound, through) = if buys {
-            let bound = reference * (Decimal::ONE + band);
-            (bound, price > bound)
-        } else {
-            let bound = reference * (Decimal::ONE - band);
-            (bound, price < bound)
-        };
-        if through {
+        if venue.mode() == "live"
+            && let Some(quote_time_ms) = touch.quote_time_ms
+        {
+            let age_ms = jiff::Timestamp::now()
+                .as_millisecond()
+                .saturating_sub(quote_time_ms);
+            if age_ms > MAX_LIVE_COLLAR_QUOTE_AGE_MS {
+                return Err(Error::RiskDenied(format!(
+                    "The price collar refused a stale quote for {symbol} \
+                     (age {age_ms} ms > {MAX_LIVE_COLLAR_QUOTE_AGE_MS} ms)"
+                )));
+            }
+        }
+        let Some(reference) = touch.reference(buys) else {
             return Err(Error::RiskDenied(format!(
-                "Limit {price} to {side} {symbol} is more than {bps} bps through the market \
-                     ({reference} {touch}); the collar allows {limit} {bound}",
-                side = if buys { "buy" } else { "sell" },
-                touch = if buys { "ask" } else { "bid" },
-                limit = if buys { "at most" } else { "at least" },
-                bound = bound.round_dp(4).normalize(),
+                "The price collar has no market for {symbol} to judge the price against"
             )));
+        };
+        let (bound, is_sell_stop_limit) = if buys {
+            (reference * (Decimal::ONE + band), false)
+        } else {
+            (
+                reference * (Decimal::ONE - band),
+                node.order_type == Some(OrderType::StopLimit),
+            )
+        };
+        let check = |label: &str, value: Decimal| -> Result<()> {
+            let through = if buys { value > bound } else { value < bound };
+            if through {
+                return Err(Error::RiskDenied(format!(
+                    "{label} {value} to {side} {symbol} is more than {bps} bps through the market \
+                     ({reference} {touch}); the collar allows {limit} {bound}",
+                    side = if buys { "buy" } else { "sell" },
+                    touch = if buys { "ask" } else { "bid" },
+                    limit = if buys { "at most" } else { "at least" },
+                    bound = bound.round_dp(4).normalize(),
+                )));
+            }
+            Ok(())
+        };
+        check("Limit", price)?;
+        if is_sell_stop_limit && let Some(stop_price) = node.stop_price {
+            check("Stop", stop_price)?;
         }
     }
     Ok(())
@@ -160,7 +192,7 @@ fn limit_orders(order: &OrderRequest) -> Vec<&OrderRequest> {
     let mut found = Vec::new();
     if matches!(
         order.order_type,
-        Some(OrderType::Limit | OrderType::LimitOnClose)
+        Some(OrderType::Limit | OrderType::LimitOnClose | OrderType::StopLimit)
     ) {
         found.push(order);
     }
@@ -222,7 +254,7 @@ pub async fn day_usage(
 ) -> Result<DayUsage> {
     let since = rustyschwab::paper::feed::trading_day_start(audit.database().clock().now());
     let records = audit
-        .records_since(&policy.name, since.timestamp_millis())
+        .records_since(&policy.name, since.as_millisecond())
         .await?;
     let mut usage = DayUsage::default();
     for record in records
@@ -320,14 +352,12 @@ mod tests {
     async fn the_budget_counts_from_new_york_midnight_by_the_journals_clock() {
         use rustyschwab::clock::ManualClock;
         // Midnight in New York on 2027-01-15 (EST, five hours behind).
-        let midnight = chrono::DateTime::parse_from_rfc3339("2027-01-15T05:00:00Z")
-            .unwrap()
-            .to_utc();
+        let midnight: jiff::Timestamp = "2027-01-15T05:00:00Z".parse().unwrap();
         let clock = std::sync::Arc::new(ManualClock::new(midnight));
         let dir = tempfile::tempdir().unwrap();
         let audit = OrderJournal::with_clock(dir.path().join("desk.json"), clock.clone());
         let desk = policy(json!({}));
-        for at in [midnight - chrono::Duration::milliseconds(1), midnight] {
+        for at in [midnight - jiff::SignedDuration::from_millis(1), midnight] {
             clock.set(at);
             let id = audit
                 .begin_once(
@@ -344,7 +374,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        clock.set(midnight + chrono::Duration::hours(12));
+        clock.set(midnight + jiff::SignedDuration::from_hours(12));
         let used = day_usage(&audit, &desk, None).await.unwrap();
         assert_eq!(used.orders, 1);
         assert_eq!(used.notional, Decimal::from(10));
@@ -466,5 +496,240 @@ mod tests {
         };
         assert!(within_budget(&capped, spent, Decimal::ONE).is_err());
         assert!(within_budget(&policy(json!({})), spent, Decimal::from(u32::MAX)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn stop_limit_orders_are_collared_against_the_market() {
+        use rustyschwab::paper::{
+            MODEL_VERSION, PaperAccountConfig, PaperBroker, PaperClockMode, PaperConfig,
+            PaperEvent, PaperEventKind,
+        };
+        use rustyschwab::risk::PortfolioLimits;
+        use std::collections::{BTreeMap, HashMap};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&state_dir)
+                .unwrap();
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let limits = PortfolioLimits {
+            max_open_quantity: Decimal::from(1000),
+            max_open_notional: Decimal::from(1_000_000),
+            max_position_quantity: Decimal::from(1000),
+            max_snapshot_age_ms: 60_000,
+            max_daily_loss: None,
+            option_multipliers: HashMap::new(),
+        };
+        let mut accounts = BTreeMap::new();
+        accounts.insert(
+            "paper-a".into(),
+            PaperAccountConfig {
+                initial_cash: Decimal::from(100_000),
+                limits,
+            },
+        );
+        let broker = PaperBroker::open(
+            state_dir.join("paper.sqlite3"),
+            PaperConfig {
+                model_version: MODEL_VERSION.into(),
+                clock: PaperClockMode::Replay,
+                accounts,
+                execution_latency_ms: 0,
+                cancel_latency_ms: 0,
+                quote_max_age_ms: 60_000,
+                slippage_bps: Decimal::ZERO,
+                market_collar_bps: Decimal::from(500),
+                fee_per_share: Decimal::ZERO,
+                fee_bps: Decimal::ZERO,
+                sell_fee_bps: Decimal::ZERO,
+                sell_fee_per_share: Decimal::ZERO,
+                sell_fee_per_share_cap: None,
+                max_working_orders: 100,
+                settlement_required: false,
+                settlement_calendar: BTreeMap::new(),
+            },
+        )
+        .await
+        .unwrap();
+        broker
+            .apply(PaperEvent {
+                sequence: 1,
+                at_ms: 1_767_625_200_000,
+                kind: PaperEventKind::Session {
+                    session_id: "session-1".into(),
+                    open: true,
+                },
+            })
+            .await
+            .unwrap();
+        broker
+            .apply(PaperEvent {
+                sequence: 2,
+                at_ms: 1_767_625_200_000,
+                kind: PaperEventKind::Quote {
+                    symbol: "AAPL".into(),
+                    bid: Decimal::from(200),
+                    ask: Decimal::new(2005, 1),
+                    bid_size: Decimal::from(100),
+                    ask_size: Decimal::from(100),
+                    source_at_ms: 1_767_625_200_000,
+                },
+            })
+            .await
+            .unwrap();
+
+        let desk = policy(json!({"price_collar_bps": 500}));
+        let stop_limit = |instruction: &str, stop_price: &str, price: &str| {
+            json!({
+                "account_hash": "A",
+                "order": {
+                    "orderStrategyType": "SINGLE",
+                    "orderType": "STOP_LIMIT",
+                    "session": "NORMAL",
+                    "duration": "DAY",
+                    "stopPrice": stop_price,
+                    "price": price,
+                    "orderLegCollection": [{
+                        "quantity": "1",
+                        "instruction": instruction,
+                        "instrument": {"symbol": "AAPL", "assetType": "EQUITY"}
+                    }]
+                }
+            })
+        };
+
+        // Marketable SELL STOP_LIMIT at $0.01/$0.01 on a $200 stock must be rejected.
+        let err = check_collar(&desk, &broker, &stop_limit("SELL", "0.01", "0.01"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::RiskDenied(_)), "{err}");
+        // Low limit price only -> rejected.
+        let err = check_collar(&desk, &broker, &stop_limit("SELL", "195", "0.01"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::RiskDenied(_)), "{err}");
+        // Low stop price only -> rejected.
+        let err = check_collar(&desk, &broker, &stop_limit("SELL", "0.01", "195"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::RiskDenied(_)), "{err}");
+        // Within 5% collar ($190 floor) -> allowed.
+        check_collar(&desk, &broker, &stop_limit("SELL", "195", "190"))
+            .await
+            .unwrap();
+        // BUY STOP_LIMIT checks limit price against ask ($210 ceiling).
+        let err = check_collar(&desk, &broker, &stop_limit("BUY", "205", "250"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::RiskDenied(_)), "{err}");
+        check_collar(&desk, &broker, &stop_limit("BUY", "205", "210"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_collar_rejects_stale_quotes_and_accepts_fresh_ones() {
+        use rustyschwab::broker::Touch;
+        struct LiveQuoteStub(Option<Touch>);
+        #[async_trait::async_trait]
+        impl TradingBackend for LiveQuoteStub {
+            fn mode(&self) -> &'static str {
+                "live"
+            }
+            fn execution_store(
+                &self,
+            ) -> std::sync::Arc<dyn rustyschwab::execution::ExecutionStore> {
+                panic!("unused in collar test")
+            }
+            fn coordinator(&self) -> std::sync::Arc<dyn rustyschwab::coordination::Coordinator> {
+                panic!("unused in collar test")
+            }
+            fn principal_journal_path(&self, _digest: &str) -> std::path::PathBuf {
+                panic!("unused in collar test")
+            }
+            fn begin_drain(&self) {}
+            async fn readiness(
+                &self,
+                _accounts: &[String],
+                _max_age_ms: i64,
+            ) -> Result<rustyschwab::readiness::Readiness> {
+                panic!("unused in collar test")
+            }
+            async fn place_order_fenced(
+                &self,
+                _account: &str,
+                _order: &OrderRequest,
+                _lease: &rustyschwab::coordination::Lease,
+            ) -> Result<rustyschwab_types::trading::OrderSubmitResponse> {
+                panic!("unused in collar test")
+            }
+            async fn replace_order_fenced(
+                &self,
+                _account: &str,
+                _id: &str,
+                _order: &OrderRequest,
+                _lease: &rustyschwab::coordination::Lease,
+            ) -> Result<rustyschwab_types::trading::OrderSubmitResponse> {
+                panic!("unused in collar test")
+            }
+            async fn cancel_order(&self, _account: &str, _id: &str) -> Result<()> {
+                panic!("unused in collar test")
+            }
+            async fn working_orders(&self, _account: &str) -> Result<Vec<String>> {
+                panic!("unused in collar test")
+            }
+            async fn submission_admission(&self) -> Result<()> {
+                panic!("unused in collar test")
+            }
+            async fn check_risk(
+                &self,
+                _account: &str,
+                _order: &OrderRequest,
+                _replaces: Option<&str>,
+            ) -> Result<()> {
+                panic!("unused in collar test")
+            }
+            async fn touch(&self, _symbol: &str) -> Result<Option<Touch>> {
+                Ok(self.0)
+            }
+        }
+        let desk = policy(json!({"price_collar_bps": 500}));
+        let order = json!({
+            "account_hash": "A",
+            "order": {
+                "orderStrategyType": "SINGLE",
+                "orderType": "LIMIT",
+                "session": "NORMAL",
+                "duration": "DAY",
+                "price": "100",
+                "orderLegCollection": [{
+                    "quantity": "1",
+                    "instruction": "BUY",
+                    "instrument": {"symbol": "AAPL", "assetType": "EQUITY"}
+                }]
+            }
+        });
+        let now = jiff::Timestamp::now().as_millisecond();
+        let mut stale_touch = Touch::default();
+        stale_touch.ask = Some(Decimal::from(100));
+        stale_touch.quote_time_ms = Some(now - MAX_LIVE_COLLAR_QUOTE_AGE_MS - 1_000);
+        let stale = LiveQuoteStub(Some(stale_touch));
+        let err = check_collar(&desk, &stale, &order).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::RiskDenied(m) if m.contains("stale")),
+            "{err}"
+        );
+        let mut fresh_touch = Touch::default();
+        fresh_touch.ask = Some(Decimal::from(100));
+        fresh_touch.quote_time_ms = Some(now);
+        let fresh = LiveQuoteStub(Some(fresh_touch));
+        check_collar(&desk, &fresh, &order).await.unwrap();
     }
 }

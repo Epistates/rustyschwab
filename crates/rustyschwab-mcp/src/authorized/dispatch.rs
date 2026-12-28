@@ -198,6 +198,30 @@ impl AuthorizedServer {
     ) -> Result<McpResult<ToolResult>, ToolFailure> {
         #[cfg(test)]
         tokio::time::sleep(self.stalls.write).await;
+        // Verify the audit row is still unresolved before dispatching to the
+        // venue so a row settled externally cannot cause a duplicate write.
+        match self.audit.record(&id).await {
+            Ok(Some(record)) if record.outcome.is_none() => {}
+            Ok(Some(_)) => {
+                return Err(ToolFailure::new(
+                    FailureCode::ReconciliationRequired,
+                    "Submission audit record was already resolved before dispatch; \
+                     reconcile before retrying",
+                )
+                .with_attempt(id));
+            }
+            Ok(None) => {
+                return Err(ToolFailure::new(
+                    FailureCode::ReconciliationRequired,
+                    "Submission audit record is missing before dispatch; \
+                     reconcile before retrying",
+                )
+                .with_attempt(id));
+            }
+            Err(e) => {
+                return Err(ToolFailure::internal("Audit record check failed", e));
+            }
+        }
         // Judged with the audit record open: this principal has no other
         // submission in flight, so none can take the same budget.
         let budget =
@@ -272,6 +296,9 @@ impl AuthorizedServer {
         };
         let venue = self.inner.backend().trading().execution_store();
         for record in pending {
+            if self.active_attempts.contains(&record.attempt_id) {
+                continue;
+            }
             if let Err(e) =
                 crate::journal::settle_stranded(&self.audit, venue.as_ref(), &record.attempt_id)
                     .await
@@ -409,13 +436,18 @@ impl AuthorizedServer {
             .with_intent(digest)
         };
         let answer = match asked {
-            Err(_) | Ok(Err(McpError::Timeout(_))) => {
+            Err(_) => {
                 self.note_hold_ended(name, digest, HoldEnd::WindowElapsed, waited_ms(started))
                     .await;
                 return Err(unanswered().into());
             }
-            Ok(Err(McpError::InputRequired)) => {
-                return Err(Refusal::Protocol(McpError::InputRequired));
+            Ok(Err(e)) if matches!(e.kind(), McpErrorKind::Timeout) => {
+                self.note_hold_ended(name, digest, HoldEnd::WindowElapsed, waited_ms(started))
+                    .await;
+                return Err(unanswered().into());
+            }
+            Ok(Err(e)) if e.is_input_required() => {
+                return Err(Refusal::Protocol(e));
             }
             Ok(Err(e)) => {
                 tracing::debug!(error = %e, "the client cannot be asked to approve");
@@ -453,7 +485,7 @@ impl AuthorizedServer {
 
     /// When an approval the client's user gives now lapses (Unix seconds).
     pub(super) fn client_approval_expires_at(&self) -> i64 {
-        self.audit.database().clock().now().timestamp() + CLIENT_APPROVAL_SECS
+        self.audit.database().clock().now().as_second() + CLIENT_APPROVAL_SECS
     }
 
     /// Hold for the operator's approval of `digest` and answer with the
@@ -566,7 +598,7 @@ impl AuthorizedServer {
             }
             if let Some(principal) = status.principal.as_mut() {
                 let grant = crate::delegation::stored(&self.audit).await?;
-                let now = self.audit.database().clock().now().timestamp_millis();
+                let now = self.audit.database().clock().now().as_millisecond();
                 let mode = crate::delegation::effective(&self.principal, grant.as_ref(), now);
                 let delegated = grant.as_ref().filter(|g| g.active(now) && g.mode == mode);
                 principal.require_approval = mode != crate::delegation::Mode::Autonomous;
@@ -586,7 +618,7 @@ impl AuthorizedServer {
             let backend = self.inner.backend();
             let page = crate::journal::collect(&self.audit, backend, &self.principal.name, request)
                 .await?;
-            Ok(crate::contract::envelope(backend.source(), page))
+            crate::contract::envelope(backend.source(), page)
         })
         .await)
     }

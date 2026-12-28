@@ -6,8 +6,8 @@
 //! kind, so this tool reads and writes tokens exactly as the SDK does.
 
 use anyhow::Result;
-use chrono::{Duration, Utc};
 use clap::{Parser, Subcommand};
+use jiff::{SignedDuration, Timestamp};
 use rustyschwab::auth::{AuthManager, TokenNotification, open_token_store};
 use rustyschwab::client::SchwabClient;
 use rustyschwab::config::SchwabConfig;
@@ -34,10 +34,11 @@ enum Commands {
         #[arg(long)]
         capture: bool,
     },
-    /// Exchange authorization code for tokens
+    /// Exchange authorization code for tokens (prompts on stdin when omitted)
     Exchange {
-        /// Authorization code from callback
-        code: String,
+        /// Authorization code from callback. Prefer omitting this and entering
+        /// it at the stdin prompt so it is not recorded in shell history or `ps`.
+        code: Option<String>,
     },
     /// Refresh the access token now, whether or not it is due
     Refresh,
@@ -112,11 +113,32 @@ async fn main() -> Result<()> {
                 println!("Authorization captured and tokens saved.");
             } else {
                 println!("\n{rule}\nPlease visit this URL to authorize:\n{auth_url}\n{rule}");
-                println!("\nAfter authorization, run:\n  {program} exchange <CODE>");
+                println!(
+                    "\nAfter authorization, run:\n  {program} exchange\nand paste the code when prompted."
+                );
             }
         }
 
         Commands::Exchange { code } => {
+            let code = match code {
+                Some(code) => {
+                    warn!(
+                        "passing the authorization code as a CLI argument exposes it to \
+                         shell history and process listings; prefer omitting it to enter via stdin"
+                    );
+                    code
+                }
+                None => {
+                    use std::io::{self, Write};
+                    print!("Enter authorization code: ");
+                    io::stdout().flush()?;
+                    let mut buf = String::new();
+                    io::stdin().read_line(&mut buf)?;
+                    let trimmed = buf.trim().to_owned();
+                    anyhow::ensure!(!trimmed.is_empty(), "authorization code must not be empty");
+                    trimmed
+                }
+            };
             let auth_manager = AuthManager::new(config.oauth)?;
             info!("Exchanging authorization code for tokens...");
             let tokens = auth_manager.exchange_code(code).await?;
@@ -151,8 +173,8 @@ async fn main() -> Result<()> {
             println!("\n{rule}");
             match open_token_store(&config.oauth).load() {
                 Ok(tokens) => {
-                    let now = Utc::now();
-                    let access_left = tokens.expires_at - now;
+                    let now = Timestamp::now();
+                    let access_left = tokens.expires_at.duration_since(now);
                     println!(
                         "Access token: {} (expires {}, {} minutes)",
                         if tokens.is_valid() {
@@ -161,9 +183,10 @@ async fn main() -> Result<()> {
                             "EXPIRED"
                         },
                         tokens.expires_at,
-                        access_left.num_minutes()
+                        access_left.as_secs() / 60
                     );
-                    let refresh_left = tokens.refresh_expiry() - now;
+                    let refresh_left = tokens.refresh_expiry().duration_since(now);
+                    let refresh_hours = refresh_left.as_secs() / 3600;
                     println!(
                         "Refresh token: {} (expires {}, {} days {} hours)",
                         if tokens.refresh_token_expired() {
@@ -172,8 +195,8 @@ async fn main() -> Result<()> {
                             "VALID"
                         },
                         tokens.refresh_expiry(),
-                        refresh_left.num_days(),
-                        refresh_left.num_hours() % 24
+                        refresh_hours / 24,
+                        refresh_hours % 24
                     );
                 }
                 Err(e) => {
@@ -225,10 +248,10 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
             };
-            let now = Utc::now();
-            tokens.expires_at = now - Duration::minutes(1);
+            let now = Timestamp::now();
+            tokens.expires_at = now - SignedDuration::from_secs(60);
             if refresh_token {
-                tokens.refresh_token_expires_at = Some(now - Duration::minutes(1));
+                tokens.refresh_token_expires_at = Some(now - SignedDuration::from_secs(60));
             }
             store.save(&tokens)?;
 

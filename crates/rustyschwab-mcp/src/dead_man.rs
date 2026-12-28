@@ -39,6 +39,7 @@
 //! [`DEAD_MAN_FIRINGS_TOTAL`](crate::metrics::DEAD_MAN_FIRINGS_TOTAL).
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -65,11 +66,11 @@ pub const MIN_WINDOW_SECS: u32 = 30;
 /// order. A longer silence is not one the switch is for.
 pub const MAX_WINDOW_SECS: u32 = 86_400;
 
-/// How many passes a firing makes at the same silence before giving up.
-const MAX_ATTEMPTS: u32 = 4;
-
-/// How long a failed pass waits before the next.
+/// Initial delay before retrying a failed dead-man cancel pass.
 const RETRY_AFTER: Duration = Duration::from_secs(10);
+
+/// Cap on exponential backoff between dead-man cancel retries.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 
 /// The kind of audit event a firing records.
 pub const EVENT_KIND: &str = "dead_man_cancel";
@@ -106,6 +107,7 @@ struct SharedPulse {
 #[derive(Debug)]
 pub struct Beacon {
     window: Duration,
+    reaper: Reaper,
     shared: Arc<SharedPulse>,
     retired: watch::Sender<bool>,
     /// The principal's heartbeat file, shared with the other processes that
@@ -113,6 +115,8 @@ pub struct Beacon {
     heartbeat: std::path::PathBuf,
     /// When this process last touched `heartbeat`.
     touched: Mutex<Option<std::time::Instant>>,
+    /// Coalesces overlapping heartbeat writes onto the blocking pool.
+    touch_in_flight: Arc<AtomicBool>,
     /// Counts the watcher's firings, so a server whose client has gone can
     /// wait for the next one ([`Beacon::outlive_client`]).
     firings: watch::Receiver<u64>,
@@ -137,13 +141,46 @@ impl Beacon {
     }
 
     fn touch(&self) {
-        let mut touched = self.touched.lock();
-        if touched.is_some_and(|at| at.elapsed() < self.touch_every()) {
+        {
+            let mut touched = self.touched.lock();
+            if touched.is_some_and(|at| at.elapsed() < self.touch_every()) {
+                return;
+            }
+            *touched = Some(std::time::Instant::now());
+        }
+        if self
+            .touch_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
             return;
         }
-        *touched = Some(std::time::Instant::now());
-        if let Err(e) = touch(&self.heartbeat) {
-            tracing::debug!(error = %e, "the dead-man heartbeat was not written");
+        let path = self.heartbeat.clone();
+        let flag = self.touch_in_flight.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                struct Clear(Arc<AtomicBool>);
+                impl Drop for Clear {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _clear = Clear(flag);
+                if let Err(e) = touch(&path) {
+                    tracing::debug!(error = %e, "the dead-man heartbeat was not written");
+                }
+            });
+        } else {
+            struct Clear(Arc<AtomicBool>);
+            impl Drop for Clear {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _clear = Clear(flag);
+            if let Err(e) = touch(&path) {
+                tracing::debug!(error = %e, "the dead-man heartbeat was not written");
+            }
         }
     }
 
@@ -167,7 +204,12 @@ impl Beacon {
             tokio::select! {
                 _ = firings.changed() => return,
                 () = tokio::time::sleep(self.touch_every() * 5) => {
-                    if heard_at(&self.heartbeat).is_some_and(|at| at > gone + margin) {
+                    let path = self.heartbeat.clone();
+                    let last = tokio::task::spawn_blocking(move || heard_at(&path))
+                        .await
+                        .ok()
+                        .flatten();
+                    if last.is_some_and(|at| at > gone + margin) {
                         tracing::info!(
                             "the principal is back through another server; its switch is that \
                              server's now"
@@ -226,10 +268,48 @@ pub fn heartbeat_path(audit: &OrderJournal) -> std::path::PathBuf {
     path.into()
 }
 
+#[cfg(unix)]
+fn unix_nofollow_flags() -> Option<i32> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    return Some(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    return Some(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    return None;
+}
+
 fn touch(path: &std::path::Path) -> std::io::Result<()> {
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        if let Some(flags) = unix_nofollow_flags() {
+            options.custom_flags(flags);
+        }
+    }
+    options
         .open(path)?
         .set_modified(std::time::SystemTime::now())
 }
@@ -279,10 +359,12 @@ impl Liveness {
         let heartbeat = heartbeat_path(&reaper.audit);
         let beacon = Arc::new(Beacon {
             window,
+            reaper: reaper.clone(),
             shared: shared.clone(),
             retired,
             heartbeat: heartbeat.clone(),
             touched: Mutex::new(None),
+            touch_in_flight: Arc::new(AtomicBool::new(false)),
             firings,
         });
         beacon.touch();
@@ -300,6 +382,48 @@ impl Liveness {
             ),
         }
         Some(beacon)
+    }
+
+    /// Retire any armed principals not present in `kept` (e.g. after a
+    /// policy reload removed or revoked them). Never silently disarms: logs
+    /// a warning and checks/cancels any remaining working orders.
+    pub(crate) fn retire_missing(&self, kept: &HashSet<String>) {
+        let removed: Vec<Arc<Beacon>> = {
+            let mut beacons = self.beacons.lock();
+            beacons.retain(|_, beacon| beacon.strong_count() > 0);
+            let names: Vec<String> = beacons
+                .keys()
+                .filter(|name| !kept.contains(*name))
+                .cloned()
+                .collect();
+            names
+                .into_iter()
+                .filter_map(|name| beacons.remove(&name).and_then(|b| b.upgrade()))
+                .collect()
+        };
+        for beacon in removed {
+            beacon.retire();
+            let name = beacon.reaper.principal.name.clone();
+            let window = beacon.window;
+            let reaper = beacon.reaper.clone();
+            tracing::warn!(
+                principal = %name,
+                window_secs = window.as_secs(),
+                "principal removed from policy while dead-man switch was armed; \
+                 checking for working orders to cancel"
+            );
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    runtime.spawn(async move {
+                        cancel_until_clear(&reaper, window).await;
+                    });
+                }
+                Err(_) => tracing::error!(
+                    principal = %name,
+                    "no Tokio runtime to sweep working orders for removed principal"
+                ),
+            }
+        }
     }
 }
 
@@ -348,7 +472,12 @@ async fn watch_silence(
         }
         // Nor is a call through another process serving the principal:
         // wait out the window from that one instead.
-        if let Some(left) = heard_within(&heartbeat, window) {
+        let path = heartbeat.clone();
+        let heard = tokio::task::spawn_blocking(move || heard_within(&path, window))
+            .await
+            .ok()
+            .flatten();
+        if let Some(left) = heard {
             tokio::select! {
                 _ = retired.changed() => return,
                 changed = pulse.changed() => {
@@ -380,23 +509,54 @@ async fn watch_silence(
     }
 }
 
-/// Cancel the principal's working orders, retrying a failed pass; returns
-/// whether the principal acted meanwhile, ending the silence.
+/// Cancel the principal's working orders, retrying failed passes with
+/// capped exponential backoff while working orders remain uncancelled;
+/// returns whether the principal acted meanwhile, ending the silence.
 async fn cancel_in_silence(
     pulse: &mut watch::Receiver<Pulse>,
     reaper: &Reaper,
     window: Duration,
 ) -> bool {
-    for attempt in 1..=MAX_ATTEMPTS {
-        if !reaper.fire(window).await || attempt == MAX_ATTEMPTS {
+    let mut delay = RETRY_AFTER;
+    let mut attempt: u32 = 0;
+    loop {
+        attempt = attempt.saturating_add(1);
+        if !reaper.fire(window).await {
             return false;
         }
+        tracing::warn!(
+            principal = %reaper.principal.name,
+            attempt,
+            retry_secs = delay.as_secs(),
+            "dead-man cancel pass left working orders uncancelled or unreadable; retrying"
+        );
         tokio::select! {
             _ = pulse.changed() => return true,
-            () = tokio::time::sleep(RETRY_AFTER) => {}
+            () = tokio::time::sleep(delay) => {}
         }
+        delay = delay.saturating_mul(2).min(MAX_RETRY_AFTER);
     }
-    false
+}
+
+/// Cancel working orders for a principal removed from policy, retrying with
+/// capped exponential backoff until no working orders remain uncancelled.
+async fn cancel_until_clear(reaper: &Reaper, window: Duration) {
+    let mut delay = RETRY_AFTER;
+    let mut attempt: u32 = 0;
+    loop {
+        attempt = attempt.saturating_add(1);
+        if !reaper.fire(window).await {
+            return;
+        }
+        tracing::warn!(
+            principal = %reaper.principal.name,
+            attempt,
+            retry_secs = delay.as_secs(),
+            "removed principal still has working orders or unreadable venue; retrying"
+        );
+        tokio::time::sleep(delay).await;
+        delay = delay.saturating_mul(2).min(MAX_RETRY_AFTER);
+    }
 }
 
 /// What the switch needs to cancel a principal's orders, apart from the
@@ -547,12 +707,12 @@ impl Reaper {
         &self,
         unread: &mut Vec<ToolFailure>,
     ) -> Result<Vec<(String, String)>, ToolFailure> {
-        let lookback = chrono::Duration::days(ORDER_LOOKBACK_DAYS);
+        let lookback = jiff::SignedDuration::from_hours(ORDER_LOOKBACK_DAYS * 24);
         let records = self
             .audit
             .records_since(
                 &self.principal.name,
-                (self.audit.database().clock().now() - lookback).timestamp_millis(),
+                (self.audit.database().clock().now() - lookback).as_millisecond(),
             )
             .await?;
         let accounts = placed(&records, &self.principal);
@@ -635,7 +795,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
             .mount(&venue)
             .await;
-        let placed_at = chrono::DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        let placed_at = jiff::Timestamp::from_millisecond(1_800_000_000_000).unwrap();
         let clock = Arc::new(ManualClock::new(placed_at));
         let dir = tempfile::tempdir().unwrap();
         let tokens = dir.path().join("tokens.json");
@@ -647,7 +807,7 @@ mod tests {
                 "Bearer".into(),
                 1800,
                 "".into(),
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
             ))
             .unwrap();
         let mut client = rustyschwab::ClientConfig::default();
@@ -694,10 +854,13 @@ mod tests {
             audit,
             backend: Backend::Live(Arc::new(client)),
         };
-        let lookback = chrono::Duration::days(ORDER_LOOKBACK_DAYS);
+        let lookback = jiff::SignedDuration::from_hours(ORDER_LOOKBACK_DAYS * 24);
         for (at, reads) in [
             (placed_at + lookback, 1),
-            (placed_at + lookback + chrono::Duration::milliseconds(1), 1),
+            (
+                placed_at + lookback + jiff::SignedDuration::from_millis(1),
+                1,
+            ),
         ] {
             clock.set(at);
             let mut unread = Vec::new();
@@ -805,6 +968,25 @@ mod tests {
     #[test]
     fn the_beacon_counts_down_and_resets_on_a_call() {
         let dir = tempfile::tempdir().unwrap();
+        let dummy = rustyschwab::SchwabClient::new(
+            rustyschwab::config::ConfigBuilder::new()
+                .oauth(rustyschwab::OAuthConfig {
+                    app_key: "x".repeat(32),
+                    app_secret: "y".repeat(16),
+                    tokens_file: dir.path().join("tokens.json"),
+                    ..rustyschwab::OAuthConfig::default()
+                })
+                .streaming(None)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        let audit = OrderJournal::new(dir.path().join("audit.json"));
+        let reaper = Reaper {
+            principal: Arc::new(crate::policy::tests::policy()),
+            audit,
+            backend: Backend::Live(Arc::new(dummy)),
+        };
         let heartbeat = dir.path().join("audit.alive");
         let beacon = |silent: u64| {
             let (pulse, _) = watch::channel(Pulse {
@@ -813,10 +995,12 @@ mod tests {
             });
             Arc::new(Beacon {
                 window: Duration::from_secs(60),
+                reaper: reaper.clone(),
                 shared: Arc::new(SharedPulse { pulse }),
                 retired: watch::channel(false).0,
                 heartbeat: heartbeat.clone(),
                 touched: Mutex::new(None),
+                touch_in_flight: Arc::new(AtomicBool::new(false)),
                 firings: watch::channel(0).1,
             })
         };
@@ -873,5 +1057,51 @@ mod tests {
         assert_eq!(second.shared.pulse.borrow().in_flight, 1);
         drop(in_flight);
         assert_eq!(second.shared.pulse.borrow().in_flight, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn heartbeat_touch_refuses_symlinks_and_sets_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("audit.alive");
+        touch(&file).unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let target = dir.path().join("victim");
+        std::fs::write(&target, "keep").unwrap();
+        let link = dir.path().join("link.alive");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(touch(&link).is_err(), "symlink heartbeat must be refused");
+    }
+
+    #[tokio::test]
+    async fn retire_missing_retires_removed_principals() {
+        let dir = tempfile::tempdir().unwrap();
+        let dummy = rustyschwab::SchwabClient::new(
+            rustyschwab::config::ConfigBuilder::new()
+                .oauth(rustyschwab::OAuthConfig {
+                    app_key: "x".repeat(32),
+                    app_secret: "y".repeat(16),
+                    tokens_file: dir.path().join("tokens.json"),
+                    ..rustyschwab::OAuthConfig::default()
+                })
+                .streaming(None)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        let audit = OrderJournal::new(dir.path().join("audit.json"));
+        let reaper = Reaper {
+            principal: Arc::new(crate::policy::tests::policy()),
+            audit,
+            backend: Backend::Live(Arc::new(dummy)),
+        };
+        let liveness = Liveness::default();
+        let beacon = liveness.arm(reaper, Some(Duration::from_secs(30))).unwrap();
+        liveness.retire_missing(&HashSet::new());
+        assert!(*beacon.retired.borrow());
+        assert!(liveness.beacons.lock().is_empty());
     }
 }

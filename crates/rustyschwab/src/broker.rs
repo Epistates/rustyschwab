@@ -20,6 +20,8 @@ pub struct Touch {
     pub ask: Option<Decimal>,
     pub mark: Option<Decimal>,
     pub last: Option<Decimal>,
+    /// Quote timestamp in Unix milliseconds, when reported by the venue.
+    pub quote_time_ms: Option<i64>,
 }
 impl Touch {
     /// What a price is judged against: the ask for a buy and the bid for a
@@ -177,12 +179,15 @@ impl TradingBackend for SchwabClient {
             ask: price(quote.ask_price),
             mark: price(quote.mark),
             last: price(quote.last_price),
+            quote_time_ms: quote.quote_time,
         }))
     }
     async fn working_orders(&self, account: &str) -> Result<Vec<String>> {
-        let now = chrono::Utc::now();
-        let params =
-            crate::types::trading::OrdersParams::new(now - chrono::Duration::days(59), now);
+        let now = jiff::Timestamp::now();
+        let params = crate::types::trading::OrdersParams::new(
+            now - jiff::SignedDuration::from_hours(59 * 24),
+            now,
+        );
         fn collect(order: &crate::types::trading::Order, ids: &mut Vec<String>) {
             if !order.status.is_some_and(|s| s.is_terminal())
                 && order.cancelable != Some(false)
@@ -294,6 +299,7 @@ impl TradingBackend for PaperBroker {
             .map(|quote| Touch {
                 bid: Some(quote.bid),
                 ask: Some(quote.ask),
+                quote_time_ms: Some(quote.source_at_ms),
                 ..Touch::default()
             }))
     }
@@ -330,6 +336,7 @@ mod tests {
             ask: price(1005),
             mark: price(1000),
             last: price(1001),
+            quote_time_ms: None,
         };
         assert_eq!(full.reference(true), price(1005));
         assert_eq!(full.reference(false), price(995));
@@ -344,5 +351,6 @@ mod tests {
         };
         assert_eq!(last.reference(true), price(420));
         assert_eq!(Touch::default().reference(true), None);
+        assert_eq!(Touch::default().quote_time_ms, None);
     }
 }

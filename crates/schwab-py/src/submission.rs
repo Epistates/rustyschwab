@@ -41,13 +41,17 @@ pub fn tagged(mut order: OrderRequest) -> (OrderRequest, String) {
 /// Milliseconds since the epoch, early by a second so a clock step between
 /// this call and the journal's own timestamp cannot hide the record.
 pub fn journal_window_start() -> i64 {
-    chrono::Utc::now().timestamp_millis() - 1_000
+    jiff::Timestamp::now().as_millisecond() - 1_000
 }
+
+/// Bound the diagnostic journal lookup so a stalled store cannot hold up an
+/// order response or timeout error.
+const LIVE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The journal attempt that sent `tag` as `operation` on `account`.
 ///
-/// A failed lookup is `None`: the order was accepted, and that must not turn
-/// into an error because a diagnostic read failed.
+/// A failed or timed-out lookup is `None`: the order was accepted, and that
+/// must not turn into an error because a diagnostic read failed or stalled.
 pub async fn live_attempt(
     sdk: &SchwabClient,
     account: &str,
@@ -55,11 +59,13 @@ pub async fn live_attempt(
     tag: &str,
     since_ms: i64,
 ) -> Option<String> {
-    let records = sdk
-        .order_journal()
-        .records_since(account, since_ms)
-        .await
-        .ok()?;
+    let records = tokio::time::timeout(
+        LIVE_ATTEMPT_TIMEOUT,
+        sdk.order_journal().records_since(account, since_ms),
+    )
+    .await
+    .ok()?
+    .ok()?;
     records
         .into_iter()
         .rev()

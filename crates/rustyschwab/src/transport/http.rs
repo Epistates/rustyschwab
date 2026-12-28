@@ -175,6 +175,10 @@ impl HttpTransport {
     }
 }
 
+/// Largest response body eligible for the DOM-based integral-float
+/// normalization fallback, preventing 5-10x RAM amplification on huge payloads.
+const MAX_NORMALIZE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Decode a response body. Schwab spells some integers as integral floats
 /// (`"openInterest": 12.0`, `"optionMultiplier": 100.0`) in places its
 /// schema types as integers; a body that fails to decode as is gets those
@@ -183,6 +187,9 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     match serde_json::from_slice(bytes) {
         Ok(value) => Ok(value),
         Err(error) => {
+            if bytes.len() > MAX_NORMALIZE_BYTES {
+                return Err(error.into());
+            }
             let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
                 return Err(error.into());
             };
@@ -249,12 +256,33 @@ async fn read_capped(mut response: Response, limit: usize) -> Result<Option<Vec<
 
 fn parse_retry_after(value: &str) -> Option<u64> {
     value.parse().ok().or_else(|| {
-        chrono::DateTime::parse_from_rfc2822(value)
-            .ok()
-            .map(|date| {
-                (date.with_timezone(&chrono::Utc) - chrono::Utc::now())
-                    .num_seconds()
-                    .max(0) as u64
-            })
+        jiff::fmt::rfc2822::parse(value).ok().map(|date| {
+            date.timestamp()
+                .duration_since(jiff::Timestamp::now())
+                .as_secs()
+                .max(0) as u64
+        })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_normalizes_small_payloads_and_skips_oversize_fallback() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Small {
+            count: i64,
+        }
+        let ok: Small = decode(br#"{"count": 12.0}"#).unwrap();
+        assert_eq!(ok.count, 12);
+
+        let mut big = Vec::with_capacity(MAX_NORMALIZE_BYTES + 64);
+        big.extend_from_slice(br#"{"count": 12.0, "pad": ""#);
+        big.resize(big.len() + MAX_NORMALIZE_BYTES, b'x');
+        big.extend_from_slice(br#""}"#);
+        assert!(big.len() > MAX_NORMALIZE_BYTES);
+        assert!(decode::<Small>(&big).is_err());
+    }
 }

@@ -1,7 +1,7 @@
 //! `OrderRequest::validate` refuses orders Schwab would reject or misread,
 //! before anything is sent.
 
-use chrono::NaiveDate;
+use rustyschwab_types::jiff::civil::date;
 use rustyschwab_types::trading::{
     OptionSymbol, OrderDuration, OrderInstruction, OrderRequest, OrderRequestLeg, OrderSession,
     OrderType, PriceLinkBasis, PriceLinkType,
@@ -366,10 +366,7 @@ fn quantities_are_sent_as_exact_json_numbers() {
 fn osi_symbols_parse_only_their_canonical_form() {
     // 2070 is 2070, not 1970.
     let late: OptionSymbol = "AAPL  700117C00100000".parse().unwrap();
-    assert_eq!(
-        late.expiration(),
-        NaiveDate::from_ymd_opt(2070, 1, 17).unwrap()
-    );
+    assert_eq!(late.expiration(), date(2070, 1, 17));
     for padded in ["  AAPL240517P00190000", "aapl  240517P00190000"] {
         assert!(padded.parse::<OptionSymbol>().is_err(), "{padded}");
     }
@@ -535,4 +532,132 @@ fn tags_and_symbols_refuse_control_characters_and_tags_are_bounded() {
         d("10"),
     );
     rejects(&spoofed, "control characters");
+}
+
+#[test]
+fn wave2b_order_conversion_validation_and_defaults() {
+    use rustyschwab_types::common::{AccountsInstrument, AssetType};
+    use rustyschwab_types::trading::{
+        Order, OrderLeg, OrderLegType, TransactionInstrument, TransactionUser, TransactionsParams,
+    };
+
+    // Missing broker enum fields default to Unknown instead of Equity/Buy.
+    let acct_inst: AccountsInstrument = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(acct_inst.asset_type, AssetType::Unknown);
+    let leg: OrderLeg = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(leg.order_leg_type, OrderLegType::Unknown);
+    assert_eq!(leg.instruction, OrderInstruction::Unknown);
+    let tx_inst: TransactionInstrument = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(tx_inst.asset_type, AssetType::Unknown);
+
+    // TransactionUser captures unknown fields in extra.
+    let user: TransactionUser =
+        serde_json::from_value(json!({"login": "jdoe", "newField": 42})).unwrap();
+    assert_eq!(user.extra["newField"], 42);
+
+    // Empty CSV deserializes to vec![].
+    let params: TransactionsParams = serde_json::from_value(json!({
+        "startDate": "2026-01-01T00:00:00Z",
+        "endDate": "2026-01-02T00:00:00Z",
+        "types": ""
+    }))
+    .unwrap();
+    assert!(params.types.is_empty());
+
+    // TryFrom<&Order> preserves cancelTime, toSymbol, divCapGains and rejects bad inputs.
+    let order: Order = serde_json::from_value(json!({
+        "session": "NORMAL", "duration": "DAY", "orderType": "MARKET",
+        "orderStrategyType": "SINGLE",
+        "releaseTime": "2030-01-02T14:30:00+0000",
+        "cancelTime": "2030-01-02T16:00:00+0000",
+        "orderLegCollection": [{
+            "orderLegType": "MUTUAL_FUND", "instruction": "EXCHANGE", "quantity": 10.5,
+            "divCapGains": "REINVEST", "toSymbol": "VFIAX",
+            "instrument": {"assetType": "MUTUAL_FUND", "symbol": "VTSAX"}
+        }]
+    }))
+    .unwrap();
+    let req = OrderRequest::try_from(&order).unwrap();
+    assert!(req.cancel_time.is_some());
+    assert_eq!(
+        req.order_leg_collection[0].to_symbol.as_deref(),
+        Some("VFIAX")
+    );
+    req.validate().unwrap();
+
+    // OrderRequest accepts Schwab +0000 timestamps directly on deserialize.
+    let round_trip: OrderRequest = serde_json::from_value(json!({
+        "session": "NORMAL", "duration": "DAY", "orderType": "MARKET",
+        "orderStrategyType": "SINGLE",
+        "releaseTime": "2030-01-02T14:30:00+0000",
+        "cancelTime": "2030-01-02T16:00:00+0000",
+        "orderLegCollection": [{
+            "instruction": "BUY", "quantity": 1,
+            "instrument": {"assetType": "EQUITY", "symbol": "AAPL"}
+        }]
+    }))
+    .unwrap();
+    assert!(round_trip.release_time.is_some());
+    assert!(round_trip.cancel_time.is_some());
+
+    // Unparseable releaseTime/cancelTime and missing orderStrategyType return Err.
+    let bad_release: Order = serde_json::from_value(json!({
+        "orderStrategyType": "SINGLE", "releaseTime": "not-a-time"
+    }))
+    .unwrap();
+    assert_eq!(
+        OrderRequest::try_from(&bad_release).unwrap_err().field(),
+        Some("releaseTime")
+    );
+    let bad_cancel: Order = serde_json::from_value(json!({
+        "orderStrategyType": "SINGLE", "cancelTime": "not-a-time"
+    }))
+    .unwrap();
+    assert_eq!(
+        OrderRequest::try_from(&bad_cancel).unwrap_err().field(),
+        Some("cancelTime")
+    );
+    let no_strat: Order = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(
+        OrderRequest::try_from(&no_strat).unwrap_err().field(),
+        Some("orderStrategyType")
+    );
+
+    // Mutual fund restricted to NORMAL/DAY/MARKET and toSymbol validated.
+    let mut bad_mf = req.clone();
+    bad_mf.duration = Some(rustyschwab_types::trading::OrderDuration::Gtc);
+    assert_eq!(bad_mf.validate().unwrap_err().field(), Some("duration"));
+    let mut same_sym = req.clone();
+    same_sym.order_leg_collection[0].to_symbol = Some("VTSAX".into());
+    assert_eq!(
+        same_sym.validate().unwrap_err().field(),
+        Some("orderLegCollection[0].toSymbol")
+    );
+
+    // activationPrice is checked against tick size.
+    let mut conditional = OrderRequest::limit(buy(1), d("10.00"));
+    conditional.activation_price = Some(d("10.005"));
+    assert_eq!(
+        conditional
+            .validate_price_increment(d("0.01"))
+            .unwrap_err()
+            .field(),
+        Some("activationPrice")
+    );
+
+    // Multi-leg order.quantity must equal gcd of legs and be whole for non-mutual-fund.
+    let mut spread: OrderRequest = serde_json::from_value(json!({
+        "orderStrategyType": "SINGLE", "orderType": "NET_DEBIT",
+        "session": "NORMAL", "duration": "DAY", "price": "1.00", "quantity": 1,
+        "orderLegCollection": [
+            {"instruction": "BUY_TO_OPEN", "quantity": 2,
+             "instrument": {"symbol": "AAPL  301218C00150000", "assetType": "OPTION"}},
+            {"instruction": "SELL_TO_OPEN", "quantity": 4,
+             "instrument": {"symbol": "AAPL  301218C00160000", "assetType": "OPTION"}}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(spread.validate().unwrap_err().field(), Some("quantity"));
+    spread.quantity = Some(d("2"));
+    spread.validate().unwrap();
 }

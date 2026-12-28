@@ -1,11 +1,12 @@
 # MCP server and LLM integration
 
 Reviewed 2026-09-10; transport updated 2026-10-11. The MCP server runs on
-TurboMCP 4 (see [TurboMCP v4](#turbomcp-v4)), with
-explicit behavior annotations for all 40 tools (`build_order`, which expands
+TurboMCP 4.0.0 (see [TurboMCP v4](#turbomcp-v4)), with
+explicit behavior annotations for all 45 tools (`build_order`, which expands
 an `OrderSpec` locally, `check_order`, the local pre-flight described below,
 `get_server_status`, the three projection tools, `get_portfolio_summary`,
-`get_order_status`, `get_trade_journal` and `get_performance` were added after the review, as
+`get_order_status`, `get_trade_journal`, `get_performance`, `run_backtest`,
+and `stream_wait` were added after the review, as
 were the one resource and one prompt described under
 [Prompts and resources](#prompts-and-resources)). Reads and previews are marked
 read-only; order and stream mutations are conservatively marked destructive
@@ -561,12 +562,24 @@ local stdio transport answers `not_permitted`.
 
 ## Performance
 
-`get_performance(account_hash, since?, until?, symbols?)` evaluates how an
+`get_performance(account_hash, since?, until?, symbols?, include_fees?)` evaluates how an
 account has traded from its own fills, so a model reads verified numbers
 instead of doing the arithmetic (`crates/rustyschwab-mcp/src/performance/mod.rs`,
 over the SDK's `rustyschwab::performance::analyze`). It is a read tool like
-`get_portfolio_summary`: a principal needs the tool and the account, and
-`symbols` narrows the fills to those symbols and the options on them.
+`get_portfolio_summary`: a principal needs the tool and the account,
+`symbols` narrows the fills to those symbols and the options on them, and
+`include_fees` (default `false`) fetches live transaction fees to subtract from
+realized P&L when available.
+
+`run_backtest(symbols, strategy, candles?, history?, starting_cash?, simulation?)`
+replays a declarative strategy (`sma_crossover`, `rsi_mean_reversion`, `breakout`,
+`buy_and_hold`, or explicit `signals`) over inline `candles` or Schwab price
+`history` through an isolated paper venue (`candle-bbo-v1`) without touching any
+live account or durable paper store.
+
+`stream_wait(service, keys?, timeout_ms?, after_timestamp_ms?, after_revision?)`
+waits reactively for new cached updates in a subscribed streaming service without
+polling (`timeout_ms` defaults to `5000` and is capped at `order_status::MAX_WAIT_MS`).
 
 The window defaults to the last 30 days ending now (`since` and `until` take
 the [query windows](#query-windows) spellings). Schwab lists only the last
@@ -848,8 +861,7 @@ release.
 
 ## TurboMCP v4
 
-The server runs on TurboMCP `4.0.0-beta.1`, a prerelease whose API is
-frozen for 4.0. One set of handlers answers the `2025-06-18` and
+The server runs on TurboMCP `4.0.0`. One set of handlers answers the `2025-06-18` and
 `2025-11-25` session revisions and the stateless `2026-07-28` revision; a
 client picks by the version it sends. On the stateless revision there is no
 `initialize` or session: each request carries its protocol version and

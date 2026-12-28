@@ -90,7 +90,7 @@ impl Principals {
     /// The principal `token` authenticates, with the credential's expiry
     /// (Unix seconds) and the policy generation it was checked against.
     async fn authenticate(&self, token: &str) -> Option<(String, i64, u64)> {
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         if let Some(identity) = &self.identity {
             let claims = identity.verify(token).await.ok()?;
             let registry = self.registry.read();
@@ -215,7 +215,7 @@ impl PrincipalRouter {
             .claim(GENERATION_CLAIM)
             .and_then(Value::as_u64)
             .ok_or_else(refused)?;
-        if expires_at <= chrono::Utc::now().timestamp() {
+        if expires_at <= jiff::Timestamp::now().as_second() {
             return Err(refused());
         }
         self.principals.server(name, generation).ok_or_else(refused)
@@ -299,15 +299,92 @@ pub const WEBSOCKET_PATH: &str = "/";
 /// The calls one WebSocket connection may have in flight.
 const WEBSOCKET_MAX_IN_FLIGHT: usize = 32;
 
+/// Request body size limit applied explicitly to HTTP and WebSocket upgrades.
+const HTTP_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Maximum concurrent requests admitted across all clients.
+const HTTP_MAX_IN_FLIGHT: usize = 256;
+
+/// Maximum concurrent requests admitted per client.
+const HTTP_MAX_IN_FLIGHT_PER_CLIENT: usize = 64;
+
+/// Default `Host` allowlist when [`ALLOWED_HOSTS_ENV`] is unset.
+const LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "[::1]"];
+
+/// Optional comma-separated list of allowed HTTP/WebSocket `Host` headers
+/// (e.g. behind a TLS-terminating proxy with `SCHWAB_MCP_ALLOW_REMOTE=1`).
+/// Defaults to loopback (`localhost`, `127.0.0.1`, `[::1]`).
+pub const ALLOWED_HOSTS_ENV: &str = "SCHWAB_MCP_ALLOWED_HOSTS";
+
+/// Parse a comma-separated `Host` allowlist, falling back to loopback when
+/// empty or unset.
+pub fn parse_allowed_hosts(raw: Option<&str>) -> Vec<String> {
+    let parsed: Vec<String> = raw
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if parsed.is_empty() {
+        LOOPBACK_HOSTS.iter().map(|&h| h.to_owned()).collect()
+    } else {
+        parsed
+    }
+}
+
+/// The `Host` allowlist from [`ALLOWED_HOSTS_ENV`], defaulting to loopback.
+pub fn allowed_hosts_from_env() -> Vec<String> {
+    parse_allowed_hosts(std::env::var(ALLOWED_HOSTS_ENV).ok().as_deref())
+}
+
 /// What a network transport needs: the dispatcher over every principal and
 /// the authenticator that names them.
 #[derive(Debug, Clone)]
 pub struct Network {
     pub dispatcher: VersionDispatcher<PrincipalRouter>,
     pub credentials: Arc<Credentials>,
+    allowed_hosts: Vec<String>,
 }
 
 impl Network {
+    /// Override the `Host` allowlist applied to HTTP and WebSocket requests.
+    /// Defaults to loopback (`localhost`, `127.0.0.1`, `[::1]`).
+    #[must_use]
+    pub fn with_allowed_hosts(
+        mut self,
+        hosts: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let hosts: Vec<String> = hosts
+            .into_iter()
+            .map(Into::into)
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty())
+            .collect();
+        self.allowed_hosts = if hosts.is_empty() {
+            LOOPBACK_HOSTS.iter().map(|&h| h.to_owned()).collect()
+        } else {
+            hosts
+        };
+        self
+    }
+
+    fn http_config(&self) -> HttpConfig {
+        // Explicit limits and Host pinning: `HostPolicy::Default` only pins
+        // loopback when served via `Http::bind`/`Http::listener`, not when
+        // mounted via `turbomcp::http::service(...)`. `HttpConfig::new()`
+        // rejects any `Origin` header with 403 by default.
+        let mut config = HttpConfig::new()
+            .with_authenticator(self.credentials.clone())
+            .with_max_body_bytes(HTTP_MAX_BODY_BYTES)
+            .with_max_in_flight(HTTP_MAX_IN_FLIGHT)
+            .with_max_in_flight_per_client(HTTP_MAX_IN_FLIGHT_PER_CLIENT);
+        for host in &self.allowed_hosts {
+            config = config.with_allowed_host(host);
+        }
+        config
+    }
+
     /// The Streamable HTTP endpoint at `/mcp`, with RFC 9728 metadata at
     /// `/.well-known/oauth-protected-resource`. A request has two minutes
     /// to be admitted, authenticated and read, and to begin its response; a
@@ -317,8 +394,7 @@ impl Network {
     pub fn http_router(&self) -> Router {
         Router::new().fallback_service(turbomcp::http::service(
             turbomcp::Server::new(self.dispatcher.clone()),
-            HttpConfig::new()
-                .with_authenticator(self.credentials.clone())
+            self.http_config()
                 .with_request_timeout(std::time::Duration::from_secs(120)),
         ))
     }
@@ -327,8 +403,8 @@ impl Network {
     /// `shutdown` fires. The credential is checked before the upgrade (a
     /// bad one is answered `401`) and its principal re-checked on every
     /// request; the connection is closed when the credential expires, and
-    /// browser origins are refused. Each connection is its own session for
-    /// clients on the session-based revisions.
+    /// browser origins and unlisted hosts are refused. Each connection is
+    /// its own session for clients on the session-based revisions.
     ///
     /// WebSocket is a route on turbomcp's HTTP endpoint, so the listener
     /// also answers Streamable HTTP at `/mcp`, behind the same credential
@@ -348,9 +424,7 @@ impl Network {
             ))
             .serve(
                 Http::listener(listener).with_config(
-                    HttpConfig::new()
-                        .with_authenticator(self.credentials.clone())
-                        .with_max_body_bytes(1024 * 1024)
+                    self.http_config()
                         .with_shutdown(shutdown)
                         .with_websocket(WebSocketConfig::new(WEBSOCKET_PATH)),
                 ),
@@ -399,9 +473,14 @@ pub fn network_reloadable(
             s.inner.stream_hub(),
             s.approval_notifier().cloned(),
             s.liveness().clone(),
+            s.active_attempts().clone(),
             s.call_timeout(),
         )
     });
+    let initial_stream_owner = servers
+        .iter()
+        .find(|s| s.principal.owns_streaming())
+        .map(|s| s.principal.name.clone());
     let (info, instructions, versions) = servers.first().map_or_else(
         || {
             (
@@ -413,14 +492,17 @@ pub fn network_reloadable(
         |s| (s.server_info(), s.instructions(), s.supported_versions()),
     );
     let principals = Principals::new(servers, identity);
-    if let (Some(path), Some((backend, switches, hub, notifier, liveness, call_timeout))) =
-        (policy_path, shared)
+    if let (
+        Some(path),
+        Some((backend, switches, hub, notifier, liveness, active_attempts, call_timeout)),
+    ) = (policy_path, shared)
     {
         let weak = Arc::downgrade(&principals.registry);
         let static_credentials = principals.identity.is_none();
         let initial = crate::read_config(&path).ok();
         tokio::spawn(async move {
             let mut previous = initial;
+            let mut stream_owner = initial_stream_owner;
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 let Some(registry) = weak.upgrade() else {
@@ -444,11 +526,20 @@ pub fn network_reloadable(
                     .filter(|policies| validate_policies(policies, static_credentials).is_ok());
                 let valid = policies.is_some();
                 let policies = policies.unwrap_or_default();
-                // With no principal left to control it, nobody can see or
-                // stop the stream: stop it now.
-                if !policies.iter().any(PrincipalPolicy::owns_streaming) {
+                // Stop and clear the stream whenever nobody owns it OR the
+                // owning principal changed, so the new owner never inherits
+                // the previous owner's cached snapshots / ACCT_ACTIVITY events.
+                let next_owner = policies
+                    .iter()
+                    .find(|p| p.owns_streaming())
+                    .map(|p| p.name.clone());
+                if next_owner != stream_owner {
                     hub.shutdown().await;
+                    stream_owner = next_owner;
                 }
+                let kept_names: std::collections::HashSet<String> =
+                    policies.iter().map(|p| p.name.clone()).collect();
+                liveness.retire_missing(&kept_names);
                 let servers = policies
                     .into_iter()
                     .map(|policy| {
@@ -460,6 +551,7 @@ pub fn network_reloadable(
                             liveness.clone(),
                         )
                         .with_approval_notifier(notifier.clone())
+                        .with_active_attempts(active_attempts.clone())
                         .with_call_timeout(call_timeout)
                     })
                     .collect();
@@ -482,6 +574,7 @@ pub fn network_reloadable(
             .with_prompts()
             .build(),
         credentials: Arc::new(Credentials { principals }),
+        allowed_hosts: LOOPBACK_HOSTS.iter().map(|&h| h.to_owned()).collect(),
     }
 }
 
@@ -516,7 +609,7 @@ mod tests {
         )
         .unwrap();
         let policy: PrincipalPolicy = serde_json::from_value(
-            serde_json::json!({"name":name,"token_sha256":digest(token.as_bytes()),"token_expires_at":chrono::Utc::now().timestamp()+3600,"tools":tools}),
+            serde_json::json!({"name":name,"token_sha256":digest(token.as_bytes()),"token_expires_at":jiff::Timestamp::now().as_second()+3600,"tools":tools}),
         )
         .unwrap();
         AuthorizedServer::new(
@@ -530,6 +623,7 @@ mod tests {
         let mut builder = Request::builder()
             .method("POST")
             .uri("/mcp")
+            .header("host", "127.0.0.1")
             .extension(axum::extract::ConnectInfo(
                 "127.0.0.1:32123".parse::<std::net::SocketAddr>().unwrap(),
             ))
@@ -801,5 +895,130 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn allowed_hosts_parser_defaults_to_loopback() {
+        assert_eq!(
+            parse_allowed_hosts(None),
+            vec!["localhost", "127.0.0.1", "[::1]"]
+        );
+        assert_eq!(
+            parse_allowed_hosts(Some("  ,  ")),
+            vec!["localhost", "127.0.0.1", "[::1]"]
+        );
+        assert_eq!(
+            parse_allowed_hosts(Some("mcp.example.com, localhost:8765")),
+            vec!["mcp.example.com", "localhost:8765"]
+        );
+    }
+
+    #[tokio::test]
+    async fn http_rejects_foreign_origin_and_foreign_host_with_403() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = "a".repeat(32);
+        let app = router(vec![server(&dir, "A", &token, &["get_quote"])]);
+
+        let mut evil_origin = post(Some(&token), list_tools());
+        evil_origin
+            .headers_mut()
+            .insert("origin", "https://evil.example".parse().unwrap());
+        let res = app.clone().oneshot(evil_origin).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let mut evil_host = post(Some(&token), list_tools());
+        evil_host
+            .headers_mut()
+            .insert("host", "evil.example".parse().unwrap());
+        let res = app.clone().oneshot(evil_host).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let mut missing_host = post(Some(&token), list_tools());
+        missing_host.headers_mut().remove("host");
+        let res = app.clone().oneshot(missing_host).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn websocket_rejects_foreign_origin_and_foreign_host_with_403() {
+        use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let token = "a".repeat(32);
+        let net = network(vec![server(&dir, "A", &token, &["get_quote"])]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = turbomcp::CancellationToken::new();
+        let stopped = stop.clone();
+        let serving = tokio::spawn(async move { net.serve_websocket(listener, stopped).await });
+
+        let mut origin_req = format!("ws://{address}{WEBSOCKET_PATH}")
+            .into_client_request()
+            .unwrap();
+        origin_req
+            .headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        origin_req
+            .headers_mut()
+            .insert("origin", "https://evil.example".parse().unwrap());
+        match tokio_tungstenite::connect_async(origin_req).await {
+            Err(Error::Http(refusal)) => assert_eq!(refusal.status(), StatusCode::FORBIDDEN),
+            other => panic!("expected 403 for foreign origin, got {other:?}"),
+        }
+
+        let mut host_req = format!("ws://{address}{WEBSOCKET_PATH}")
+            .into_client_request()
+            .unwrap();
+        host_req
+            .headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        host_req
+            .headers_mut()
+            .insert("host", "evil.example".parse().unwrap());
+        match tokio_tungstenite::connect_async(host_req).await {
+            Err(Error::Http(refusal)) => assert_eq!(refusal.status(), StatusCode::FORBIDDEN),
+            other => panic!("expected 403 for foreign host, got {other:?}"),
+        }
+
+        stop.cancel();
+        serving.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn policy_reload_changing_streaming_owner_clears_stream_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        let a = server(&dir, "A", &"a".repeat(32), &["stream_snapshot"]);
+        let b_policy: PrincipalPolicy = serde_json::from_value(serde_json::json!({
+            "name": "B",
+            "token_sha256": digest("b".repeat(32).as_bytes()),
+            "token_expires_at": jiff::Timestamp::now().as_second() + 3600,
+            "tools": ["stream_snapshot"],
+        }))
+        .unwrap();
+        let hub = a.inner.stream_hub();
+        let now = jiff::Timestamp::now().as_millisecond();
+        hub.cache()
+            .update_status(rustyschwab_types::streaming::StreamStatus {
+                ready: true,
+                generation: 1,
+                lost_messages: 0,
+                ..Default::default()
+            });
+        assert!(hub.cache().apply_baseline(
+            1,
+            "LEVELONE_EQUITIES",
+            "AAPL",
+            json!({"quote": {"bidPrice": 100.0, "askPrice": 101.0, "quoteTime": now}})
+        ));
+        assert!(!hub.cache().snapshot("LEVELONE_EQUITIES", None).is_empty());
+
+        std::fs::write(&path, serde_json::to_vec(&vec![&*a.principal]).unwrap()).unwrap();
+        let _app = router_reloadable(vec![a], None, Some(path.clone()));
+        std::fs::write(&path, serde_json::to_vec(&vec![&b_policy]).unwrap()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+        assert!(
+            hub.cache().snapshot("LEVELONE_EQUITIES", None).is_empty(),
+            "cache must be cleared when streaming owner changes"
+        );
     }
 }

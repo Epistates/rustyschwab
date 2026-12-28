@@ -27,6 +27,12 @@ pub(super) fn credit_cash(
     }
     if available_at_ms <= now {
         account.cash = add(account.cash, amount)?;
+    } else if let Some(existing) = account
+        .pending_cash
+        .iter_mut()
+        .find(|p| p.available_at_ms == available_at_ms)
+    {
+        existing.amount = add(existing.amount, amount)?;
     } else {
         if account.pending_cash.len() >= 10000 {
             return Err(corrupt("Pending cash capacity reached"));
@@ -170,6 +176,14 @@ pub(super) fn corporate_action(
             }
             _ => unreachable!(),
         };
+        if matches!(event, PaperEventKind::Split { .. })
+            && account
+                .positions
+                .get(symbol)
+                .is_some_and(|p| p.quantity.is_zero() && p.cost_basis.is_zero())
+        {
+            account.positions.remove(symbol);
+        }
         credit_cash(&mut account, amount, pay_at, clock.at_ms, id.clone())?;
         save_ledger(c, name, &account)?;
     }
@@ -189,148 +203,146 @@ impl PaperBroker {
     /// This detects inconsistencies, not coordinated hostile rewrites.
     pub async fn verify_integrity(&self) -> Result<PaperIntegrityReport> {
         let config = self.config.clone();
-        self.journal
-            .database()
-            .run(move |connection| {
-                let tx = connection.transaction().map_err(sql)?;
-                let sqlite: String = tx
-                    .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-                    .map_err(sql)?;
-                if sqlite != "ok" {
-                    return Err(Error::Storage("SQLite integrity check failed".into()));
+        self.db_read(move |connection| {
+            let tx = connection.transaction().map_err(sql)?;
+            let sqlite: String = tx
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .map_err(sql)?;
+            if sqlite != "ok" {
+                return Err(Error::Storage("SQLite integrity check failed".into()));
+            }
+            let clock: Clock = get(&tx, "paper_clock")?;
+            let (events, latest): (i64, i64) = tx
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM paper_events",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(sql)?;
+            if u64::try_from(events).ok() != Some(clock.sequence)
+                || u64::try_from(latest).ok() != Some(clock.sequence)
+            {
+                return Err(Error::Storage("Event continuity invariant failed".into()));
+            }
+            let open = open_orders(&tx)?;
+            for (name, settings) in &config.accounts {
+                let account = configured_ledger(&tx, name)?;
+                let basis =
+                    account
+                        .positions
+                        .values()
+                        .try_fold(Decimal::ZERO, |sum, position| {
+                            if position.quantity < Decimal::ZERO
+                                || !position.quantity.fract().is_zero()
+                                || position.cost_basis < Decimal::ZERO
+                                || (position.quantity.is_zero() && !position.cost_basis.is_zero())
+                            {
+                                return Err(Error::Storage("Position invariant failed".into()));
+                            }
+                            add(sum, position.cost_basis)
+                        })?;
+                let pending =
+                    account
+                        .pending_cash
+                        .iter()
+                        .try_fold(Decimal::ZERO, |sum, credit| {
+                            if credit.amount < Decimal::ZERO {
+                                return Err(Error::Storage("Cash credit invariant failed".into()));
+                            }
+                            add(sum, credit.amount)
+                        })?;
+                if account.cash < Decimal::ZERO
+                    || account.fees < Decimal::ZERO
+                    || add(add(account.cash, pending)?, basis)?
+                        != add(settings.initial_cash, account.realized_pnl)?
+                {
+                    return Err(Error::Storage(
+                        "Ledger conservation invariant failed".into(),
+                    ));
                 }
-                let clock: Clock = get(&tx, "paper_clock")?;
-                let (events, latest): (i64, i64) = tx
+                let mut held = Decimal::ZERO;
+                let mut sells: BTreeMap<String, Decimal> = BTreeMap::new();
+                for order in open.iter().filter(|order| &order.account == name) {
+                    held = add(held, order.reserved_cash)?;
+                    if !buy(order) {
+                        let value = sells.entry(symbol(order).into()).or_default();
+                        *value = add(*value, order.remaining_quantity)?;
+                    }
+                }
+                if held > account.cash
+                    || sells.iter().any(|(symbol, quantity)| {
+                        *quantity
+                            > account
+                                .positions
+                                .get(symbol)
+                                .map_or(Decimal::ZERO, |position| position.quantity)
+                    })
+                {
+                    return Err(Error::Storage(
+                        "Cash/inventory reservation invariant failed".into(),
+                    ));
+                }
+            }
+            let mut count = 0;
+            let mut statement = tx
+                .prepare("SELECT payload FROM paper_orders ORDER BY id")
+                .map_err(sql)?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(sql)?;
+            for row in rows {
+                let order: PaperOrder = serde_json::from_str(&row.map_err(sql)?)?;
+                validate_order(&order.request)?;
+                if order.filled_quantity < Decimal::ZERO
+                    || order.remaining_quantity < Decimal::ZERO
+                    || add(order.filled_quantity, order.remaining_quantity)?
+                        != order.request.order_leg_collection[0].quantity
+                    || order.reserved_cash != reserve_cash(&order, &config)?
+                {
+                    return Err(Error::Storage(
+                        "Order quantity/reservation invariant failed".into(),
+                    ));
+                }
+                let tagged: bool = tx
                     .query_row(
-                        "SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM paper_events",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        "SELECT EXISTS(SELECT 1 FROM used_order_tags WHERE account=?1 AND tag=?2)",
+                        params![order.account, order.request.tag],
+                        |row| row.get(0),
                     )
                     .map_err(sql)?;
-                if u64::try_from(events).ok() != Some(clock.sequence)
-                    || u64::try_from(latest).ok() != Some(clock.sequence)
+                let (quantity, notional, state): (String, String, String) = tx
+                    .query_row(
+                        "SELECT quantity, notional, state FROM reservations WHERE id=?1",
+                        [format!("paper-{}", order.order_id)],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(sql)?;
+                if !tagged
+                    || quantity.parse::<Decimal>().ok() != Some(order.remaining_quantity)
+                    || notional.parse::<Decimal>().ok() != Some(order.reserved_cash)
+                    || (state == "held") != order.status.is_open()
                 {
-                    return Err(Error::Storage("Event continuity invariant failed".into()));
+                    return Err(Error::Storage(
+                        "Durable order reservation/tag mismatch".into(),
+                    ));
                 }
-                let open = open_orders(&tx)?;
-                for (name, settings) in &config.accounts {
-                    let account = configured_ledger(&tx, name)?;
-                    let basis =
-                        account
-                            .positions
-                            .values()
-                            .try_fold(Decimal::ZERO, |sum, position| {
-                                if position.quantity < Decimal::ZERO
-                                    || !position.quantity.fract().is_zero()
-                                    || position.cost_basis < Decimal::ZERO
-                                    || (position.quantity.is_zero()
-                                        && !position.cost_basis.is_zero())
-                                {
-                                    return Err(Error::Storage("Position invariant failed".into()));
-                                }
-                                add(sum, position.cost_basis)
-                            })?;
-                    let pending =
-                        account
-                            .pending_cash
-                            .iter()
-                            .try_fold(Decimal::ZERO, |sum, credit| {
-                                if credit.amount < Decimal::ZERO {
-                                    return Err(Error::Storage(
-                                        "Cash credit invariant failed".into(),
-                                    ));
-                                }
-                                add(sum, credit.amount)
-                            })?;
-                    if account.cash < Decimal::ZERO
-                        || account.fees < Decimal::ZERO
-                        || add(add(account.cash, pending)?, basis)?
-                            != add(settings.initial_cash, account.realized_pnl)?
-                    {
-                        return Err(Error::Storage(
-                            "Ledger conservation invariant failed".into(),
-                        ));
-                    }
-                    let mut held = Decimal::ZERO;
-                    let mut sells: BTreeMap<String, Decimal> = BTreeMap::new();
-                    for order in open.iter().filter(|order| &order.account == name) {
-                        held = add(held, order.reserved_cash)?;
-                        if !buy(order) {
-                            let value = sells.entry(symbol(order).into()).or_default();
-                            *value = add(*value, order.remaining_quantity)?;
-                        }
-                    }
-                    if held > account.cash
-                        || sells.iter().any(|(symbol, quantity)| {
-                            *quantity
-                                > account
-                                    .positions
-                                    .get(symbol)
-                                    .map_or(Decimal::ZERO, |position| position.quantity)
-                        })
-                    {
-                        return Err(Error::Storage(
-                            "Cash/inventory reservation invariant failed".into(),
-                        ));
-                    }
-                }
-                let mut count = 0;
-                let mut statement = tx
-                    .prepare("SELECT payload FROM paper_orders ORDER BY id")
-                    .map_err(sql)?;
-                let rows = statement
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(sql)?;
-                for row in rows {
-                    let order: PaperOrder = serde_json::from_str(&row.map_err(sql)?)?;
-                    validate_order(&order.request)?;
-                    if order.filled_quantity < Decimal::ZERO
-                        || order.remaining_quantity < Decimal::ZERO
-                        || add(order.filled_quantity, order.remaining_quantity)?
-                            != order.request.order_leg_collection[0].quantity
-                        || order.reserved_cash != reserve_cash(&order, &config)?
-                    {
-                        return Err(Error::Storage(
-                            "Order quantity/reservation invariant failed".into(),
-                        ));
-                    }
-                    let tagged: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM used_order_tags WHERE account=?1 AND tag=?2)",
-                    params![order.account, order.request.tag], |row| row.get(0),
-                ).map_err(sql)?;
-                    let (quantity, notional, state): (String, String, String) = tx
-                        .query_row(
-                            "SELECT quantity, notional, state FROM reservations WHERE id=?1",
-                            [format!("paper-{}", order.order_id)],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                        )
-                        .map_err(sql)?;
-                    if !tagged
-                        || quantity.parse::<Decimal>().ok() != Some(order.remaining_quantity)
-                        || notional.parse::<Decimal>().ok() != Some(order.reserved_cash)
-                        || (state == "held") != order.status.is_open()
-                    {
-                        return Err(Error::Storage(
-                            "Durable order reservation/tag mismatch".into(),
-                        ));
-                    }
-                    count += 1;
-                }
-                Ok(PaperIntegrityReport {
-                    model_version: MODEL_VERSION.into(),
-                    accounts: config.accounts.len(),
-                    orders: count,
-                    event_sequence: clock.sequence,
-                })
+                count += 1;
+            }
+            Ok(PaperIntegrityReport {
+                model_version: MODEL_VERSION.into(),
+                accounts: config.accounts.len(),
+                orders: count,
+                event_sequence: clock.sequence,
             })
-            .await
+        })
+        .await
     }
 }
 
 pub(super) fn payload_receipt(payload: &str) -> String {
-    let hash = ring::digest::digest(&ring::digest::SHA256, payload.as_bytes());
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(payload.as_bytes());
     let hex = hash
-        .as_ref()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
@@ -349,6 +361,7 @@ impl PaperBroker {
         if through_sequence == 0 || through_sequence > i64::MAX as u64 {
             return Err(invalid("Invalid archive sequence"));
         }
+        self.ensure_writable()?;
         self.journal.database().backup(destination.clone()).await?;
         self.journal
             .database()
@@ -363,8 +376,9 @@ impl PaperBroker {
                 if through_sequence > saved.sequence {
                     return Err(invalid("Archive does not cover requested frontier"));
                 }
+                use sha2::Digest;
                 let mut file = std::fs::File::open(&destination)?;
-                let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+                let mut digest = sha2::Sha256::new();
                 let mut buffer = [0_u8; 65536];
                 loop {
                     let bytes = file.read(&mut buffer)?;
@@ -374,8 +388,7 @@ impl PaperBroker {
                     digest.update(&buffer[..bytes]);
                 }
                 let hash = digest
-                    .finish()
-                    .as_ref()
+                    .finalize()
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<String>();
@@ -441,12 +454,10 @@ impl PaperBroker {
     /// Number of atomically captured mutations. Missing on historical runs that
     /// predate capture; never infer complete history from partial audit records.
     pub async fn captured_command_count(&self) -> Result<u64> {
-        self.journal
-            .database()
-            .run(|connection| {
-                meta::get_json(connection, "paper_capture_count")?
-                    .ok_or_else(|| Error::Storage("Run lacks complete command capture".into()))
-            })
-            .await
+        self.db_read(|connection| {
+            meta::get_json(connection, "paper_capture_count")?
+                .ok_or_else(|| Error::Storage("Run lacks complete command capture".into()))
+        })
+        .await
     }
 }

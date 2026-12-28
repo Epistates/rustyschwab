@@ -77,7 +77,7 @@ async fn a_submission_holds_for_the_operator_and_for_nothing_else() {
                 "desk",
                 &landing,
                 "operator",
-                chrono::Utc::now().timestamp() + 60,
+                jiff::Timestamp::now().as_second() + 60,
             )
             .await
             .unwrap();
@@ -283,7 +283,7 @@ async fn check_order_reports_the_principal_verdict_without_dispatching() {
             "desk",
             &placement,
             "operator",
-            chrono::Utc::now().timestamp() + 60,
+            jiff::Timestamp::now().as_second() + 60,
         )
         .await
         .unwrap();
@@ -432,7 +432,7 @@ fn authorized_as(
 #[tokio::test]
 async fn a_live_server_dates_what_it_keeps_by_its_clients_clock() {
     use rustyschwab::clock::ManualClock;
-    let start = chrono::DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+    let start = jiff::Timestamp::from_millisecond(1_800_000_000_000).unwrap();
     let (_dir, server) = authorized_on(
         Switches::default(),
         policy(),
@@ -441,7 +441,7 @@ async fn a_live_server_dates_what_it_keeps_by_its_clients_clock() {
     assert_eq!(server.inner.backend().now().await.unwrap(), start);
     assert_eq!(
         server.client_approval_expires_at(),
-        start.timestamp() + CLIENT_APPROVAL_SECS
+        start.as_second() + CLIENT_APPROVAL_SECS
     );
     let id = server
         .audit
@@ -450,7 +450,7 @@ async fn a_live_server_dates_what_it_keeps_by_its_clients_clock() {
         .unwrap();
     assert_eq!(
         server.audit.record(&id).await.unwrap().unwrap().created_at,
-        start.timestamp_millis()
+        start.as_millisecond()
     );
 }
 /// `get_server_status` reports the client's clock as the server's time,
@@ -458,7 +458,7 @@ async fn a_live_server_dates_what_it_keeps_by_its_clients_clock() {
 #[tokio::test]
 async fn the_status_judges_a_delegation_by_the_clients_clock() {
     use rustyschwab::clock::ManualClock;
-    let start = chrono::DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+    let start = jiff::Timestamp::from_millisecond(1_800_000_000_000).unwrap();
     let clock = Arc::new(ManualClock::new(start));
     let desk: PrincipalPolicy = serde_json::from_value(serde_json::json!({
         "name": "desk", "token_sha256": "a".repeat(64),
@@ -467,7 +467,7 @@ async fn the_status_judges_a_delegation_by_the_clients_clock() {
         "require_approval": true, "max_delegation": {"mode": "autonomous"}}))
     .unwrap();
     let (_dir, server) = authorized_on(Switches::default(), desk.clone(), clock.clone());
-    let until = start.timestamp_millis() + 1;
+    let until = start.as_millisecond() + 1;
     crate::delegation::grant(
         &server.audit,
         &desk,
@@ -478,7 +478,7 @@ async fn the_status_judges_a_delegation_by_the_clients_clock() {
     .await
     .unwrap();
     for (at, needs_approval) in [(until - 1, false), (until, true), (until + 1, true)] {
-        clock.set(chrono::DateTime::from_timestamp_millis(at).unwrap());
+        clock.set(jiff::Timestamp::from_millisecond(at).unwrap());
         let result = crate::testing::call_tool(&server, "get_server_status", serde_json::json!({}))
             .await
             .unwrap();
@@ -616,7 +616,7 @@ async fn an_unsent_submission_gives_its_approval_back() {
             "desk",
             &digest,
             "operator",
-            chrono::Utc::now().timestamp() + 60,
+            jiff::Timestamp::now().as_second() + 60,
         )
         .await
         .unwrap();
@@ -654,7 +654,7 @@ async fn a_stranded_dispatch_is_settled_from_the_venue_journal() {
             "desk",
             &digest,
             "operator",
-            chrono::Utc::now().timestamp() + 600,
+            jiff::Timestamp::now().as_second() + 600,
         )
         .await
         .unwrap();

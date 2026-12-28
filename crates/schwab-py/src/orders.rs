@@ -12,7 +12,7 @@
 
 use crate::convert::{Json, from_py, from_value, is_instance, to_json};
 use crate::errors::{Failure, to_pyerr};
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use rustyschwab::Error;
@@ -38,7 +38,7 @@ fn decimal(obj: &Bound<'_, PyAny>, name: &str) -> Result<Decimal, Failure> {
 /// A `datetime.date` or an ISO `YYYY-MM-DD` string as a date. A
 /// `datetime.datetime` is refused: an expiration is a calendar day, and which
 /// day a timestamp means depends on a timezone.
-fn expiration(obj: &Bound<'_, PyAny>) -> Result<NaiveDate, Failure> {
+fn expiration(obj: &Bound<'_, PyAny>) -> Result<Date, Failure> {
     static DATETIME: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     let invalid = || {
         Failure::field(
@@ -74,8 +74,9 @@ fn build(spec: &Bound<'_, PyAny>) -> Result<OrderRequest, Failure> {
 /// Expand an order spec into the Schwab order JSON that `place_order` takes.
 ///
 /// `spec` is the `OrderSpec` of the SDK and the MCP `build_order` tool: a dict
-/// keyed by `kind` (`market`, `limit`, `stop`, `stop_limit`, `trailing_stop`,
-/// `net_debit`, `net_credit`, `net_zero`, `oco`, `trigger`, `bracket`).
+/// keyed by `kind` (`market`, `limit`, `market_on_close`, `limit_on_close`,
+/// `stop`, `stop_limit`, `trailing_stop`, `net_debit`, `net_credit`,
+/// `net_zero`, `oco`, `trigger`, `bracket`).
 /// Prices and quantities may be `str`, `int` or `Decimal`. A spec the SDK
 /// cannot expand, or an order its validation refuses, raises `ValidationError`.
 #[pyfunction]

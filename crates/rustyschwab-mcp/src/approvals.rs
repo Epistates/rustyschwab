@@ -113,7 +113,7 @@ fn describe_order(out: &mut String, order: &OrderRequest, depth: usize) {
         ("cancel", order.cancel_time),
     ] {
         if let Some(time) = time {
-            let _ = write!(out, " {name} {}", time.to_rfc3339());
+            let _ = write!(out, " {name} {time}");
         }
     }
     if let Some(method) = &order.tax_lot_method {
@@ -182,7 +182,7 @@ pub fn render(intent: &IntentRecord) -> String {
         IntentState::Approved {
             operator,
             expires_at,
-        } => format!("approved by {operator} until {expires_at}"),
+        } => format!("approved by {} until {expires_at}", shown(operator)),
         IntentState::Spent => "spent on an order".to_owned(),
         IntentState::Revoked => "revoked".to_owned(),
         IntentState::Lapsed => "approval lapsed; may be approved again".to_owned(),
@@ -191,8 +191,8 @@ pub fn render(intent: &IntentRecord) -> String {
     let mut out = format!(
         "{}  {}\n  principal {}, asked {} time(s), last at {} ({state})\n  {}",
         intent.digest,
-        intent.tool,
-        intent.principal,
+        shown(&intent.tool),
+        shown(&intent.principal),
         intent.seen,
         intent.last_seen,
         describe(&intent.tool, &intent.arguments)

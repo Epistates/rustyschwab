@@ -236,7 +236,7 @@ pub fn synthesize_quotes(
     let built = (|| {
         let histories = from_py::<Vec<PriceHistoryResponse>>(histories, "price histories")?;
         let model = from_py::<SyntheticBbo>(model, "synthetic quote model")?;
-        Ok::<_, Failure>(model.events(&histories, first_sequence)?)
+        Ok::<_, Failure>(py.detach(|| model.events(&histories, first_sequence))?)
     })();
     built.map(Json).map_err(|f| crate::errors::to_pyerr(py, f))
 }

@@ -132,6 +132,8 @@ enum DurableCommand {
     Resolve {
         attempt: String,
         #[arg(long)]
+        operator: String,
+        #[arg(long)]
         evidence: String,
     },
     /// Repair a state file that does not open because it holds an order ID
@@ -216,7 +218,7 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", journal.prune_history(before_ms).await?)
         }
         DurableCommand::Pending { hours, all } => {
-            let since = chrono::Utc::now().timestamp_millis() - hours.max(0) * 3_600_000;
+            let since = jiff::Timestamp::now().as_millisecond() - hours.max(0) * 3_600_000;
             for intent in journal.intents(None, since, 500).await? {
                 if all || intent.state == rustyschwab::execution::IntentState::Awaiting {
                     println!("{}\n", rustyschwab_mcp::approvals::render(&intent));
@@ -341,11 +343,19 @@ async fn main() -> anyhow::Result<()> {
                 println!("{repair}");
             }
         }
-        DurableCommand::Resolve { attempt, evidence } => {
+        DurableCommand::Resolve {
+            attempt,
+            operator,
+            evidence,
+        } => {
+            anyhow::ensure!(!operator.trim().is_empty(), "Operator is required");
+            anyhow::ensure!(!evidence.trim().is_empty(), "Evidence is required");
             journal
                 .finish(
                     &attempt,
-                    rustyschwab::execution::SubmissionOutcome::Reconciled { evidence },
+                    rustyschwab::execution::SubmissionOutcome::Reconciled {
+                        evidence: format!("Verified operator {operator}: {evidence}"),
+                    },
                 )
                 .await?
         }

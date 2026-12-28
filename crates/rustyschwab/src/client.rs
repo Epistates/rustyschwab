@@ -18,9 +18,10 @@ use crate::types::market_data::{
 use crate::types::trading::{
     Order, OrderRequest, OrderSubmitResponse, OrdersParams, Transaction, TransactionsParams,
 };
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tracing::{debug, info};
 use url::Url;
@@ -219,7 +220,11 @@ impl SchwabClient {
             .map_err(|e| Error::Config(format!("Invalid base URL: {e}")))?
             .origin()
             .ascii_serialization();
-        let budget_key = format!("{}:{origin}", config.oauth.app_key);
+        let app_key_hash: String = Sha256::digest(config.oauth.app_key.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let budget_key = format!("{app_key_hash}:{origin}");
         let auth_manager = AuthManager::new(config.oauth).map_err(Error::Auth)?;
         let transport = HttpTransport::new(
             config.client.base_url.clone(),
@@ -595,6 +600,7 @@ impl SchwabClient {
         attempt: &std::sync::OnceLock<String>,
     ) -> Result<OrderSubmitResponse> {
         self.ensure_live_state().await?;
+        self.submission_admission().await?;
         order.validate()?;
         let tagged_order = tagged(order);
         let order = &tagged_order;
@@ -763,7 +769,18 @@ impl SchwabClient {
         };
         let attempt_id = uuid::Uuid::new_v4().to_string();
         let sent = std::sync::atomic::AtomicBool::new(false);
+        let in_flight = std::sync::atomic::AtomicBool::new(false);
+        let breaker_generation = std::sync::atomic::AtomicU64::new(0);
         let result = async {
+            // The first token is fetched before acquiring the execution lease
+            // and outside the request deadline: a refresh has its own timeouts
+            // and must not hold the lease while refreshing.
+            let first_token = self
+                .inner
+                .auth_manager
+                .get_access_token()
+                .await
+                .map_err(Error::Auth)?;
             // Submissions sharing the credential take turns. The wait has its
             // own bound, and the deadline starts once this one's turn comes:
             // a queue must not eat the time a submission has to be answered.
@@ -779,14 +796,6 @@ impl SchwabClient {
             } else {
                 None
             };
-            // The first token is fetched outside the deadline too: a refresh
-            // has its own timeouts.
-            let first_token = self
-                .inner
-                .auth_manager
-                .get_access_token()
-                .await
-                .map_err(Error::Auth)?;
             let deadline = tokio::time::Instant::now() + timeout;
             // The error of the last attempt that finished, kept for the
             // timeout if the deadline falls while the next one is in flight.
@@ -838,11 +847,18 @@ impl SchwabClient {
                             self.inner.execution.arm(attempt).await?;
                         }
                         sent.store(true, std::sync::atomic::Ordering::Relaxed);
-                        call(token.clone()).await
+                        in_flight.store(true, std::sync::atomic::Ordering::Relaxed);
+                        let outcome = call(token.clone()).await;
+                        in_flight.store(false, std::sync::atomic::Ordering::Relaxed);
+                        outcome
                     };
                     let result = if protective {
                         attempt().await
                     } else {
+                        breaker_generation.store(
+                            self.inner.circuit_breaker.generation(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         self.inner
                             .circuit_breaker
                             .call(|| async {
@@ -870,10 +886,15 @@ impl SchwabClient {
                             .is_some_and(|e| e.http_status() == Some(StatusCode::UNAUTHORIZED))
                         && !refreshed
                     {
-                        self.inner
-                            .auth_manager
-                            .refresh_rejected_token(&token)
+                        let auth = self.inner.auth_manager.clone();
+                        let rejected = token.clone();
+                        tokio::spawn(async move { auth.refresh_rejected_token(&rejected).await })
                             .await
+                            .map_err(|e| {
+                                Error::Auth(crate::error::AuthError::RefreshFailed(format!(
+                                    "token refresh task failed: {e}"
+                                )))
+                            })?
                             .map_err(Error::Auth)?;
                         refreshed = true;
                         *last_failure.lock() = result.err();
@@ -886,11 +907,13 @@ impl SchwabClient {
                 tokio::time::timeout_at(deadline, operation)
                     .await
                     .unwrap_or_else(|_| {
-                        // A request in flight when the deadline fell went
-                        // unanswered: that is the breaker's business, though
-                        // the dropped call never told it.
-                        if sent.load(std::sync::atomic::Ordering::Relaxed) && !protective {
-                            self.inner.circuit_breaker.record_unanswered();
+                        // Only a request actually in flight when the deadline
+                        // fell went unanswered: a dropped 429/backoff wait
+                        // must not trip the circuit breaker.
+                        if in_flight.load(std::sync::atomic::Ordering::Relaxed) && !protective {
+                            self.inner.circuit_breaker.record_unanswered(
+                                breaker_generation.load(std::sync::atomic::Ordering::Relaxed),
+                            );
                         }
                         Err(Error::Timeout {
                             duration: timeout.as_secs(),
@@ -989,9 +1012,12 @@ impl SchwabClient {
         if symbols.is_empty() {
             return Err(Error::InvalidParameter("No symbols provided".to_string()));
         }
-        if let Some(symbol) = symbols.iter().find(|s| s.trim().is_empty()) {
+        if let Some(symbol) = symbols
+            .iter()
+            .find(|s| s.trim().is_empty() || s.contains(','))
+        {
             return Err(Error::InvalidParameter(format!(
-                "Blank symbol {symbol:?} in request"
+                "Invalid symbol {symbol:?} in request"
             )));
         }
         let mut params = vec![("symbols", symbols.join(","))];
@@ -1038,17 +1064,20 @@ impl SchwabClient {
             )
             .await?;
 
-        // The requested symbol should be the only key; fall back to the
-        // first entry in case Schwab normalizes the symbol spelling.
-        response
-            .quotes
-            .get(symbol)
-            .cloned()
-            .or_else(|| response.quotes.into_values().next())
-            .ok_or_else(|| Error::Api {
-                code: "NOT_FOUND".to_string(),
-                message: format!("no quote returned for symbol {symbol}"),
-            })
+        // The requested symbol should be the exact key; allow the sole
+        // entry only when Schwab normalized a single-symbol response key.
+        if let Some(item) = response.quotes.get(symbol) {
+            return Ok(item.clone());
+        }
+        if response.quotes.len() == 1
+            && let Some(item) = response.quotes.into_values().next()
+        {
+            return Ok(item);
+        }
+        Err(Error::Api {
+            code: "NOT_FOUND".to_string(),
+            message: format!("no quote returned for symbol {symbol}"),
+        })
     }
 
     /// Get price history for a symbol.
@@ -1177,7 +1206,7 @@ impl SchwabClient {
     pub async fn get_markets(
         &self,
         markets: &[Market],
-        date: Option<NaiveDate>,
+        date: Option<Date>,
     ) -> Result<MarketsHoursResponse> {
         if markets.is_empty() {
             return Err(Error::InvalidParameter("No markets provided".into()));
@@ -1208,7 +1237,7 @@ impl SchwabClient {
     pub async fn get_market(
         &self,
         market: Market,
-        date: Option<NaiveDate>,
+        date: Option<Date>,
     ) -> Result<MarketsHoursResponse> {
         let mut params = Vec::new();
         if let Some(date) = date {
@@ -1728,5 +1757,23 @@ mod tests {
                 "{last:?}"
             );
         }
+    }
+
+    #[test]
+    fn quota_key_hashes_app_key_instead_of_storing_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_key = "SUPER_SECRET_APP_KEY_1234567890A";
+        let mut cfg = SchwabConfig::default();
+        cfg.oauth.app_key = app_key.into();
+        cfg.oauth.app_secret = "1234567890123456".into();
+        cfg.oauth.token_store_kind = crate::auth::TokenStoreKind::File;
+        cfg.oauth.tokens_file = dir.path().join("tokens.json");
+        let client = SchwabClient::new(cfg).unwrap();
+        assert!(!client.inner.quota_key.contains(app_key));
+        let expected_prefix: String = Sha256::digest(app_key.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(client.inner.quota_key.starts_with(&expected_prefix));
     }
 }

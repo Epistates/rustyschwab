@@ -20,7 +20,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -66,11 +66,24 @@ const SELECT_EVENT_PAYLOAD: &str = "SELECT payload FROM paper_events WHERE seque
 const REPLACE_EVENT_PAYLOAD: &str = "UPDATE paper_events SET payload=?2 WHERE sequence=?1";
 
 /// Independent execution engine. Durable configuration is immutable for a run.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PaperBroker {
     journal: OrderJournal,
+    /// Present only when opened via [`PaperBroker::open_read_only`].
+    read_only: Option<Arc<parking_lot::Mutex<Connection>>>,
     config: Arc<PaperConfig>,
     draining: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for PaperBroker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaperBroker")
+            .field("journal", &self.journal)
+            .field("read_only", &self.read_only.is_some())
+            .field("config", &self.config)
+            .field("draining", &self.draining)
+            .finish()
+    }
 }
 /// Title carried by every paper venue rejection, so callers can tell a
 /// simulated rejection from a Schwab one without parsing the detail text.
@@ -228,7 +241,7 @@ fn save_order(c: &Connection, order: &PaperOrder) -> Result<()> {
 }
 fn effective_clock(mut clock: Clock, config: &PaperConfig) -> Result<Clock> {
     if config.clock == PaperClockMode::Wall {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         if now < clock.at_ms {
             return Err(corrupt("Wall clock moved backwards"));
         }
@@ -608,28 +621,98 @@ impl PaperBroker {
             .await?;
         Ok(Self {
             journal,
+            read_only: None,
             config: Arc::new(config),
             draining: Arc::new(AtomicBool::new(false)),
         })
     }
+    /// Open an existing paper database strictly read-only using
+    /// `SQLITE_OPEN_READ_ONLY`. Never creates the file, never runs
+    /// `initialize`, and never touches `state.write.lock`. All mutating
+    /// operations are refused with `Error::Config`.
+    pub async fn open_read_only(config: PaperConfig, path: impl AsRef<Path>) -> Result<Self> {
+        validate_config(&config)?;
+        let journal = OrderJournal::new(path.as_ref().to_path_buf());
+        let db_path = journal.database().path().to_path_buf();
+        let expected_config = config.clone();
+        let conn = tokio::task::spawn_blocking(move || {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let c = Connection::open_with_flags(&db_path, flags).map_err(sql)?;
+            c.busy_timeout(std::time::Duration::from_secs(5))
+                .map_err(sql)?;
+            c.pragma_update(None, "query_only", "ON").map_err(sql)?;
+            let mode = meta::get(&c, "execution_mode")?;
+            if mode.as_deref() != Some("paper") {
+                return Err(Error::Config(
+                    "Read-only paper handle requires an initialized paper database".into(),
+                ));
+            }
+            let tables: i64 = c
+                .query_row(COUNT_PAPER_TABLES, [], |r| r.get(0))
+                .map_err(sql)?;
+            if tables != 5 {
+                return Err(Error::Storage(
+                    "Paper database is missing required tables; restore a complete backup".into(),
+                ));
+            }
+            let prior: Option<serde_json::Value> = meta::get_json(&c, "paper_config")?;
+            let Some(prior) = prior else {
+                return Err(Error::Config(
+                    "Paper database is missing paper_config metadata".into(),
+                ));
+            };
+            if canonical_json(&prior) != canonical_json(&serde_json::to_value(&expected_config)?) {
+                return Err(Error::Config(
+                    "Paper configuration differs from durable run".into(),
+                ));
+            }
+            Ok::<_, Error>(c)
+        })
+        .await
+        .map_err(|_| Error::Storage("Paper read-only open worker failed".into()))??;
+        Ok(Self {
+            journal,
+            read_only: Some(Arc::new(parking_lot::Mutex::new(conn))),
+            config: Arc::new(config),
+            draining: Arc::new(AtomicBool::new(false)),
+        })
+    }
+    fn ensure_writable(&self) -> Result<()> {
+        if self.read_only.is_some() {
+            return Err(Error::Config("Paper broker was opened read-only".into()));
+        }
+        Ok(())
+    }
+    async fn db_read<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        if let Some(ro) = &self.read_only {
+            let ro = ro.clone();
+            tokio::task::spawn_blocking(move || f(&mut ro.lock()))
+                .await
+                .map_err(|_| Error::Storage("Paper read-only worker failed".into()))?
+        } else {
+            self.journal.database().run(f).await
+        }
+    }
     pub(crate) async fn status(&self) -> Result<bool> {
         let config = self.config.clone();
-        self.journal
-            .database()
-            .run(move |c| {
-                let clock = effective_clock(get(c, "paper_clock")?, &config)?;
-                let mut statement = c.prepare("SELECT symbol FROM paper_quotes").map_err(sql)?;
-                let symbols = statement
-                    .query_map([], |r| r.get::<_, String>(0))
-                    .map_err(sql)?;
-                for symbol in symbols {
-                    if fresh_quote(c, &symbol.map_err(sql)?, &clock, &config)?.is_some() {
-                        return Ok(true);
-                    }
+        self.db_read(move |c| {
+            let clock = effective_clock(get(c, "paper_clock")?, &config)?;
+            let mut statement = c.prepare("SELECT symbol FROM paper_quotes").map_err(sql)?;
+            let symbols = statement
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sql)?;
+            for symbol in symbols {
+                if fresh_quote(c, &symbol.map_err(sql)?, &clock, &config)?.is_some() {
+                    return Ok(true);
                 }
-                Ok(false)
-            })
-            .await
+            }
+            Ok(false)
+        })
+        .await
     }
     pub fn order_journal(&self) -> &OrderJournal {
         &self.journal
@@ -685,6 +768,7 @@ impl PaperBroker {
         request: &OrderRequest,
         fence: Option<Lease>,
     ) -> Result<OrderSubmitResponse> {
+        self.ensure_writable()?;
         validate_order(request)?;
         let scope = format!(
             "paper-tag:{account}:{}",
@@ -700,7 +784,7 @@ impl PaperBroker {
                 let tx = c
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(sql)?;
-                let now = this.journal.database().clock().now().timestamp_millis();
+                let now = this.journal.database().clock().now().as_millisecond();
                 check_admission(&tx, fence.as_ref(), this.is_draining(), now)?;
                 let mut clock = effective_clock(get(&tx, "paper_clock")?, &this.config)?;
                 let tag = request
@@ -982,6 +1066,7 @@ impl PaperBroker {
     /// Acknowledges the cancel request. With latency, fills remain possible until
     /// the cancel becomes effective on a later event; inspect the final status.
     pub async fn cancel_order(&self, account: &str, id: &str) -> Result<()> {
+        self.ensure_writable()?;
         let scope = format!("paper-cancel:{account}:{id}");
         let account = account.to_owned();
         let id = id.to_owned();
@@ -1041,10 +1126,7 @@ impl PaperBroker {
     pub async fn get_order(&self, account: &str, id: &str) -> Result<PaperOrder> {
         let account = account.to_owned();
         let id = id.to_owned();
-        self.journal
-            .database()
-            .run(move |c| find_order(c, &account, &id))
-            .await
+        self.db_read(move |c| find_order(c, &account, &id)).await
     }
     /// Every fill recorded for each order id on `account`, in execution order.
     pub async fn fills_for_orders(
@@ -1059,80 +1141,74 @@ impl PaperBroker {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        self.journal
-            .database()
-            .run(move |c| {
-                ledger(c, &account)?;
-                let mut grouped = BTreeMap::<String, Vec<PaperFill>>::new();
-                if ids.is_empty() {
-                    return Ok(grouped);
-                }
-                for chunk in ids.chunks(400) {
-                    let placeholders = std::iter::repeat_n("?", chunk.len())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let sql_query = format!(
-                        "SELECT a.subject, a.payload \
+        self.db_read(move |c| {
+            ledger(c, &account)?;
+            let mut grouped = BTreeMap::<String, Vec<PaperFill>>::new();
+            if ids.is_empty() {
+                return Ok(grouped);
+            }
+            for chunk in ids.chunks(400) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql_query = format!(
+                    "SELECT a.subject, a.payload \
                          FROM paper_orders o \
                          JOIN audit a ON a.kind='paper_fill' AND a.subject=CAST(o.id AS TEXT) \
                          WHERE o.account=?1 AND o.id IN ({placeholders}) \
                          ORDER BY o.id, a.sequence"
-                    );
-                    let mut statement = c.prepare(&sql_query).map_err(sql)?;
-                    let params = std::iter::once(rusqlite::types::Value::from(account.clone()))
-                        .chain(chunk.iter().copied().map(rusqlite::types::Value::from));
-                    let mut rows = statement
-                        .query(rusqlite::params_from_iter(params))
-                        .map_err(sql)?;
-                    while let Some(row) = rows.next().map_err(sql)? {
-                        let id: String = row.get(0).map_err(sql)?;
-                        let payload: String = row.get(1).map_err(sql)?;
-                        let fill: PaperFill = serde_json::from_str(&payload)?;
-                        grouped.entry(id).or_default().push(fill);
-                    }
+                );
+                let mut statement = c.prepare(&sql_query).map_err(sql)?;
+                let params = std::iter::once(rusqlite::types::Value::from(account.clone()))
+                    .chain(chunk.iter().copied().map(rusqlite::types::Value::from));
+                let mut rows = statement
+                    .query(rusqlite::params_from_iter(params))
+                    .map_err(sql)?;
+                while let Some(row) = rows.next().map_err(sql)? {
+                    let id: String = row.get(0).map_err(sql)?;
+                    let payload: String = row.get(1).map_err(sql)?;
+                    let fill: PaperFill = serde_json::from_str(&payload)?;
+                    grouped.entry(id).or_default().push(fill);
                 }
-                Ok(grouped)
-            })
-            .await
+            }
+            Ok(grouped)
+        })
+        .await
     }
     /// Every fill recorded for the account's order `id`, in execution order.
     pub async fn fills(&self, account: &str, id: &str) -> Result<Vec<PaperFill>> {
         let account = account.to_owned();
         let id = id.to_owned();
-        self.journal
-            .database()
-            .run(move |c| {
-                find_order(c, &account, &id)?;
-                let mut statement = c.prepare(SELECT_FILLS).map_err(sql)?;
-                statement
-                    .query_map([id], |r| r.get::<_, String>(0))
-                    .map_err(sql)?
-                    .map(|v| Ok(serde_json::from_str(&v.map_err(sql)?)?))
-                    .collect()
-            })
-            .await
+        self.db_read(move |c| {
+            find_order(c, &account, &id)?;
+            let mut statement = c.prepare(SELECT_FILLS).map_err(sql)?;
+            statement
+                .query_map([id], |r| r.get::<_, String>(0))
+                .map_err(sql)?
+                .map(|v| Ok(serde_json::from_str(&v.map_err(sql)?)?))
+                .collect()
+        })
+        .await
     }
     /// The venue's latest quote for `symbol`, or `None` if it has never seen
     /// one. `fresh` tells whether an order would fill against it now.
     pub async fn quote(&self, symbol: &str) -> Result<Option<PaperQuote>> {
         let symbol = symbol.to_owned();
         let config = self.config.clone();
-        self.journal
-            .database()
-            .run(move |c| {
-                let Some(quote) = load_quote(c, &symbol)? else {
-                    return Ok(None);
-                };
-                let clock = effective_clock(get(c, "paper_clock")?, &config)?;
-                Ok(Some(PaperQuote {
-                    fresh: is_fresh(&quote, &clock, &config),
-                    symbol,
-                    source_at_ms: quote.source_at_ms,
-                    bid: quote.bid,
-                    ask: quote.ask,
-                }))
-            })
-            .await
+        self.db_read(move |c| {
+            let Some(quote) = load_quote(c, &symbol)? else {
+                return Ok(None);
+            };
+            let clock = effective_clock(get(c, "paper_clock")?, &config)?;
+            Ok(Some(PaperQuote {
+                fresh: is_fresh(&quote, &clock, &config),
+                symbol,
+                source_at_ms: quote.source_at_ms,
+                bid: quote.bid,
+                ask: quote.ask,
+            }))
+        })
+        .await
     }
     /// Bounded order history, ascending ID. Persist the last ID as the next cursor.
     pub async fn orders(
@@ -1145,59 +1221,55 @@ impl PaperBroker {
             return Err(invalid("Invalid paper history cursor/limit"));
         }
         let account = account.to_owned();
-        self.journal
-            .database()
-            .run(move |c| {
-                ledger(c, &account)?;
-                let mut statement = c.prepare(SELECT_ORDER_PAGE).map_err(sql)?;
-                statement
-                    .query_map(params![account, after_id as i64, limit], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .map_err(sql)?
-                    .map(|v| Ok(serde_json::from_str(&v.map_err(sql)?)?))
-                    .collect()
-            })
-            .await
+        self.db_read(move |c| {
+            ledger(c, &account)?;
+            let mut statement = c.prepare(SELECT_ORDER_PAGE).map_err(sql)?;
+            statement
+                .query_map(params![account, after_id as i64, limit], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(sql)?
+                .map(|v| Ok(serde_json::from_str(&v.map_err(sql)?)?))
+                .collect()
+        })
+        .await
     }
     pub async fn snapshot(&self, account: &str) -> Result<PaperSnapshot> {
         let account = account.to_owned();
         let config = self.config.clone();
-        self.journal
-            .database()
-            .run(move |c| {
-                let tx = c.transaction().map_err(sql)?;
-                let clock = effective_clock(get(&tx, "paper_clock")?, &config)?;
-                let ledger = ledger(&tx, &account)?;
-                let working_orders: Vec<_> = open_orders(&tx)?
-                    .into_iter()
-                    .filter(|o| o.account == account)
-                    .collect();
-                let reserved_cash = working_orders
-                    .iter()
-                    .try_fold(Decimal::ZERO, |sum, o| add(sum, o.reserved_cash))?;
-                let (market, basis) = mark_positions(&tx, &ledger, &clock, &config)?;
-                let equity = equity(&ledger, market)?;
-                let snapshot = PaperSnapshot {
-                    unsettled_cash: unsettled_cash(&ledger)?,
-                    clock: config.clock,
-                    mode: "paper".into(),
-                    model_version: MODEL_VERSION.into(),
-                    account,
-                    at_ms: clock.at_ms,
-                    event_sequence: clock.sequence,
-                    reserved_cash,
-                    available_cash: sub(ledger.cash, reserved_cash)?,
-                    equity,
-                    unrealized_pnl: market.map(|v| sub(v, basis)).transpose()?,
-                    daily_loss: session_loss(&ledger, &clock, equity)?,
-                    ledger,
-                    working_orders,
-                };
-                tx.commit().map_err(sql)?;
-                Ok(snapshot)
-            })
-            .await
+        self.db_read(move |c| {
+            let tx = c.transaction().map_err(sql)?;
+            let clock = effective_clock(get(&tx, "paper_clock")?, &config)?;
+            let ledger = ledger(&tx, &account)?;
+            let working_orders: Vec<_> = open_orders(&tx)?
+                .into_iter()
+                .filter(|o| o.account == account)
+                .collect();
+            let reserved_cash = working_orders
+                .iter()
+                .try_fold(Decimal::ZERO, |sum, o| add(sum, o.reserved_cash))?;
+            let (market, basis) = mark_positions(&tx, &ledger, &clock, &config)?;
+            let equity = equity(&ledger, market)?;
+            let snapshot = PaperSnapshot {
+                unsettled_cash: unsettled_cash(&ledger)?,
+                clock: config.clock,
+                mode: "paper".into(),
+                model_version: MODEL_VERSION.into(),
+                account,
+                at_ms: clock.at_ms,
+                event_sequence: clock.sequence,
+                reserved_cash,
+                available_cash: sub(ledger.cash, reserved_cash)?,
+                equity,
+                unrealized_pnl: market.map(|v| sub(v, basis)).transpose()?,
+                daily_loss: session_loss(&ledger, &clock, equity)?,
+                ledger,
+                working_orders,
+            };
+            tx.commit().map_err(sql)?;
+            Ok(snapshot)
+        })
+        .await
     }
     /// Atomically assign a durable sequence to a live input. Never available in replay mode.
     pub async fn append_live(&self, kind: PaperEventKind) -> Result<PaperEventResult> {
@@ -1209,6 +1281,7 @@ impl PaperBroker {
         kind: PaperEventKind,
         source: PaperEventSource,
     ) -> Result<PaperEventResult> {
+        self.ensure_writable()?;
         validate_source(&source)?;
         if self.config.clock != PaperClockMode::Wall {
             return Err(Error::Config(
@@ -1234,39 +1307,32 @@ impl PaperBroker {
     }
     /// The venue's time: the wall clock in wall mode, the replayed clock in
     /// replay mode (a backtest lives in its own past).
-    pub async fn venue_time(&self) -> Result<chrono::DateTime<chrono::Utc>> {
+    pub async fn venue_time(&self) -> Result<jiff::Timestamp> {
         let config = self.config.clone();
         let at_ms = self
-            .journal
-            .database()
-            .run(move |c| Ok(effective_clock(get(c, "paper_clock")?, &config)?.at_ms))
+            .db_read(move |c| Ok(effective_clock(get(c, "paper_clock")?, &config)?.at_ms))
             .await?;
-        chrono::DateTime::from_timestamp_millis(at_ms)
-            .ok_or_else(|| corrupt("Venue clock out of range"))
+        jiff::Timestamp::from_millisecond(at_ms).map_err(|_| corrupt("Venue clock out of range"))
     }
     pub async fn market_session(&self) -> Result<(String, bool)> {
-        self.journal
-            .database()
-            .run(|c| {
-                let clock: Clock = get(c, "paper_clock")?;
-                Ok((clock.session_id, clock.open))
-            })
-            .await
+        self.db_read(|c| {
+            let clock: Clock = get(c, "paper_clock")?;
+            Ok((clock.session_id, clock.open))
+        })
+        .await
     }
     pub async fn quote_watermark(&self, symbol: &str) -> Result<Option<i64>> {
         let symbol = symbol.to_owned();
-        self.journal
-            .database()
-            .run(move |c| {
-                c.query_row(
-                    "SELECT source_at FROM paper_quote_watermarks WHERE symbol=?1",
-                    [symbol],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sql)
-            })
-            .await
+        self.db_read(move |c| {
+            c.query_row(
+                "SELECT source_at FROM paper_quote_watermarks WHERE symbol=?1",
+                [symbol],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql)
+        })
+        .await
     }
     /// Apply exactly one sequenced market event atomically with fills and ledger
     /// changes. An exact event retry returns its original fills without reapplying.
@@ -1280,6 +1346,7 @@ impl PaperBroker {
         event: PaperEvent,
         source: PaperEventSource,
     ) -> Result<PaperEventResult> {
+        self.ensure_writable()?;
         validate_source(&source)?;
         check_sequenced(&event)?;
         let config = self.config.clone();
@@ -1294,6 +1361,7 @@ impl PaperBroker {
     /// backtest uses this to apply a bar's quotes for one commit instead of
     /// one per quote. At most 10,000 events per batch.
     pub async fn apply_batch(&self, events: Vec<PaperEvent>) -> Result<Vec<PaperEventResult>> {
+        self.ensure_writable()?;
         if events.len() > MAX_BATCH_EVENTS {
             return Err(invalid("Too many paper events in one batch"));
         }
@@ -1397,7 +1465,7 @@ fn apply_in(
             .checked_add(1)
             .filter(|n| *n <= i64::MAX as u64)
             .ok_or_else(|| corrupt("Event sequence exhausted"))?;
-        event.at_ms = chrono::Utc::now().timestamp_millis();
+        event.at_ms = jiff::Timestamp::now().as_millisecond();
     }
     let payload = encode(&canonical_json(&serde_json::to_value(&event)?))?;
     let prior: Option<(String, String)> = tx
@@ -1419,7 +1487,7 @@ fn apply_in(
         return Ok(result);
     }
     if config.clock == PaperClockMode::Wall {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         if event.at_ms > now || now - event.at_ms > config.quote_max_age_ms {
             return Err(invalid("Live paper event is stale or future dated"));
         }
@@ -1465,8 +1533,8 @@ fn apply_in(
             if *source_at_ms < 0
                 || *source_at_ms > clock.at_ms
                 || (config.clock == PaperClockMode::Wall
-                    && chrono::Utc::now()
-                        .timestamp_millis()
+                    && jiff::Timestamp::now()
+                        .as_millisecond()
                         .checked_sub(*source_at_ms)
                         .is_none_or(|age| age < 0 || age > config.quote_max_age_ms))
                 || !clock.open
@@ -1609,6 +1677,9 @@ fn apply_in(
                 account.realized_pnl = add(account.realized_pnl, sub(proceeds, basis)?)?;
                 position.quantity = sub(position.quantity, quantity)?;
                 position.cost_basis = sub(position.cost_basis, basis)?;
+                if position.quantity.is_zero() && position.cost_basis.is_zero() {
+                    account.positions.remove(&ticker);
+                }
                 credit_cash(
                     &mut account,
                     proceeds,

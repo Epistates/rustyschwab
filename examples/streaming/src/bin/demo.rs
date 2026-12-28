@@ -1,7 +1,9 @@
-/// Comprehensive Streaming Demo - All 13 Services
+/// Streaming Demo - Configuring Schwab's 13 Streaming Services
 ///
-/// This example demonstrates all 13 Schwab streaming services.
-/// Based on the Python reference implementation but using idiomatic Rust patterns.
+/// This example lists all 13 Schwab streaming services, subscribes to a live
+/// subset (Level One Equities, Level One Futures, and Account Activity), and
+/// leaves the remaining service blocks ready to enable with valid symbols.
+/// Based on the Python reference implementation using idiomatic Rust patterns.
 ///
 /// **Python Reference:** docs/examples/stream_demo.py
 ///
@@ -16,10 +18,10 @@
 /// ## What This Demonstrates
 ///
 /// - ✅ Connecting to Schwab streaming WebSocket
-/// - ✅ All 13 streaming services with real symbols
+/// - ✅ Subscribing to a subset of the 13 streaming services (with templates for the rest)
 /// - ✅ Custom field selection for bandwidth optimization
 /// - ✅ Message handling (Data, Response, Notify)
-/// - ✅ Graceful shutdown after time limit
+/// - ✅ Graceful disconnect after time limit
 use rustyschwab::{StreamMessage, config::StreamConfig, types::streaming::StreamService};
 use std::time::Duration;
 use tokio::time::sleep;
@@ -199,6 +201,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         message_task.abort();
     }
 
+    stream_client.disconnect().await;
     println!("\n✅ Stream stopped successfully!");
     Ok(())
 }

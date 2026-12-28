@@ -184,10 +184,15 @@ impl CircuitBreaker {
         self.record(permit.generation, responded(&result), unhealthy(&result));
         result
     }
+    /// Current state-machine generation, used to guard asynchronous
+    /// failure accounting such as [`record_unanswered`](Self::record_unanswered).
+    pub(crate) fn generation(&self) -> u64 {
+        self.state.lock().generation
+    }
     /// Count a request that was sent and never answered before the caller's
     /// deadline (the deadline drops the call before the breaker sees it).
-    pub(crate) fn record_unanswered(&self) {
-        let generation = self.state.lock().generation;
+    /// Calls that started in an earlier `generation` are ignored.
+    pub(crate) fn record_unanswered(&self, generation: u64) {
         self.record(generation, false, true);
     }
     fn record(&self, generation: u64, success: bool, failure: bool) {
@@ -447,5 +452,23 @@ mod tests {
             "breaker should flip to HalfOpen once open_duration elapses"
         );
         assert_eq!(breaker.state(), CircuitState::HalfOpen);
+    }
+
+    #[test]
+    fn record_unanswered_ignores_stale_generation() {
+        let config = CircuitBreakerConfig {
+            failure_threshold: 1,
+            open_duration: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let breaker = CircuitBreaker::new(config);
+        let stale_gen = breaker.generation();
+        breaker.reset(); // bumps generation
+        breaker.record_unanswered(stale_gen);
+        assert_eq!(breaker.state(), CircuitState::Closed);
+        assert_eq!(breaker.failure_count(), 0);
+        let current_gen = breaker.generation();
+        breaker.record_unanswered(current_gen);
+        assert_eq!(breaker.state(), CircuitState::Open);
     }
 }

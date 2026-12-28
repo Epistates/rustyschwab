@@ -31,9 +31,10 @@ use super::{
     PaperEvent, PaperEventKind,
     engine::{MAX_AT_MS, MAX_QUOTE_SIZE, positive_bounded, symbol_valid},
 };
+use crate::clock::new_york;
 use crate::{Error, Result};
-use chrono::{NaiveDate, TimeZone};
-use chrono_tz::America::New_York;
+use jiff::Timestamp;
+use jiff::civil::Date;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rustyschwab_types::market_data::{Candle, PriceHistoryResponse};
 use serde::{Deserialize, Serialize};
@@ -67,14 +68,11 @@ pub struct SyntheticBbo {
 
 /// Whether `at_ms` falls in New York's regular equity session.
 pub fn regular_hours(at_ms: i64) -> bool {
-    use chrono::Timelike;
-    New_York
-        .timestamp_millis_opt(at_ms)
-        .single()
-        .is_some_and(|at| {
-            let minute = at.hour() * 60 + at.minute();
-            (9 * 60 + 30..16 * 60).contains(&minute)
-        })
+    Timestamp::from_millisecond(at_ms).is_ok_and(|ts| {
+        let at = ts.to_zoned_datetime(new_york().clone());
+        let minute = i16::from(at.hour()) * 60 + i16::from(at.minute());
+        (9 * 60 + 30..16 * 60).contains(&minute)
+    })
 }
 
 struct Item<'a> {
@@ -122,7 +120,7 @@ impl SyntheticBbo {
             ));
         }
         let mut items = Vec::new();
-        let mut sessions: BTreeMap<NaiveDate, (i64, i64)> = BTreeMap::new();
+        let mut sessions: BTreeMap<Date, (i64, i64)> = BTreeMap::new();
         let mut symbols = HashSet::new();
         for history in histories {
             let symbol = history.symbol.as_str();
@@ -138,11 +136,10 @@ impl SyntheticBbo {
                 }
                 self.check(symbol, candle, previous_open)?;
                 previous_open = Some(candle.datetime);
-                let date = New_York
-                    .timestamp_millis_opt(candle.datetime)
-                    .single()
-                    .ok_or_else(|| self.reject(symbol, candle, "has no New York date"))?
-                    .date_naive();
+                let date = Timestamp::from_millisecond(candle.datetime)
+                    .map_err(|_| self.reject(symbol, candle, "has no New York date"))?
+                    .to_zoned_datetime(new_york().clone())
+                    .date();
                 let end = candle.datetime + self.candle_ms;
                 sessions
                     .entry(date)

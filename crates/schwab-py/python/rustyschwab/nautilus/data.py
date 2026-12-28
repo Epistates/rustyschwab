@@ -36,6 +36,7 @@ from nautilus_trader.live.data_client import LiveMarketDataClient
 from nautilus_trader.model.identifiers import ClientId, InstrumentId
 from nautilus_trader.model.instruments import Instrument, OptionContract
 
+from rustyschwab._time import datetime_to_ns
 from rustyschwab.errors import SchwabError
 
 from .config import SchwabDataClientConfig
@@ -120,7 +121,9 @@ class SchwabDataClient(LiveMarketDataClient):
         self._client = client
         self._config = config
         self._stream: Stream | None = None
+        self._stream_seq = 0
         self._reader: asyncio.Task[None] | None = None
+        self._reconnect_task: asyncio.Task[None] | None = None
         self._stream_lock = asyncio.Lock()
         self._ops_lock = asyncio.Lock()
         self._closing = False
@@ -148,15 +151,17 @@ class SchwabDataClient(LiveMarketDataClient):
     async def _disconnect(self) -> None:
         async with self._stream_lock:
             self._closing = True
+            reconnect, self._reconnect_task = self._reconnect_task, None
             reader, self._reader = self._reader, None
             stream, self._stream = self._stream, None
         current = asyncio.current_task()
-        if reader is not None and reader is not current:
-            reader.cancel()
+        tasks = [t for t in (reconnect, reader) if t is not None and t is not current]
+        for task in tasks:
+            task.cancel()
         if stream is not None:
             await stream.close()
-        if reader is not None and reader is not current:
-            await asyncio.gather(reader, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     # -- instruments -------------------------------------------------------------
 
@@ -226,6 +231,10 @@ class SchwabDataClient(LiveMarketDataClient):
             self._log.error(f"Cannot subscribe to {kind} for {instrument_id}: instrument not found")
             return
         async with self._ops_lock:
+            reconnect = self._reconnect_task
+            if reconnect is not None and not reconnect.done():
+                reconnect.cancel()
+                self._reconnect_task = None
             stream = await self._ensure_stream()
             wanted = self._wants.setdefault(instrument_id, set())
             first = not wanted
@@ -275,13 +284,17 @@ class SchwabDataClient(LiveMarketDataClient):
             if self._closing:
                 raise RuntimeError("data client is disconnecting")
             if self._stream is None:
-                self._stream = await self._client.open_stream(self._config.stream)
+                stream = await self._client.open_stream(self._config.stream)
+                self._stream = stream
+                self._stream_seq += 1
+                seq = self._stream_seq
                 self._reader = self._loop.create_task(
-                    self._read(self._stream), name="schwab-stream-reader"
+                    self._read(stream, seq), name="schwab-stream-reader"
                 )
             return self._stream
 
-    async def _read(self, stream: Stream) -> None:
+    async def _read(self, stream: Stream, seq: int) -> None:
+        unexpected_error = False
         try:
             async for message in stream:
                 self._on_message(message)
@@ -289,9 +302,19 @@ class SchwabDataClient(LiveMarketDataClient):
             raise
         except SchwabError as error:
             self._log.error(f"The Schwab stream failed: {error}")
-        if self._closing or stream is not self._stream:
+        except Exception as error:
+            unexpected_error = True
+            self._log.exception("Unexpected error reading the Schwab stream", error)
+        async with self._stream_lock:
+            if self._closing or stream is not self._stream or seq != self._stream_seq:
+                return
+            self._stream = None
+        if unexpected_error:
+            self._set_connected(False)
             return
-        await self._after_stream_ended()
+        self._reconnect_task = self._loop.create_task(
+            self._after_stream_ended(seq), name="schwab-stream-reconnect"
+        )
 
     def _on_message(self, message: Mapping[str, Any]) -> None:
         kind = message.get("type")
@@ -377,45 +400,60 @@ class SchwabDataClient(LiveMarketDataClient):
             if tick is not None and "quotes" in self._wants.get(decoder.instrument.id, ()):
                 self._handle_data(tick)
 
-    async def _after_stream_ended(self) -> None:
-        reason = self._ended_reason
-        self._ended_reason = None
-        self._stream = None
-        self._lost = 0
-        if reason == "idle" and not self._wants:
-            # Schwab stops streaming to a session with no subscriptions. The
-            # next subscription opens a new one.
-            self._log.info("The Schwab stream closed: nothing is subscribed")
-            return
-        if reason in _FATAL_ENDINGS:
-            self._log.error(
-                f"The Schwab stream ended ({reason}) and cannot be reopened by this client. "
-                "Schwab allows one session per user."
-            )
-            self._set_connected(False)
-            return
-        for attempt in range(self._config.stream_reconnect_attempts):
-            delay = 2**attempt
-            self._log.warning(f"The Schwab stream ended ({reason}); reopening in {delay}s")
-            await asyncio.sleep(delay)
-            if self._closing:
+    async def _after_stream_ended(self, ended_seq: int | None = None) -> None:
+        try:
+            reason = self._ended_reason
+            self._ended_reason = None
+            async with self._stream_lock:
+                if ended_seq is not None and ended_seq != self._stream_seq:
+                    return
+                self._stream = None
+                self._lost = 0
+            if reason == "idle" and not self._wants:
+                # Schwab stops streaming to a session with no subscriptions. The
+                # next subscription opens a new one.
+                self._log.info("The Schwab stream closed: nothing is subscribed")
                 return
-            try:
-                await self._reopen()
+            if reason in _FATAL_ENDINGS:
+                self._log.error(
+                    f"The Schwab stream ended ({reason}) and cannot be reopened by this client. "
+                    "Schwab allows one session per user."
+                )
+                self._set_connected(False)
                 return
-            except RuntimeError as error:
-                # `_ensure_stream` refuses once the client is disconnecting;
-                # any other RuntimeError is a failure to reopen.
+            for attempt in range(self._config.stream_reconnect_attempts):
+                delay = 2**attempt
+                self._log.warning(f"The Schwab stream ended ({reason}); reopening in {delay}s")
+                await asyncio.sleep(delay)
                 if self._closing:
                     return
-                self._log.error(f"Reopening the Schwab stream failed: {error}")
-            except SchwabError as error:
-                self._log.error(f"Reopening the Schwab stream failed: {error}")
-        self._log.error("The Schwab stream could not be reopened; market data has stopped")
-        self._set_connected(False)
+                if ended_seq is not None and ended_seq != self._stream_seq:
+                    return
+                try:
+                    await self._reopen(ended_seq)
+                    return
+                except RuntimeError as error:
+                    # `_ensure_stream` refuses once the client is disconnecting;
+                    # any other RuntimeError is a failure to reopen.
+                    if self._closing:
+                        return
+                    self._log.error(f"Reopening the Schwab stream failed: {error}")
+                except SchwabError as error:
+                    self._log.error(f"Reopening the Schwab stream failed: {error}")
+                if self._stream is None:
+                    ended_seq = self._stream_seq
+            self._log.error("The Schwab stream could not be reopened; market data has stopped")
+            self._set_connected(False)
+        finally:
+            if self._reconnect_task is asyncio.current_task():
+                self._reconnect_task = None
 
-    async def _reopen(self) -> None:
+    async def _reopen(self, expected_seq: int | None = None) -> bool:
         async with self._ops_lock:
+            if expected_seq is not None and (
+                self._stream is not None or expected_seq != self._stream_seq
+            ):
+                return False
             stream = await self._ensure_stream()
             self._generation = None
             for decoder in self._decoders.values():
@@ -424,9 +462,22 @@ class SchwabDataClient(LiveMarketDataClient):
             for (service, key), instrument_id in self._keys.items():
                 if instrument_id in self._wants:
                     by_service.setdefault(service, []).append(key)
-            for service, keys in by_service.items():
-                await stream.subscribe(service, keys, fields=list(_FIELDS))
+            try:
+                for service, keys in by_service.items():
+                    await stream.subscribe(service, keys, fields=list(_FIELDS))
+            except Exception:
+                async with self._stream_lock:
+                    if self._stream is stream:
+                        self._stream = None
+                        reader, self._reader = self._reader, None
+                    else:
+                        reader = None
+                if reader is not None and reader is not asyncio.current_task():
+                    reader.cancel()
+                await stream.close()
+                raise
         await self._rebaseline()
+        return True
 
     # -- bars and history --------------------------------------------------------
 
@@ -441,9 +492,9 @@ class SchwabDataClient(LiveMarketDataClient):
         if instrument is None:
             self._log.error(f"Cannot request {bar_type} bars: instrument not found")
             return
-        end_ns = int(request.end.timestamp() * 1e9) if request.end else time.time_ns()
+        end_ns = datetime_to_ns(request.end) if request.end else time.time_ns()
         if request.start:
-            start_ns = int(request.start.timestamp() * 1e9)
+            start_ns = datetime_to_ns(request.start)
         else:
             start_ns = end_ns - _DEFAULT_LOOKBACK_DAYS[frequency_type] * _DAY_NS
         history = await self._client.price_history(

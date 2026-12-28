@@ -63,7 +63,7 @@ const RELEASE_ORPHANED_RESERVATIONS: &str = "UPDATE reservations SET state='rele
 /// that began it has either armed it or given up. Arming is conditional on
 /// the intent being unresolved, so even a late dispatcher cannot send what
 /// recovery resolved.
-pub const NEVER_DISPATCHED_AFTER: chrono::Duration = chrono::Duration::minutes(10);
+pub const NEVER_DISPATCHED_AFTER: jiff::SignedDuration = jiff::SignedDuration::from_secs(10 * 60);
 /// How far ahead of this store's clock a pass's start may be.
 const MAX_CLOCK_LEAD_MS: i64 = 5_000;
 /// Held reservations whose submission is linked to a broker order this store
@@ -241,7 +241,7 @@ impl StateDatabase {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(sql)?;
             // The pass's start becomes the baseline's age.
-            let started_at = baseline_observed_at(started_at, clock.now().timestamp_millis())?;
+            let started_at = baseline_observed_at(started_at, clock.now().as_millisecond())?;
             let current: Option<(i64, i64, bool)> = tx
                 .query_row(SELECT_ACCOUNT_GENERATION, [&account], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -300,7 +300,7 @@ impl StateDatabase {
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(sql)?
             };
-            let never_sent_before = started_at - NEVER_DISPATCHED_AFTER.num_milliseconds();
+            let never_sent_before = started_at - NEVER_DISPATCHED_AFTER.as_millis() as i64;
             for (id, request, unresolved, armed, created_at) in pending {
                 let request: Value = serde_json::from_str(&request)?;
                 let tag = request.get("tag").and_then(Value::as_str);
@@ -812,14 +812,7 @@ fn shrink_filled_reservations(tx: &rusqlite::Transaction<'_>, account: &str) -> 
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(sql)?
     };
-    let decimal = |v: Option<&Value>| {
-        v.and_then(|v| {
-            v.as_str()
-                .map(str::to_owned)
-                .or_else(|| v.is_number().then(|| v.to_string()))
-        })
-        .and_then(|s| s.parse::<Decimal>().ok())
-    };
+    let decimal = |v: Option<&Value>| crate::risk::parse_decimal(v);
     let mut shrunk = 0;
     for (id, quantity, notional, payload) in rows {
         let (Ok(quantity), Ok(notional), Ok(order)) = (
@@ -899,12 +892,7 @@ fn matches_request(request: &Value, order: &Value) -> bool {
         }
         _ if request == order => true,
         _ => {
-            let decimal = |v: &Value| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .or_else(|| v.is_number().then(|| v.to_string()))
-                    .and_then(|s| s.parse::<rust_decimal::Decimal>().ok())
-            };
+            let decimal = |v: &Value| crate::risk::parse_decimal(Some(v));
             matches!((decimal(request),decimal(order)),(Some(a),Some(b)) if a==b)
         }
     }
@@ -933,14 +921,12 @@ pub(crate) fn persist_order(
             .and_then(Value::as_array)
         {
             for item in items {
+                use sha2::Digest;
                 let body = serde_json::to_string(&crate::utils::canonical_json(item))?;
-                let hash = ring::digest::digest(&ring::digest::SHA256, body.as_bytes());
+                let hash = sha2::Sha256::digest(body.as_bytes());
                 let key = format!(
                     "{id}:{}",
-                    hash.as_ref()
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
+                    hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
                 );
                 // Deduplicated observations, not synthetic broker execution IDs.
                 *activities += c
@@ -968,22 +954,22 @@ pub struct ReconciliationOptions {
     /// by one as targets, and an older unresolved intent still widens the
     /// window. `None` scans the full lookback.
     #[serde(default)]
-    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    pub since: Option<jiff::Timestamp>,
 }
 /// Margin on an incremental window, for clock skew between this host and
 /// Schwab's `enteredTime`.
-pub const SINCE_OVERLAP: chrono::Duration = chrono::Duration::minutes(5);
+pub const SINCE_OVERLAP: jiff::SignedDuration = jiff::SignedDuration::from_secs(5 * 60);
 /// An account's net cash transfers into it on one trading day, as read.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DayTransfers {
-    date: chrono::NaiveDate,
+    date: jiff::civil::Date,
     read_at: tokio::time::Instant,
     net: rust_decimal::Decimal,
 }
 impl DayTransfers {
     /// The net transfers read, while the reading is of trading day `today`
     /// and younger than [`DAY_TRANSFERS_TTL`].
-    fn current(&self, today: chrono::NaiveDate) -> Option<rust_decimal::Decimal> {
+    fn current(&self, today: jiff::civil::Date) -> Option<rust_decimal::Decimal> {
         (self.date == today && self.read_at.elapsed() < DAY_TRANSFERS_TTL).then_some(self.net)
     }
 }
@@ -1017,6 +1003,11 @@ impl Default for ReconciliationOptions {
     }
 }
 impl SchwabClient {
+    /// Drop any cached `day_transfers` entry for `account`.
+    pub(crate) fn invalidate_day_transfers(&self, account: &str) {
+        self.day_transfers().lock().remove(account);
+    }
+
     /// The account's net cash transfers in (deposits less withdrawals) since
     /// the start of the New York trading day, reused for
     /// [`DAY_TRANSFERS_TTL`]. `None` when it cannot be read: an older
@@ -1057,7 +1048,11 @@ impl SchwabClient {
                         );
                         return None;
                     };
-                    let Ok(decimal) = amount.to_string().parse::<rust_decimal::Decimal>() else {
+                    let text = amount.to_string();
+                    let Ok(decimal) = text
+                        .parse::<rust_decimal::Decimal>()
+                        .or_else(|_| rust_decimal::Decimal::from_scientific(&text))
+                    else {
                         tracing::warn!(
                             account = %account,
                             kind = ?kind,
@@ -1116,25 +1111,26 @@ impl SchwabClient {
             ));
         }
         let database = self.execution_store();
-        if database
-            .account_state(account)
-            .await?
+        let previous_state = database.account_state(account).await?;
+        if previous_state
+            .as_ref()
             .is_none_or(|s| s.generation != generation)
         {
             database.invalidate_account(account, generation).await?;
         }
         let started = self.clock().now();
         let run = async {
-            let lookback = started - chrono::Duration::days(i64::from(options.lookback_days));
+            let lookback =
+                started - jiff::SignedDuration::from_hours(i64::from(options.lookback_days) * 24);
             let mut from = options
                 .since
                 .map_or(lookback, |since| (since - SINCE_OVERLAP).max(lookback));
             // An ambiguous older intent extends the history scan. Limits still
             // apply; we never silently drop an old unresolved submission.
             for record in database.unresolved_records(account).await? {
-                let at = chrono::DateTime::from_timestamp_millis(record.created_at)
-                    .ok_or_else(|| Error::Storage("Invalid intent timestamp".into()))?;
-                from = from.min(at - chrono::Duration::seconds(1));
+                let at = jiff::Timestamp::from_millisecond(record.created_at)
+                    .map_err(|_| Error::Storage("Invalid intent timestamp".into()))?;
+                from = from.min(at - jiff::SignedDuration::from_secs(1));
             }
             let mut windows = vec![(from, started)];
             let mut orders = std::collections::BTreeMap::new();
@@ -1151,7 +1147,7 @@ impl SchwabClient {
                 // One day inside Schwab's 60-day order list horizon. A wider
                 // window is answered with what it holds, so the rest of it is
                 // read next rather than silently missed.
-                let end = to.min(from + chrono::Duration::days(59));
+                let end = to.min(from + jiff::SignedDuration::from_hours(59 * 24));
                 if end < to {
                     windows.push((end, to));
                 }
@@ -1167,12 +1163,12 @@ impl SchwabClient {
                     )
                     .await?;
                 if page.len() >= 3000 {
-                    if (end - from).num_milliseconds() <= 1000 {
+                    if end.duration_since(from).as_millis() <= 1000 {
                         return Err(Error::Storage(
                             "Order history remains truncated at minimum interval".into(),
                         ));
                     }
-                    let mid = from + (end - from) / 2;
+                    let mid = from + end.duration_since(from) / 2;
                     windows.push((mid, end));
                     windows.push((from, mid));
                     continue;
@@ -1249,19 +1245,30 @@ impl SchwabClient {
             if self
                 .risk_provider()
                 .is_some_and(|risk| risk.needs_day_transfers(account))
-                && let Some(net) = self.day_net_transfers(account).await
-                && let Some(fields) = snapshot.as_object_mut()
             {
-                fields.insert(
-                    crate::risk::DAY_TRANSFERS_KEY.into(),
-                    Value::String(net.to_string()),
-                );
+                if previous_state.as_ref().is_some_and(|prev| {
+                    should_invalidate_day_transfers(&prev.snapshot, &snapshot, &orders)
+                }) {
+                    tracing::warn!(
+                        account = %crate::utils::mask_account(account),
+                        "unexpected positive equity or cash jump during reconciliation; refreshing day transfers"
+                    );
+                    self.invalidate_day_transfers(account);
+                }
+                if let Some(net) = self.day_net_transfers(account).await
+                    && let Some(fields) = snapshot.as_object_mut()
+                {
+                    fields.insert(
+                        crate::risk::DAY_TRANSFERS_KEY.into(),
+                        Value::String(net.to_string()),
+                    );
+                }
             }
             let report = database
                 .reconcile_snapshot(
                     account,
                     generation,
-                    started.timestamp_millis(),
+                    started.as_millisecond(),
                     snapshot,
                     orders.into_values().collect(),
                 )
@@ -1293,7 +1300,7 @@ impl SchwabClient {
             let stands = match &state {
                 Some(state) => match state.generation.cmp(&generation) {
                     Ordering::Greater => true,
-                    Ordering::Equal => state.observed_at > started.timestamp_millis(),
+                    Ordering::Equal => state.observed_at > started.as_millisecond(),
                     Ordering::Less => false,
                 },
                 None => false,
@@ -1312,6 +1319,134 @@ impl SchwabClient {
         }
         result
     }
+}
+
+/// Sum of holdings market values reported on `securitiesAccount`, if present.
+fn total_holdings_value(account: &Value) -> Option<rust_decimal::Decimal> {
+    let balances = account.get("currentBalances")?;
+    let fields = [
+        "longMarketValue",
+        "shortMarketValue",
+        "longOptionMarketValue",
+        "shortOptionMarketValue",
+        "longStockValue",
+        "shortStockValue",
+        "longNonMarginableMarketValue",
+        "mutualFundValue",
+        "bondValue",
+        "moneyMarketFund",
+    ];
+    let mut sum = rust_decimal::Decimal::ZERO;
+    let mut saw_any = false;
+    for field in fields {
+        if let Some(v) = crate::risk::parse_decimal(balances.get(field)) {
+            saw_any = true;
+            sum = sum.checked_add(v)?;
+        }
+    }
+    saw_any.then_some(sum)
+}
+
+/// Cash balance reported on `securitiesAccount`, checking `cashBalance` then
+/// `totalCash`.
+fn cash_balance(account: &Value) -> Option<rust_decimal::Decimal> {
+    crate::risk::parse_decimal(account.pointer("/currentBalances/cashBalance"))
+        .or_else(|| crate::risk::parse_decimal(account.pointer("/currentBalances/totalCash")))
+}
+
+/// Upper bound on gross proceeds from filled/partially-filled sell orders in
+/// `orders`, used to avoid invalidating `day_transfers` on routine sales.
+fn observed_sell_proceeds(
+    orders: &std::collections::BTreeMap<String, Value>,
+) -> rust_decimal::Decimal {
+    use rust_decimal::Decimal;
+    let mut total = Decimal::ZERO;
+    for order in orders.values() {
+        let Some(legs) = order.get("orderLegCollection").and_then(Value::as_array) else {
+            continue;
+        };
+        let is_sell = legs.iter().any(|leg| {
+            matches!(
+                leg.get("instruction").and_then(Value::as_str),
+                Some("SELL" | "SELL_SHORT")
+            )
+        });
+        if !is_sell {
+            continue;
+        }
+        let filled =
+            crate::risk::parse_decimal(order.get("filledQuantity")).filter(|q| *q > Decimal::ZERO);
+        let Some(qty) = filled else {
+            continue;
+        };
+        let price = crate::risk::parse_decimal(order.get("price"))
+            .or_else(|| {
+                order
+                    .get("orderActivityCollection")
+                    .and_then(Value::as_array)
+                    .and_then(|acts| {
+                        acts.iter().find_map(|a| {
+                            a.get("executionLegs")
+                                .and_then(Value::as_array)
+                                .and_then(|legs| legs.first())
+                                .and_then(|leg| crate::risk::parse_decimal(leg.get("price")))
+                        })
+                    })
+            })
+            .filter(|p| *p > Decimal::ZERO);
+        if let Some(p) = price
+            && let Some(proceeds) = qty.checked_mul(p)
+        {
+            total = total.saturating_add(proceeds);
+        }
+    }
+    total
+}
+
+/// Whether `curr` shows an unexplained positive `liquidationValue` jump or
+/// cash inflow relative to `prev` and `orders`, requiring `day_transfers` to
+/// be re-read immediately instead of waiting for `DAY_TRANSFERS_TTL`.
+fn should_invalidate_day_transfers(
+    prev: &Value,
+    curr: &Value,
+    orders: &std::collections::BTreeMap<String, Value>,
+) -> bool {
+    use rust_decimal::Decimal;
+    let prev_acct = &prev["securitiesAccount"];
+    let curr_acct = &curr["securitiesAccount"];
+    let sell_proceeds = observed_sell_proceeds(orders);
+    if let (Some(prev_cash), Some(curr_cash)) = (cash_balance(prev_acct), cash_balance(curr_acct))
+        && curr_cash > prev_cash
+        && curr_cash.saturating_sub(prev_cash) > sell_proceeds
+    {
+        return true;
+    }
+    if let (Some(prev_liq), Some(curr_liq)) = (
+        crate::risk::parse_decimal(prev_acct.pointer("/currentBalances/liquidationValue")),
+        crate::risk::parse_decimal(curr_acct.pointer("/currentBalances/liquidationValue")),
+    ) {
+        let liq_delta = curr_liq.saturating_sub(prev_liq);
+        match (
+            total_holdings_value(prev_acct),
+            total_holdings_value(curr_acct),
+        ) {
+            (Some(prev_mv), Some(curr_mv)) => {
+                let mv_delta = curr_mv.saturating_sub(prev_mv);
+                if liq_delta > Decimal::ZERO && liq_delta > mv_delta.max(Decimal::ZERO) {
+                    return true;
+                }
+                if liq_delta.saturating_sub(mv_delta) > sell_proceeds {
+                    return true;
+                }
+            }
+            _ => {
+                if liq_delta > Decimal::ZERO {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1400,18 +1535,91 @@ mod tests {
     /// the next day, it is read again.
     #[tokio::test(start_paused = true)]
     async fn a_transfers_reading_is_current_for_its_ttl_on_its_own_day() {
-        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let day = jiff::civil::date(2026, 11, 25);
         let reading = DayTransfers {
             date: day,
             read_at: tokio::time::Instant::now(),
             net: 7.into(),
         };
         assert_eq!(reading.current(day), Some(7.into()));
-        assert_eq!(reading.current(day.succ_opt().unwrap()), None);
+        assert_eq!(reading.current(day.tomorrow().unwrap()), None);
         let just_under = DAY_TRANSFERS_TTL - std::time::Duration::from_millis(1);
         tokio::time::advance(just_under).await;
         assert_eq!(reading.current(day), Some(7.into()));
         tokio::time::advance(std::time::Duration::from_millis(1)).await;
         assert_eq!(reading.current(day), None);
+    }
+
+    #[test]
+    fn day_transfers_invalidated_on_unexplained_jump_or_deposit() {
+        let empty = std::collections::BTreeMap::new();
+        let prev = serde_json::json!({
+            "securitiesAccount": {
+                "currentBalances": {
+                    "liquidationValue": "10000",
+                    "cashBalance": "2000",
+                    "longMarketValue": "8000"
+                }
+            }
+        });
+        // Sudden deposit jumping liquidation value.
+        let deposit_jump = serde_json::json!({
+            "securitiesAccount": {
+                "currentBalances": {
+                    "liquidationValue": "15000",
+                    "cashBalance": "7000",
+                    "longMarketValue": "8000"
+                }
+            }
+        });
+        assert!(should_invalidate_day_transfers(
+            &prev,
+            &deposit_jump,
+            &empty
+        ));
+
+        // Deposit masking simultaneous mark-to-market loss.
+        let masked_loss = serde_json::json!({
+            "securitiesAccount": {
+                "currentBalances": {
+                    "liquidationValue": "10000",
+                    "cashBalance": "5000",
+                    "longMarketValue": "5000"
+                }
+            }
+        });
+        assert!(should_invalidate_day_transfers(&prev, &masked_loss, &empty));
+
+        // Pure market value appreciation does not invalidate.
+        let appreciation = serde_json::json!({
+            "securitiesAccount": {
+                "currentBalances": {
+                    "liquidationValue": "11000",
+                    "cashBalance": "2000",
+                    "longMarketValue": "9000"
+                }
+            }
+        });
+        assert!(!should_invalidate_day_transfers(
+            &prev,
+            &appreciation,
+            &empty
+        ));
+
+        // Sale proceeds explaining cash increase do not invalidate.
+        let mut orders = std::collections::BTreeMap::new();
+        orders.insert(
+            "1".into(),
+            serde_json::json!({
+                "filledQuantity": 10,
+                "price": 300,
+                "orderLegCollection": [{"instruction": "SELL"}]
+            }),
+        );
+        assert!(!should_invalidate_day_transfers(
+            &prev,
+            &masked_loss,
+            &orders
+        ));
     }
 }

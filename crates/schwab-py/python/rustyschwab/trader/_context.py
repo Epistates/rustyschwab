@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 import logging
 import uuid
@@ -208,6 +209,7 @@ class Context:
         self.log = log
         self._ledger_cash = starting_cash
         self._marks: dict[str, Decimal] = {}
+        self._multipliers: dict[str, Decimal] = {}
         # Symbols marked by market data (a candle or a trade). The account's
         # own valuation marks only the others: it lags the stream.
         self._market_marked: set[str] = set()
@@ -230,10 +232,13 @@ class Context:
 
     def equity(self) -> Decimal:
         """Account value: all cash, including cash set aside for open buys,
-        plus positions at their latest price (the last close or trade)."""
+        plus positions at their latest price (the last close or trade) times
+        their contract multiplier (1 for equities, 100 or the reported
+        multiplier for options)."""
         value = self._ledger_cash
         for symbol, quantity in self.positions.items():
-            value += quantity * self._marks.get(symbol, Decimal(0))
+            multiplier = self._multipliers.get(symbol, Decimal(1))
+            value += quantity * self._marks.get(symbol, Decimal(0)) * multiplier
         return value
 
     def working(self, symbol: str | None = None) -> list[TrackedOrder]:
@@ -251,7 +256,7 @@ class Context:
         ``rs-<uuid>``. A tag names one order; reusing one raises
         ``ValueError``. The order is sent when the strategy returns.
         """
-        body = dict(order)
+        body = copy.deepcopy(dict(order))
         symbol, instruction, quantity = _single_leg(body)
         tag = str(body.get("tag") or f"rs-{uuid.uuid4()}")
         if tag in self.orders:

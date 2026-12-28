@@ -45,8 +45,6 @@ const ARM_SUBMISSION: &str = "UPDATE submissions SET armed=1 WHERE id=?1 AND out
 const RELEASE_RESERVATION: &str =
     "UPDATE reservations SET state='released' WHERE id=?1 AND state='held'";
 const SELECT_SUBMISSION_OUTCOME: &str = "SELECT outcome FROM submissions WHERE id=?1";
-const SELECT_SUBMISSION_DEDUP: &str =
-    "SELECT dedup_key,outcome IS NOT NULL FROM submissions WHERE id=?1";
 const SELECT_APPROVAL_REVOKED: &str =
     "SELECT EXISTS(SELECT 1 FROM audit WHERE kind='approval_revoked' AND subject=?1)";
 const SELECT_SUBMISSIONS: &str = "SELECT id,account,operation,created_at,request,outcome,\
@@ -322,7 +320,7 @@ impl OrderJournal {
                         .map_err(sql)?;
                     if configured
                         && tx
-                            .execute(CONSUME_APPROVAL, params![key, account, now.timestamp()])
+                            .execute(CONSUME_APPROVAL, params![key, account, now.as_second()])
                             .map_err(sql)?
                             != 1
                     {
@@ -355,7 +353,7 @@ impl OrderJournal {
                     account,
                     operation,
                     request,
-                    created_at: now.timestamp_millis(),
+                    created_at: now.as_millisecond(),
                     outcome: None,
                     dedup_key,
                     armed: false,
@@ -580,7 +578,7 @@ impl OrderJournal {
                 c.execute(
                     "INSERT INTO activity(at,subject,kind,payload) VALUES(?1,?2,?3,?4)",
                     rusqlite::params![
-                        chrono::Utc::now().timestamp_millis(),
+                        jiff::Timestamp::now().as_millisecond(),
                         subject,
                         kind,
                         payload

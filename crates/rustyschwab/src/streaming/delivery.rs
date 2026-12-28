@@ -66,12 +66,14 @@ impl MessageSender {
                 return Ok(());
             }
             // Drained: what follows starts a new generation, ready if the
-            // session is.
+            // session is and the stream has not ended.
             self.overflowed.store(false, Ordering::Release);
-            let ready = self.session_ready.load(Ordering::Acquire);
             self.state.send_modify(|s| {
-                s.generation += 1;
-                s.ready = ready;
+                if s.ended.is_none() {
+                    let ready = self.session_ready.load(Ordering::Acquire);
+                    s.generation += 1;
+                    s.ready = ready;
+                }
             });
         }
         let (generation, ready) = {
@@ -114,7 +116,11 @@ impl MessageSender {
     pub(crate) fn session_ready(&self) {
         self.session_ready.store(true, Ordering::Release);
         if !self.overflowed.load(Ordering::Acquire) {
-            self.state.send_modify(|s| s.ready = true);
+            self.state.send_modify(|s| {
+                if s.ended.is_none() {
+                    s.ready = true;
+                }
+            });
         }
     }
 
@@ -147,12 +153,14 @@ impl MessageSender {
     /// if the session is, which tells the consumer to re-baseline (level-one
     /// updates are deltas, and the lost frame may have carried one).
     pub(crate) fn record_unparsed(&self) {
-        let ready =
-            self.session_ready.load(Ordering::Acquire) && !self.overflowed.load(Ordering::Acquire);
         self.state.send_modify(|s| {
             s.lost_messages += 1;
-            s.generation += 1;
-            s.ready = ready;
+            if s.ended.is_none() {
+                let ready = self.session_ready.load(Ordering::Acquire)
+                    && !self.overflowed.load(Ordering::Acquire);
+                s.generation += 1;
+                s.ready = ready;
+            }
         });
         metrics::counter!(crate::metrics::STREAM_DROPPED_MESSAGES_TOTAL).increment(1);
     }
@@ -637,5 +645,30 @@ mod tests {
             receiver.recv().await,
             Some(StreamMessage::Notify(_))
         ));
+    }
+
+    #[test]
+    fn overflow_recovery_and_unparsed_never_re_enable_ended_stream() {
+        let (health, _status) = tokio::sync::watch::channel(StreamStatus::default());
+        let (tx, mut rx) = mpsc::channel(2);
+        let sender = MessageSender::new(tx, health.clone());
+        sender.begin_session();
+        sender.session_ready();
+        let beat = || serde_json::from_str::<StreamMessage>(r#"{"notify":[]}"#).unwrap();
+        sender.send(beat()).unwrap();
+        sender.send(beat()).unwrap();
+        sender.send(beat()).unwrap(); // triggers overflow
+        sender.end(StreamEnd::Replaced);
+        rx.try_recv().unwrap();
+        rx.try_recv().unwrap();
+        // Sending after drain must NOT mark the ended stream ready.
+        sender.send(beat()).unwrap();
+        let status = health.borrow().clone();
+        assert!(!status.ready);
+        assert_eq!(status.ended, Some(StreamEnd::Replaced));
+        sender.record_unparsed();
+        let status = health.borrow().clone();
+        assert!(!status.ready);
+        assert_eq!(status.ended, Some(StreamEnd::Replaced));
     }
 }

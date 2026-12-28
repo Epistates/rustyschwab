@@ -236,8 +236,15 @@ class Trader:
         against them); ``level1`` decides whether they also wake the
         strategy. The venue's session follows the market's real hours.
 
-        ``size_multiplier`` scales the streamed bid and ask sizes into shares
-        (Schwab documents them as shares; set 100 if your feed reports lots).
+        ``size_multiplier`` scales streamed bid and ask sizes into shares
+        (defaults to ``1`` so callers opt in to scaling per their feed's
+        documented units, matching ``rustyschwab::paper::feed`` and avoiding
+        overstating liquidity on paper fills). On Schwab's live
+        ``LEVELONE_EQUITIES`` streamer, ``bidSize`` and ``askSize`` are
+        reported in round lots of 100 shares (compare
+        ``rustyschwab.nautilus.SchwabDataClientConfig.streamer_lot_size``, which
+        defaults to ``100``); pass ``size_multiplier=100`` when your feed
+        reports round lots.
         ``state`` keeps the venue's state in that directory across runs.
         ``warmup_days`` loads that much minute history into ``tc.candles``
         before the first live bar, through the cache, without waking the

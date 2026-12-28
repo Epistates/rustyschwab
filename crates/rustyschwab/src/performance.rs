@@ -44,10 +44,11 @@
 //! Money is [`Decimal`] throughout and serializes as a decimal string, as it
 //! does on the paper venue. Ratios and fractions are `f64`.
 
+use crate::clock::new_york;
 use crate::types::trading::OrderInstruction;
 use crate::{Error, Result};
-use chrono::{DateTime, Datelike, NaiveDate, Weekday};
-use chrono_tz::America::New_York;
+use jiff::civil::{Date, Weekday};
+use jiff::{Timestamp, ToSpan};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::de::{self, IntoDeserializer};
@@ -270,7 +271,7 @@ pub struct SymbolReport {
 /// curve skipped, in a run of two or more, carries the equity before it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DailyPoint {
-    pub date: NaiveDate,
+    pub date: Date,
     pub equity: Decimal,
     /// `None` when the previous equity was not positive.
     pub daily_return: Option<f64>,
@@ -358,10 +359,10 @@ fn ratio(numerator: Decimal, denominator: Decimal) -> Result<f64> {
     float(div(numerator, denominator)?)
 }
 
-fn new_york_date(at_ms: i64) -> Result<NaiveDate> {
-    DateTime::from_timestamp_millis(at_ms)
-        .map(|time| time.with_timezone(&New_York).date_naive())
-        .ok_or_else(|| invalid(format!("timestamp {at_ms} is out of range")))
+fn new_york_date(at_ms: i64) -> Result<Date> {
+    Timestamp::from_millisecond(at_ms)
+        .map(|time| time.to_zoned_datetime(new_york().clone()).date())
+        .map_err(|_| invalid(format!("timestamp {at_ms} is out of range")))
 }
 
 /// Check the inputs and return each symbol's multiplier.
@@ -712,7 +713,7 @@ fn drawdown(start: Decimal, curve: &[EquityPoint]) -> Result<Drawdown> {
 /// The last equity of each New York date, with the return from the date
 /// before; see the module documentation for the weekdays filled in.
 fn daily_series(start: Decimal, curve: &[EquityPoint]) -> Result<Vec<DailyPoint>> {
-    let mut closes: Vec<(NaiveDate, Decimal)> = Vec::new();
+    let mut closes: Vec<(Date, Decimal)> = Vec::new();
     for point in curve {
         let date = new_york_date(point.at_ms)?;
         if let Some((last, equity)) = closes.last_mut()
@@ -722,11 +723,11 @@ fn daily_series(start: Decimal, curve: &[EquityPoint]) -> Result<Vec<DailyPoint>
             continue;
         }
         if let Some(&(last, equity)) = closes.last() {
-            let skipped: Vec<NaiveDate> = last
-                .iter_days()
+            let skipped: Vec<Date> = last
+                .series(1.day())
                 .skip(1)
                 .take_while(|day| *day < date)
-                .filter(|day| !matches!(day.weekday(), Weekday::Sat | Weekday::Sun))
+                .filter(|day| !matches!(day.weekday(), Weekday::Saturday | Weekday::Sunday))
                 .take(MAX_DAILY_POINTS + 1)
                 .collect();
             if skipped.len() >= 2 {
@@ -782,6 +783,7 @@ fn ratios(
     options: &PerformanceOptions,
     start: Decimal,
     end: Decimal,
+    daily_count: usize,
 ) -> Result<Ratios> {
     let mut result = Ratios {
         annualized_return: None,
@@ -797,18 +799,21 @@ fn ratios(
     let target = options.risk_free_rate / periods;
     let excess: Vec<f64> = returns.iter().map(|r| r - target).collect();
     let deviation = sample_deviation(&excess);
-    result.volatility = Some(deviation * annualize);
+    let vol = deviation * annualize;
+    result.volatility = vol.is_finite().then_some(vol);
     if deviation >= MIN_DEVIATION {
-        result.sharpe = Some(mean(&excess) / deviation * annualize);
+        let sharpe = mean(&excess) / deviation * annualize;
+        result.sharpe = sharpe.is_finite().then_some(sharpe);
     }
     let downside =
         (excess.iter().map(|r| r.min(0.0).powi(2)).sum::<f64>() / excess.len() as f64).sqrt();
     if downside >= MIN_DEVIATION {
-        result.sortino = Some(mean(&excess) / downside * annualize);
+        let sortino = mean(&excess) / downside * annualize;
+        result.sortino = sortino.is_finite().then_some(sortino);
     }
-    if end > Decimal::ZERO {
+    if end > Decimal::ZERO && daily_count > 0 {
         let growth = ratio(end, start)?;
-        let annual = growth.powf(periods / returns.len() as f64) - 1.0;
+        let annual = growth.powf(periods / daily_count as f64) - 1.0;
         result.annualized_return = annual.is_finite().then_some(annual);
     }
     Ok(result)
@@ -908,7 +913,7 @@ pub fn analyze(
     let drawdown = drawdown(start, &curve)?;
     let daily = daily_series(start, &curve)?;
     let returns: Vec<f64> = daily.iter().filter_map(|p| p.daily_return).collect();
-    let ratios = ratios(&returns, options, start, end_equity)?;
+    let ratios = ratios(&returns, options, start, end_equity, daily.len())?;
     let max_drawdown = float(drawdown.fraction)?;
     let calmar = match ratios.annualized_return {
         Some(annual) if max_drawdown > 0.0 => Some(annual / max_drawdown),
@@ -951,7 +956,8 @@ pub fn analyze(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
+    use jiff::civil::date;
+    use jiff::tz::TimeZone;
 
     fn d(v: &str) -> Decimal {
         v.parse().unwrap()
@@ -988,9 +994,12 @@ mod tests {
 
     /// Noon in New York on 2026-01-05 (a Monday), plus `days`.
     fn noon(days: i64) -> i64 {
-        Utc.with_ymd_and_hms(2026, 1, 5, 17, 0, 0)
+        date(2026, 1, 5)
+            .at(17, 0, 0, 0)
+            .to_zoned_datetime(TimeZone::UTC)
             .unwrap()
-            .timestamp_millis()
+            .timestamp()
+            .as_millisecond()
             + days * 86_400_000
     }
 
@@ -1314,10 +1323,13 @@ mod tests {
 
     #[test]
     fn daily_returns_group_by_new_york_date() {
-        let utc = |day: u32, hour: u32| {
-            Utc.with_ymd_and_hms(2026, 1, day, hour, 0, 0)
+        let utc = |day: i8, hour: i8| {
+            date(2026, 1, day)
+                .at(hour, 0, 0, 0)
+                .to_zoned_datetime(TimeZone::UTC)
                 .unwrap()
-                .timestamp_millis()
+                .timestamp()
+                .as_millisecond()
         };
         let curve = [
             point(utc(5, 17), "1010"),
@@ -1594,5 +1606,25 @@ mod tests {
         assert!(value["net_return"].is_f64());
         assert!(value["sharpe"].is_null());
         assert_eq!(value["symbols"]["ABC"]["trades"]["wins"], 2);
+    }
+
+    #[test]
+    fn cagr_uses_full_daily_count_when_intermediate_day_is_non_positive() {
+        let curve = vec![
+            point(noon(0), "0"),
+            point(noon(1), "100"),
+            point(noon(2), "200"),
+            point(noon(3), "400"),
+        ];
+        // Daily returns: day0 (from 1000 -> 0) = -1.0, day1 (from 0) = None,
+        // day2 (100 -> 200) = 1.0, day3 (200 -> 400) = 1.0.
+        // 3 valid returns, 4 daily points; CAGR denominator must be 4, not 3.
+        let report = analyze(&[], &curve, &options()).unwrap();
+        let expected = (400.0_f64 / 1000.0).powf(252.0 / 4.0) - 1.0;
+        let actual = report.annualized_return.unwrap();
+        close(actual, expected, 1e-12);
+        assert!(report.volatility.is_none_or(f64::is_finite));
+        assert!(report.sharpe.is_none_or(f64::is_finite));
+        assert!(report.sortino.is_none_or(f64::is_finite));
     }
 }

@@ -2,7 +2,7 @@
 //! plain serializable data. A terminal UI renders it; a web frontend can
 //! send it as JSON unchanged.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustyschwab_mcp::delegation::{Grant, Mode};
 use serde::Serialize;
@@ -11,7 +11,7 @@ use serde::Serialize;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     /// `live` or `paper`.
     pub mode: String,
     /// Who commands from this console, as audits record it.
@@ -36,7 +36,7 @@ impl Snapshot {
     /// The empty view before the first refresh.
     pub fn empty(mode: &str, operator: &str) -> Self {
         Self {
-            at: Utc::now(),
+            at: Timestamp::now(),
             mode: mode.to_owned(),
             operator: operator.to_owned(),
             halt: None,
@@ -67,7 +67,7 @@ pub struct PrincipalView {
     /// Its submissions whose outcome the venue has not answered.
     pub pending_submissions: usize,
     /// When any server last heard from it.
-    pub last_call: Option<DateTime<Utc>>,
+    pub last_call: Option<Timestamp>,
     /// Whether it has state yet (it has run at least once).
     pub active: bool,
 }
@@ -96,7 +96,7 @@ pub struct BudgetView {
 #[serde(rename_all = "camelCase")]
 pub struct ActivityView {
     pub sequence: i64,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub principal: String,
     pub tool: String,
     /// `ok`, or the failure code.
@@ -122,7 +122,7 @@ pub struct ApprovalView {
     /// The order in words, as `rustyschwab-admin show` prints it.
     pub description: String,
     pub rationale: Option<String>,
-    pub first_seen: DateTime<Utc>,
+    pub first_seen: Timestamp,
     /// How many times the agent asked.
     pub seen: i64,
 }
@@ -142,7 +142,7 @@ pub struct AccountView {
     pub open_pnl: Option<f64>,
     pub positions: Vec<PositionView>,
     /// When these figures were read from the venue.
-    pub observed_at: Option<DateTime<Utc>>,
+    pub observed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -170,7 +170,7 @@ pub struct OrderView {
     /// `BUY 10 AAPL`, legs joined by `/`.
     pub legs: String,
     #[serde(skip)]
-    pub(crate) leg_symbols: Vec<String>,
+    pub leg_symbols: Vec<String>,
     pub order_type: String,
     pub price: Option<f64>,
     pub stop_price: Option<f64>,

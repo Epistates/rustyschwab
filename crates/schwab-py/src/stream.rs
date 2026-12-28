@@ -103,6 +103,12 @@ fn fields_csv(service: StreamService, fields: &[Bound<'_, PyAny>]) -> Result<Str
     let numbers = fields
         .iter()
         .map(|field| {
+            if field.is_instance_of::<pyo3::types::PyBool>() {
+                return Err(Failure::field(
+                    "fields",
+                    "fields must be field numbers or field names, not bool",
+                ));
+            }
             if let Ok(number) = field.extract::<u32>() {
                 return Ok(number);
             }
@@ -442,6 +448,8 @@ mod tests {
             assert_eq!(csv, "1,2,8");
             let bad = vec!["nonsense".into_pyobject(py).unwrap().into_any()];
             assert!(fields_csv(StreamService::LeveloneEquities, &bad).is_err());
+            let bool_field = vec![pyo3::types::PyBool::new(py, true).to_owned().into_any()];
+            assert!(fields_csv(StreamService::LeveloneEquities, &bool_field).is_err());
         });
     }
 }

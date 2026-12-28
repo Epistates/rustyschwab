@@ -16,9 +16,9 @@
 
 use crate::common::{AssetMainType, AssetSubType};
 use crate::validation::{ValidationError, ValidationError as VE, ValidationErrorKind as K};
-use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+use jiff::Timestamp;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
-use serde_with::skip_serializing_none;
 use std::collections::HashMap;
 
 /// Response from `GET /quotes` and `GET /{symbol}/quotes`.
@@ -39,79 +39,116 @@ pub struct QuotesResponse {
 }
 
 /// Per-request error report embedded in a quotes response.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct QuoteError {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub invalid_cusips: Option<Vec<String>>,
     #[serde(rename = "invalidSSIDs")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub invalid_ssids: Option<Vec<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub invalid_symbols: Option<Vec<String>>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
 /// A single quote item containing various quote data components.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct QuoteItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub asset_main_type: Option<AssetMainType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub asset_sub_type: Option<AssetSubType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub realtime: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ssid: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quote: Option<QuoteQuote>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fundamental: Option<QuoteFundamental>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub extended: Option<QuoteExtended>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reference: Option<QuoteReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub regular: Option<QuoteRegular>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
 /// Core quote data including bid/ask, last price, and volume.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct QuoteQuote {
     #[serde(rename = "52WeekHigh")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fifty_two_week_high: Option<f64>,
     #[serde(rename = "52WeekLow")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fifty_two_week_low: Option<f64>,
     #[serde(rename = "askMICId")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_mic_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_size: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_time: Option<i64>,
     #[serde(rename = "bidMICId")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bid_mic_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bid_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bid_size: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bid_time: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub close_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exchange: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub high_price: Option<f64>,
     #[serde(rename = "lastMICId")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_mic_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_size: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub low_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mark: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub net_change: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total_volume: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub open_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_time: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub trade_time: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub volatility: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub short_interest: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub security_status: Option<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -125,77 +162,121 @@ pub struct QuoteQuote {
 /// Volumes arrive as JSON floats (`37498265.0`), so they are `f64` even
 /// though they count shares. Dates are ISO-8601 strings
 /// (`"2024-08-15T04:00:00Z"`).
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct QuoteFundamental {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub avg10_days_volume: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub avg1_year_volume: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub declaration_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub div_amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub div_ex_date: Option<String>,
     /// Dividends per year (`4` for quarterly, `0` when none).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub div_freq: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub div_pay_amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub div_pay_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub div_yield: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub eps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fund_leverage_factor: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fund_strategy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_earnings_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next_div_ex_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next_div_pay_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pe_ratio: Option<f64>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
 /// Extended hours trading data.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct QuoteExtended {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_size: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bid_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bid_size: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_size: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mark: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trade_time: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub extended_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub extended_change: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub extended_change_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub extended_price_time: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_time: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total_volume: Option<i64>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
 /// Reference data including symbol description and exchange info.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct QuoteReference {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cusip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exchange: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exchange_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub asset_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
 /// Regular market session data.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct QuoteRegular {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub regular_market_last_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub regular_market_net_change: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub regular_market_trade_time: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub regular_market_percent_change: Option<f64>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -293,39 +374,58 @@ pub struct OptionChainResponse {
 pub type ExpDateStrikeMap = HashMap<String, HashMap<String, Vec<OptionContract>>>;
 
 /// Quote data for the underlying security of an options chain.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct UnderlyingQuote {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ask: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_size: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bid: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bid_size: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub change: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub close: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub delayed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exchange_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fifty_two_week_high: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fifty_two_week_low: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub high_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub low_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mark: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mark_change: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mark_percent_change: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub open_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub percent_change: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_time: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
 /// A single option contract with pricing and Greeks.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -333,39 +433,93 @@ pub struct UnderlyingQuote {
 pub struct OptionContract {
     pub put_call: String,
     pub symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exchange_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bid: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ask: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mark: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bid_size: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_size: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_size: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub high_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub low_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub open_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub close_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total_volume: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub trade_time_in_long: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_time_in_long: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub net_change: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub volatility: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub theoretical_option_value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub theoretical_volatility: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub time_value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub open_interest: Option<i32>,
     #[serde(rename = "inTheMoney")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub is_in_the_money: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub is_divident: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub non_standard: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub penny_pilot: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mini: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intrinsic_value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extrinsic_value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub option_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percent_change: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mark_change: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mark_percent_change: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exercise_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deliverable_note: Option<String>,
+    #[serde(default)]
     pub strike_price: f64,
+    #[serde(default)]
     pub expiration_date: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub expiration_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub days_to_expiration: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_trading_day: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub multiplier: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub settlement_type: Option<String>,
     #[serde(rename = "optionDeliverablesList")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub deliverables: Option<Vec<serde_json::Value>>,
     #[serde(flatten)]
     pub greeks: Greeks,
@@ -374,16 +528,20 @@ pub struct OptionContract {
 }
 
 /// Option Greeks for risk assessment.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Greeks {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub delta: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gamma: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub theta: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub vega: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rho: Option<f64>,
 }
 
@@ -406,7 +564,11 @@ pub struct ExpirationChainResponse {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct ExpirationItem {
-    pub expiration_date: NaiveDate,
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "crate::common::jiff_schema::DateSchema")
+    )]
+    pub expiration_date: Date,
     #[serde(default)]
     pub days_to_expiration: i32,
     #[serde(default)]
@@ -435,31 +597,41 @@ pub struct MoversResponse {
 /// `direction`; the developer portal's example instead shows `last`,
 /// `change` and `direction`. Both spellings decode, every field but
 /// `symbol` is optional, and anything else lands in `extra`.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct MoverItem {
     pub symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub net_change: Option<f64>,
     /// Net change as a fraction of the previous close.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub net_percent_change: Option<f64>,
     /// Shares traded in the mover's own listing.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub volume: Option<i64>,
     /// Volume across the index or universe the movers were drawn from.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total_volume: Option<i64>,
     /// This mover's share of `total_volume`, in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub market_share: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub trades: Option<i64>,
     /// Portal-example spelling of `last_price`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last: Option<f64>,
     /// Portal-example spelling of `net_change`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub change: Option<f64>,
     /// Portal-example only; `None` otherwise or for an unknown value.
     #[serde(default, deserialize_with = "crate::common::lenient")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub direction: Option<Direction>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -491,7 +663,6 @@ pub struct InstrumentsResponse {
 }
 
 /// An instrument (security) with basic info and optional fundamentals.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -499,12 +670,18 @@ pub struct InstrumentsResponse {
 pub struct Instrument {
     /// Market Data's classification, the same value set as
     /// `assetMainType` on quotes.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub asset_type: Option<AssetMainType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cusip: Option<String>,
     pub symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exchange: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exchange_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fundamental: Option<InstrumentFundamental>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -515,77 +692,131 @@ pub struct Instrument {
 /// Dates are Schwab's `"2024-08-12 00:00:00.0"` strings, not epoch millis.
 /// Volumes are `f64` because Schwab is inconsistent about sending them as
 /// integers or floats between endpoints; `f64` decodes both.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct InstrumentFundamental {
     pub symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub high52: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub low52: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dividend_amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dividend_yield: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dividend_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pe_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub peg_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pb_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pcf_ratio: Option<f64>,
     #[serde(rename = "grossMarginTTM")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gross_margin_ttm: Option<f64>,
     #[serde(rename = "grossMarginMRQ")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gross_margin_mrq: Option<f64>,
     #[serde(rename = "netProfitMarginTTM")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub net_profit_margin_ttm: Option<f64>,
     #[serde(rename = "netProfitMarginMRQ")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub net_profit_margin_mrq: Option<f64>,
     #[serde(rename = "operatingMarginTTM")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub operating_margin_ttm: Option<f64>,
     #[serde(rename = "operatingMarginMRQ")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub operating_margin_mrq: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub return_on_equity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub return_on_assets: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub return_on_investment: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quick_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub current_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub interest_coverage: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total_debt_to_capital: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub lt_debt_to_equity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total_debt_to_equity: Option<f64>,
     #[serde(rename = "epsTTM")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub eps_ttm: Option<f64>,
     #[serde(rename = "epsChangePercentTTM")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub eps_change_percent_ttm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub eps_change_year: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub eps_change: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rev_change_year: Option<f64>,
     #[serde(rename = "revChangeTTM")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rev_change_ttm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rev_change_in: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub shares_outstanding: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub market_cap_float: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub market_cap: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub book_value_per_share: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub short_int_to_float: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub short_int_day_to_cover: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub div_growth_rate3_year: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dividend_pay_amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dividend_pay_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub beta: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub vol1_day_avg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub vol10_day_avg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub vol3_month_avg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub avg10_days_volume: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub avg1_day_volume: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub avg3_month_volume: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub declaration_date: Option<String>,
     /// Dividends per year (`4` for quarterly, `0` when none).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dividend_freq: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub eps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dtn_volume: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next_dividend_pay_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next_dividend_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fund_leverage_factor: Option<f64>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -1100,29 +1331,36 @@ pub enum OptionType {
 /// `period`, `frequencyType`, and `frequency` are only valid in specific
 /// combinations; [`validate`](Self::validate) checks them against Schwab's
 /// documented tables before the request leaves the process.
-#[skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PriceHistoryParams {
     pub symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub period_type: Option<PeriodType>,
     /// Number of `period_type` units; see [`PeriodType::valid_periods`].
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub period: Option<i32>,
     /// Candle granularity; see [`PeriodType::valid_frequency_types`].
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub frequency_type: Option<FrequencyType>,
     /// Candles per `frequency_type` unit; see [`FrequencyType::valid_frequencies`].
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub frequency: Option<i32>,
     /// Inclusive start, milliseconds since the Unix epoch. Decodes from
     /// that number or an RFC 3339 time with an offset (a Python `datetime`).
     #[serde(default, deserialize_with = "crate::common::optional_epoch_millis")]
     #[cfg_attr(feature = "schemars", schemars(with = "Option<i64>"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub start_date: Option<i64>,
     /// Inclusive end, as `start_date`.
     #[serde(default, deserialize_with = "crate::common::optional_epoch_millis")]
     #[cfg_attr(feature = "schemars", schemars(with = "Option<i64>"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub end_date: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub need_extended_hours_data: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub need_previous_close: Option<bool>,
 }
 
@@ -1209,33 +1447,56 @@ fn join_names(types: &[FrequencyType]) -> String {
 }
 
 /// Query parameters for `GET /chains`.
-#[skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct OptionChainParams {
     pub symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub contract_type: Option<ContractType>,
     /// Number of strikes above and below the at-the-money price (≥ 1).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub strike_count: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub include_underlying_quote: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub strategy: Option<OptionStrategy>,
     /// Strike interval for spread strategy chains.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub interval: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub strike: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<Range>,
-    pub from_date: Option<NaiveDate>,
-    pub to_date: Option<NaiveDate>,
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::common::jiff_schema::DateSchema>")
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_date: Option<Date>,
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::common::jiff_schema::DateSchema>")
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_date: Option<Date>,
     /// Volatility used in `ANALYTICAL` calculations.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub volatility: Option<f64>,
     /// Underlying price used in `ANALYTICAL` calculations.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub underlying_price: Option<f64>,
     /// Interest rate used in `ANALYTICAL` calculations.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub interest_rate: Option<f64>,
     /// Days to expiration used in `ANALYTICAL` calculations (≥ 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub days_to_expiration: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exp_month: Option<ExpirationMonth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub option_type: Option<OptionType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub entitlement: Option<Entitlement>,
 }
 
@@ -1291,6 +1552,26 @@ impl OptionChainParams {
                 ));
             }
         }
+        for (field, value) in [
+            ("interval", self.interval),
+            ("strike", self.strike),
+            ("underlyingPrice", self.underlying_price),
+        ] {
+            if value.is_some_and(|v| v <= 0.0) {
+                return Err(VE::new(
+                    K::OutOfRange,
+                    Some(field),
+                    format!("{field} must be positive"),
+                ));
+            }
+        }
+        if self.volatility.is_some_and(|v| v < 0.0) {
+            return Err(VE::new(
+                K::OutOfRange,
+                Some("volatility"),
+                "volatility must not be negative",
+            ));
+        }
         Ok(())
     }
 }
@@ -1333,13 +1614,12 @@ impl ApiError {
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(title) = &self.title {
-            write!(f, "{title}")?;
+        match (&self.title, &self.detail) {
+            (Some(title), Some(detail)) => write!(f, "{title}: {detail}"),
+            (Some(title), None) => write!(f, "{title}"),
+            (None, Some(detail)) => write!(f, "{detail}"),
+            (None, None) => Ok(()),
         }
-        if let Some(detail) = &self.detail {
-            write!(f, ": {detail}")?;
-        }
-        Ok(())
     }
 }
 
@@ -1368,43 +1648,52 @@ pub struct ApiErrors {
 }
 
 /// Trading session time window.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Session {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
-/// Session hours for pre-market, regular, and post-market.
-#[skip_serializing_none]
+/// Session hours for pre-market, regular, post-market, and outcry sessions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct SessionHours {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pre_market: Option<Vec<Session>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub regular_market: Option<Vec<Session>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub post_market: Option<Vec<Session>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcry_market: Option<Vec<Session>>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
 /// Market hours for a specific date and product.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct MarketHours {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub product: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub is_open: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_hours: Option<SessionHours>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -1427,7 +1716,7 @@ pub enum SessionPhase {
 #[serde(rename_all = "camelCase")]
 pub struct SessionTransition {
     pub phase: SessionPhase,
-    pub at: DateTime<FixedOffset>,
+    pub at: Timestamp,
 }
 
 impl MarketHours {
@@ -1439,46 +1728,67 @@ impl MarketHours {
     /// no session windows is `Closed` with no transition; so is the time
     /// after the last window, since the next day's calendar is a separate
     /// request.
-    pub fn phase_at(&self, at: DateTime<Utc>) -> (SessionPhase, Option<SessionTransition>) {
-        // Each window opens its phase at `start` and closes the market at
-        // `end`; where two windows meet, the opening wins.
-        let mut events: Vec<(DateTime<FixedOffset>, SessionPhase)> = Vec::new();
+    pub fn phase_at(&self, at: Timestamp) -> (SessionPhase, Option<SessionTransition>) {
+        // Collect valid windows and track which ones are active at each
+        // boundary instant so overlapping windows never collapse prematurely
+        // to `Closed`. Priority when windows overlap: Regular, PreMarket,
+        // PostMarket.
+        let mut windows: Vec<(Timestamp, Timestamp, SessionPhase)> = Vec::new();
+        let mut boundaries: Vec<Timestamp> = Vec::new();
         if self.is_open != Some(false)
             && let Some(hours) = &self.session_hours
         {
-            for (phase, windows) in [
-                (SessionPhase::PreMarket, &hours.pre_market),
+            for (phase, list) in [
                 (SessionPhase::Regular, &hours.regular_market),
+                (SessionPhase::PreMarket, &hours.pre_market),
                 (SessionPhase::PostMarket, &hours.post_market),
             ] {
-                for window in windows.iter().flatten() {
+                for window in list.iter().flatten() {
                     let parse = |bound: &Option<String>| {
                         bound
                             .as_deref()
-                            .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+                            .and_then(|text| text.parse::<Timestamp>().ok())
                     };
                     if let (Some(start), Some(end)) = (parse(&window.start), parse(&window.end))
                         && start < end
                     {
-                        events.push((end, SessionPhase::Closed));
-                        events.push((start, phase));
+                        windows.push((start, end, phase));
+                        boundaries.push(start);
+                        boundaries.push(end);
                     }
                 }
             }
         }
-        events.sort_by_key(|(at, phase)| (*at, *phase != SessionPhase::Closed));
-        events.dedup_by(|later, earlier| {
-            later.0 == earlier.0 && {
-                earlier.1 = later.1;
-                true
+        boundaries.sort();
+        boundaries.dedup();
+        let mut timeline: Vec<(Timestamp, SessionPhase)> = Vec::new();
+        for boundary in boundaries {
+            let active = [
+                SessionPhase::Regular,
+                SessionPhase::PreMarket,
+                SessionPhase::PostMarket,
+            ]
+            .into_iter()
+            .find(|candidate| {
+                windows.iter().any(|(start, end, phase)| {
+                    *phase == *candidate && *start <= boundary && boundary < *end
+                })
+            })
+            .unwrap_or(SessionPhase::Closed);
+            if timeline.last().is_some_and(|(_, prev)| *prev == active) {
+                continue;
             }
-        });
-        let phase = events
+            if timeline.is_empty() && active == SessionPhase::Closed {
+                continue;
+            }
+            timeline.push((boundary, active));
+        }
+        let phase = timeline
             .iter()
             .rev()
             .find(|(start, _)| *start <= at)
             .map_or(SessionPhase::Closed, |(_, phase)| *phase);
-        let next = events
+        let next = timeline
             .iter()
             .find(|(start, _)| *start > at)
             .map(|(at, phase)| SessionTransition {
@@ -1504,4 +1814,121 @@ pub fn equity_hours(response: &MarketsHoursResponse) -> Option<&MarketHours> {
     market
         .get("EQ")
         .or_else(|| market.get(Market::Equity.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jiff::civil::date;
+    use jiff::tz::TimeZone;
+
+    #[test]
+    fn quote_extended_and_option_contract_decode_new_and_legacy_fields() {
+        let ext: QuoteExtended = serde_json::from_value(serde_json::json!({
+            "askPrice": 150.2, "askSize": 10, "bidPrice": 150.1, "bidSize": 5,
+            "lastPrice": 150.15, "lastSize": 2, "mark": 150.15, "tradeTime": 1700000000,
+            "extendedPrice": 150.15, "extendedChange": 0.5,
+            "extendedChangePercent": 0.33, "extendedPriceTime": 1700000001
+        }))
+        .unwrap();
+        assert_eq!(ext.ask_price, Some(150.2));
+        assert_eq!(ext.bid_size, Some(5));
+        assert_eq!(ext.last_price, Some(150.15));
+        assert_eq!(ext.mark, Some(150.15));
+        assert_eq!(ext.extended_price, Some(150.15));
+        assert_eq!(ext.extended_price_time, Some(1700000001));
+
+        let contract: OptionContract = serde_json::from_value(serde_json::json!({
+            "putCall": "CALL", "symbol": "AAPL  260116C00200000",
+            "isDivident": false, "nonStandard": true, "pennyPilot": true, "mini": false,
+            "intrinsicValue": 1.25, "extrinsicValue": 2.5, "optionRoot": "AAPL",
+            "percentChange": 3.2, "markChange": 0.1, "markPercentChange": 2.7,
+            "exerciseType": "A", "deliverableNote": "100 shares"
+        }))
+        .unwrap();
+        assert_eq!(contract.is_divident, Some(false));
+        assert_eq!(contract.non_standard, Some(true));
+        assert_eq!(contract.penny_pilot, Some(true));
+        assert_eq!(contract.mini, Some(false));
+        assert_eq!(contract.intrinsic_value, Some(1.25));
+        assert_eq!(contract.extrinsic_value, Some(2.5));
+        assert_eq!(contract.option_root.as_deref(), Some("AAPL"));
+        assert_eq!(contract.exercise_type.as_deref(), Some("A"));
+        assert_eq!(contract.deliverable_note.as_deref(), Some("100 shares"));
+        assert_eq!(contract.strike_price, 0.0);
+        assert_eq!(contract.expiration_date, "");
+    }
+
+    #[test]
+    fn market_hours_overlapping_windows_stay_active() {
+        let hours: MarketHours = serde_json::from_value(serde_json::json!({
+            "isOpen": true,
+            "sessionHours": {
+                "preMarket": [{"start": "2026-01-05T09:00:00Z", "end": "2026-01-05T15:00:00Z"}],
+                "regularMarket": [{"start": "2026-01-05T14:30:00Z", "end": "2026-01-05T21:00:00Z"}],
+                "postMarket": [{"start": "2026-01-05T20:30:00Z", "end": "2026-01-05T23:00:00Z"}],
+                "outcryMarket": [{"start": "2026-01-05T14:30:00Z", "end": "2026-01-05T21:00:00Z"}]
+            }
+        }))
+        .unwrap();
+        assert!(
+            hours
+                .session_hours
+                .as_ref()
+                .and_then(|s| s.outcry_market.as_ref())
+                .is_some()
+        );
+        let at = |h, m| {
+            date(2026, 1, 5)
+                .at(h, m, 0, 0)
+                .to_zoned_datetime(TimeZone::UTC)
+                .unwrap()
+                .timestamp()
+        };
+        // Pre-market ends at 15:00 while regular (14:30-21:00) is still active.
+        assert_eq!(hours.phase_at(at(15, 0)).0, SessionPhase::Regular);
+        assert_eq!(hours.phase_at(at(16, 0)).0, SessionPhase::Regular);
+        // Post-market overlaps regular at 20:30; regular wins until 21:00.
+        assert_eq!(hours.phase_at(at(20, 45)).0, SessionPhase::Regular);
+        assert_eq!(hours.phase_at(at(21, 0)).0, SessionPhase::PostMarket);
+        assert_eq!(hours.phase_at(at(23, 0)).0, SessionPhase::Closed);
+    }
+
+    #[test]
+    fn option_chain_params_validate_positive_and_non_negative_bounds() {
+        let mut p = OptionChainParams::new("AAPL");
+        p.interval = Some(0.0);
+        assert_eq!(p.validate().unwrap_err().field(), Some("interval"));
+        p.interval = Some(2.5);
+        p.strike = Some(-1.0);
+        assert_eq!(p.validate().unwrap_err().field(), Some("strike"));
+        p.strike = Some(150.0);
+        p.underlying_price = Some(0.0);
+        assert_eq!(p.validate().unwrap_err().field(), Some("underlyingPrice"));
+        p.underlying_price = Some(150.0);
+        p.volatility = Some(-0.1);
+        assert_eq!(p.validate().unwrap_err().field(), Some("volatility"));
+        p.volatility = Some(0.0);
+        p.interest_rate = Some(-0.5);
+        p.validate().unwrap();
+    }
+
+    #[test]
+    fn api_error_display_omits_leading_colon_without_title() {
+        let err = ApiError {
+            title: None,
+            detail: Some("bad request".into()),
+            ..Default::default()
+        };
+        assert_eq!(err.to_string(), "bad request");
+        assert_eq!(
+            ApiError::new(None, "Title", Some("detail".into())).to_string(),
+            "Title: detail"
+        );
+        assert_eq!(
+            ApiError::new(None, "OnlyTitle", None).to_string(),
+            "OnlyTitle"
+        );
+        assert_eq!(ApiError::default().to_string(), "");
+    }
 }

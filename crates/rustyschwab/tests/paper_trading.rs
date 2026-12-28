@@ -742,7 +742,7 @@ async fn wall_clock_mode_rejects_stopped_feeds_without_a_clock_event() {
     let b = PaperBroker::open(dir.path().join("state/paper.sqlite3"), config)
         .await
         .unwrap();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     b.apply(PaperEvent {
         sequence: 1,
         at_ms: now,
@@ -755,7 +755,7 @@ async fn wall_clock_mode_rejects_stopped_feeds_without_a_clock_event() {
     .unwrap();
     b.apply(quote(
         2,
-        chrono::Utc::now().timestamp_millis(),
+        jiff::Timestamp::now().as_millisecond(),
         "10",
         "10.01",
         "1",
@@ -824,7 +824,7 @@ async fn diligence_extreme_quote_timestamps_are_validation_errors_not_worker_pan
         .unwrap();
     b.apply(PaperEvent {
         sequence: 1,
-        at_ms: chrono::Utc::now().timestamp_millis(),
+        at_ms: jiff::Timestamp::now().as_millisecond(),
         kind: PaperEventKind::Session {
             session_id: "wall".into(),
             open: true,
@@ -833,7 +833,7 @@ async fn diligence_extreme_quote_timestamps_are_validation_errors_not_worker_pan
     .await
     .unwrap();
     for source in [i64::MIN, -1, i64::MAX] {
-        let mut event = quote(2, chrono::Utc::now().timestamp_millis(), "10", "11", "1");
+        let mut event = quote(2, jiff::Timestamp::now().as_millisecond(), "10", "11", "1");
         if let PaperEventKind::Quote { source_at_ms, .. } = &mut event.kind {
             *source_at_ms = source;
         }
@@ -1245,9 +1245,10 @@ async fn stop_limit_trigger_is_persistent_and_never_fills_on_trigger_event() {
 #[test]
 fn calendar_respects_offsets_early_closes_and_unknown_dates() {
     let hours=serde_json::from_value(json!({"date":"2026-11-27","isOpen":true,"sessionHours":{"regularMarket":[{"start":"2026-11-27T09:30:00-05:00","end":"2026-11-27T13:00:00-05:00"}]}})).unwrap();
-    let at = chrono::DateTime::parse_from_rfc3339("2026-11-27T12:59:59-05:00")
+    let at = "2026-11-27T12:59:59-05:00"
+        .parse::<jiff::Timestamp>()
         .unwrap()
-        .timestamp_millis();
+        .as_millisecond();
     assert!(feed::regular_session_open(&hours, "2026-11-27", at).unwrap());
     assert!(!feed::regular_session_open(&hours, "2026-11-27", at + 1000).unwrap());
     assert!(feed::regular_session_open(&hours, "2026-11-28", at).is_err());
@@ -1262,7 +1263,7 @@ async fn a_closed_calendar_day_closes_the_session_instead_of_faulting_the_feed()
     let server = MockServer::start().await;
     let (client, _tokens_dir, _) = common::mock_client(&server, false);
     // The feed's day is New York's, which is not UTC's in the evening.
-    let today = feed::trading_date(chrono::Utc::now()).to_string();
+    let today = feed::trading_date(jiff::Timestamp::now()).to_string();
     Mock::given(method("GET"))
         .and(path("/marketdata/v1/markets/equity"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -1300,7 +1301,7 @@ async fn a_feed_stopped_by_a_busy_state_file_says_so() {
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let server = MockServer::start().await;
     let (client, _tokens_dir, _) = common::mock_client(&server, false);
-    let today = feed::trading_date(chrono::Utc::now()).to_string();
+    let today = feed::trading_date(jiff::Timestamp::now()).to_string();
     Mock::given(method("GET"))
         .and(path("/marketdata/v1/markets/equity"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -1704,4 +1705,101 @@ async fn partial_sell_and_split_preserve_integrity_with_large_cash_and_batch_fil
     .await
     .unwrap();
     assert!(TradingBackend::touch(&b, "ABC").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn open_read_only_serves_reads_refuses_writes_and_never_creates_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing_path = dir.path().join("missing/paper.sqlite3");
+    assert!(
+        PaperBroker::open_read_only(config(), &missing_path)
+            .await
+            .is_err()
+    );
+    assert!(!missing_path.exists());
+
+    let db_path = dir.path().join("state/paper.sqlite3");
+    let rw = PaperBroker::open(db_path.clone(), config()).await.unwrap();
+    rw.apply(PaperEvent {
+        sequence: 1,
+        at_ms: 100,
+        kind: PaperEventKind::Session {
+            session_id: "s1".into(),
+            open: true,
+        },
+    })
+    .await
+    .unwrap();
+    rw.apply(quote(2, 100, "10.00", "10.01", "10"))
+        .await
+        .unwrap();
+    rw.place_order("paper-test", &order("ro-buy", "BUY", "2", "11"))
+        .await
+        .unwrap();
+    rw.apply(quote(3, 200, "10.00", "10.01", "10"))
+        .await
+        .unwrap();
+
+    // Remove write lock file to prove open_read_only never recreates/opens it.
+    let lock_path = db_path.with_extension("write.lock");
+    let _ = std::fs::remove_file(&lock_path);
+
+    let ro = PaperBroker::open_read_only(config(), &db_path)
+        .await
+        .unwrap();
+    assert!(
+        !lock_path.exists(),
+        "open_read_only must not touch write.lock"
+    );
+    let snap = ro.snapshot("paper-test").await.unwrap();
+    assert_eq!(snap.ledger.positions["ABC"].quantity, d("2"));
+    assert_eq!(ro.orders("paper-test", 0, 10).await.unwrap().len(), 1);
+    assert_eq!(ro.fills("paper-test", "1").await.unwrap().len(), 1);
+    assert!(ro.verify_integrity().await.is_ok());
+
+    // Mutating operations are cleanly refused.
+    assert!(
+        ro.place_order("paper-test", &order("ro-denied", "BUY", "1", "11"))
+            .await
+            .is_err()
+    );
+    assert!(ro.cancel_order("paper-test", "1").await.is_err());
+    assert!(
+        ro.apply(quote(4, 300, "10.00", "10.01", "10"))
+            .await
+            .is_err()
+    );
+    assert!(ro.apply_batch(vec![]).await.is_err());
+    assert!(
+        ro.archive_events(dir.path().join("arch.sqlite3"), 1)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn pending_cash_coalesces_and_zero_positions_are_pruned() {
+    let mut cfg = config();
+    cfg.settlement_required = true;
+    cfg.settlement_calendar.insert("session-1".into(), 10_000);
+    let (_dir, b) = configured_setup(cfg).await;
+    b.place_order("paper-test", &order("buy-2", "BUY", "2", "11"))
+        .await
+        .unwrap();
+    b.apply(quote(3, 200, "10.00", "10.01", "10"))
+        .await
+        .unwrap();
+    b.place_order("paper-test", &order("sell-1a", "SELL", "1", "10"))
+        .await
+        .unwrap();
+    b.place_order("paper-test", &order("sell-1b", "SELL", "1", "10"))
+        .await
+        .unwrap();
+    b.apply(quote(4, 300, "12.00", "12.01", "10"))
+        .await
+        .unwrap();
+    let snap = b.snapshot("paper-test").await.unwrap();
+    assert_eq!(snap.ledger.pending_cash.len(), 1);
+    assert!(!snap.ledger.positions.contains_key("ABC"));
+    b.verify_integrity().await.unwrap();
 }

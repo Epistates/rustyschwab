@@ -14,9 +14,9 @@ lockfile:
 
 | Crate | Role | Key dependencies |
 |---|---|---|
-| `rustyschwab-types` | Wire types only. No I/O, no async. | `serde`, `serde_with`, `rust_decimal`, `chrono`; optional `schemars` |
-| `rustyschwab` | The SDK: OAuth, REST client, streaming client, durable execution state, paper engine, remote backends. | `tokio`, `reqwest` (rustls), `tokio-tungstenite`, `rusqlite` (bundled), `governor`, `tracing`, `metrics`, `chacha20poly1305`, `keyring-core` (one store per OS), `secrecy` |
-| `rustyschwab-mcp` | MCP server over the SDK, plus the operator, authority, gateway and paper CLIs. Its policy, approval, delegation, dead-man and guardrail modules are domain code the console reuses. | `turbomcp` 4 (beta), `axum`, `jsonwebtoken`, `metrics-exporter-prometheus` |
+| `rustyschwab-types` | Wire types only. No I/O, no async. | `serde`, `serde_with`, `rust_decimal`, `jiff` 1.1 (`Timestamp`, `jiff::civil::Date`); optional `schemars` |
+| `rustyschwab` | The SDK: OAuth, REST client, streaming client, durable execution state, paper engine, remote backends. | `tokio`, `reqwest` (rustls/`aws_lc_rs`), `tokio-tungstenite`, `rusqlite` (bundled), `governor`, `tracing`, `metrics`, `chacha20poly1305`, `sha2` 0.11, `getrandom` 0.4, `rcgen` (`aws_lc_rs`), `keyring-core` (one store per OS), `secrecy`, `windows-sys` 0.101 (Windows) |
+| `rustyschwab-mcp` | MCP server over the SDK, plus the operator, authority, gateway and paper CLIs. Its policy, approval, delegation, dead-man and guardrail modules are domain code the console reuses. | `turbomcp` 4.0.0, `axum`, `jsonwebtoken`, `metrics-exporter-prometheus` |
 | `rustyschwab-console` | The operator console core, with no user interface: reads the servers' state into a serializable `Snapshot` and runs operator `Command`s (approve, delegate, halt, kill). | `rustyschwab`, `rustyschwab-mcp` |
 | `rustyschwab-dash` | The ratatui terminal dashboard over the console. Rendering and keys only. | `ratatui`, `rustyschwab-console` |
 
@@ -26,7 +26,7 @@ lockfile:
 
 ```
                  ┌───────────────────────── rustyschwab-mcp ──────────────────────────┐
-                 │ server.rs (40 tools)  policy.rs  network.rs  identity.rs  redact.rs │
+                 │ server.rs (45 tools)  policy.rs  network.rs  identity.rs  redact.rs │
                  │ backend.rs (live | paper)  stream_cache.rs  status.rs               │
                  │ projection.rs  portfolio.rs  order_status.rs  journal.rs             │
                  │ performance.rs                                                       │
@@ -255,7 +255,7 @@ initialisation helpers. Errors (`error.rs`) are a single `Error` enum with
 
 `server::SchwabMcp` is one `#[turbomcp::server]` impl (turbomcp 4, serving
 the `2025-06-18` and `2025-11-25` session revisions and the stateless
-`2026-07-28` one through the same handlers) with 40 `#[tool]`
+`2026-07-28` one through the same handlers) with 45 `#[tool]`
 methods in category order: market data (12, including the `get_candles`
 and `get_option_contracts` projections), accounts (6, including the
 `get_positions` projection and `get_portfolio_summary`), orders read (6,
@@ -458,7 +458,7 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check`,
 `cargo test --workspace --all-targets --all-features --locked`,
 `cargo test --workspace --doc --all-features --locked`, the SDK's feature
 combinations (no default features, `native-tls` alone with no rustls in its
-graph, `callback-server` alone), `cargo package` for the three crates,
+graph, `callback-server` alone), `cargo package` for the five crates,
 `cargo deny check advisories bans licenses sources` (`deny.toml`),
 `actionlint` (with shellcheck) on the workflows, an MSRV
 (1.95) build, `cargo-semver-checks`, and the stream soak harness
