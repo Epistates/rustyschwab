@@ -256,6 +256,29 @@ async fn the_console_follows_the_agent_and_its_commands_take_effect() {
     assert_eq!(console.refresh().await.halt.as_deref(), Some("stop"));
 }
 
+#[tokio::test]
+async fn opening_console_for_a_missing_paper_db_does_not_create_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let paper_file = dir.path().join("paper.json");
+    std::fs::write(&paper_file, paper_config().to_string()).unwrap();
+    let missing_state = dir.path().join("does-not-exist/paper.sqlite3");
+    let config = ConsoleConfig {
+        operator: "ops".into(),
+        policy_file: None,
+        paper: Some(PaperFiles {
+            config: paper_file,
+            state: missing_state.clone(),
+        }),
+        refresh: Duration::from_secs(60),
+        quote_refresh: Duration::from_secs(60),
+        live_quotes: false,
+        watchlist: Vec::new(),
+    };
+    assert!(Console::open(config).await.is_err());
+    assert!(!missing_state.exists());
+    assert!(!missing_state.parent().unwrap().exists());
+}
+
 /// Refresh until `ready` holds (activity notes are written on their own
 /// task), or fail after a few seconds.
 async fn settle(

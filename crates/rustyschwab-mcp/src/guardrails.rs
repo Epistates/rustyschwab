@@ -109,6 +109,11 @@ pub(crate) async fn check_collar(
     }
 }
 
+/// Refuse a live quote older than this when judging the price collar.
+/// Paper venues already filter stale quotes inside `PaperBroker::touch`
+/// against their own (possibly replayed) clock.
+const MAX_LIVE_COLLAR_QUOTE_AGE_MS: i64 = 60_000;
+
 /// Refuse a limit order in `order` priced more than `bps` basis points
 /// through the far side of the market, reading the quotes from `venue`.
 async fn collar(venue: &dyn TradingBackend, order: &OrderRequest, bps: u32) -> Result<()> {
@@ -127,7 +132,25 @@ async fn collar(venue: &dyn TradingBackend, order: &OrderRequest, bps: u32) -> R
         let touch = venue.touch(symbol).await.inspect_err(|e| {
             tracing::warn!(%symbol, error = %e, "the price collar could not read a quote");
         })?;
-        let Some(reference) = touch.and_then(|touch| touch.reference(buys)) else {
+        let Some(touch) = touch else {
+            return Err(Error::RiskDenied(format!(
+                "The price collar has no market for {symbol} to judge the price against"
+            )));
+        };
+        if venue.mode() == "live"
+            && let Some(quote_time_ms) = touch.quote_time_ms
+        {
+            let age_ms = chrono::Utc::now()
+                .timestamp_millis()
+                .saturating_sub(quote_time_ms);
+            if age_ms > MAX_LIVE_COLLAR_QUOTE_AGE_MS {
+                return Err(Error::RiskDenied(format!(
+                    "The price collar refused a stale quote for {symbol} \
+                     (age {age_ms} ms > {MAX_LIVE_COLLAR_QUOTE_AGE_MS} ms)"
+                )));
+            }
+        }
+        let Some(reference) = touch.reference(buys) else {
             return Err(Error::RiskDenied(format!(
                 "The price collar has no market for {symbol} to judge the price against"
             )));
@@ -611,5 +634,104 @@ mod tests {
         check_collar(&desk, &broker, &stop_limit("BUY", "205", "210"))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_collar_rejects_stale_quotes_and_accepts_fresh_ones() {
+        use rustyschwab::broker::Touch;
+        struct LiveQuoteStub(Option<Touch>);
+        #[async_trait::async_trait]
+        impl TradingBackend for LiveQuoteStub {
+            fn mode(&self) -> &'static str {
+                "live"
+            }
+            fn execution_store(
+                &self,
+            ) -> std::sync::Arc<dyn rustyschwab::execution::ExecutionStore> {
+                panic!("unused in collar test")
+            }
+            fn coordinator(&self) -> std::sync::Arc<dyn rustyschwab::coordination::Coordinator> {
+                panic!("unused in collar test")
+            }
+            fn principal_journal_path(&self, _digest: &str) -> std::path::PathBuf {
+                panic!("unused in collar test")
+            }
+            fn begin_drain(&self) {}
+            async fn readiness(
+                &self,
+                _accounts: &[String],
+                _max_age_ms: i64,
+            ) -> Result<rustyschwab::readiness::Readiness> {
+                panic!("unused in collar test")
+            }
+            async fn place_order_fenced(
+                &self,
+                _account: &str,
+                _order: &OrderRequest,
+                _lease: &rustyschwab::coordination::Lease,
+            ) -> Result<rustyschwab_types::trading::OrderSubmitResponse> {
+                panic!("unused in collar test")
+            }
+            async fn replace_order_fenced(
+                &self,
+                _account: &str,
+                _id: &str,
+                _order: &OrderRequest,
+                _lease: &rustyschwab::coordination::Lease,
+            ) -> Result<rustyschwab_types::trading::OrderSubmitResponse> {
+                panic!("unused in collar test")
+            }
+            async fn cancel_order(&self, _account: &str, _id: &str) -> Result<()> {
+                panic!("unused in collar test")
+            }
+            async fn working_orders(&self, _account: &str) -> Result<Vec<String>> {
+                panic!("unused in collar test")
+            }
+            async fn submission_admission(&self) -> Result<()> {
+                panic!("unused in collar test")
+            }
+            async fn check_risk(
+                &self,
+                _account: &str,
+                _order: &OrderRequest,
+                _replaces: Option<&str>,
+            ) -> Result<()> {
+                panic!("unused in collar test")
+            }
+            async fn touch(&self, _symbol: &str) -> Result<Option<Touch>> {
+                Ok(self.0)
+            }
+        }
+        let desk = policy(json!({"price_collar_bps": 500}));
+        let order = json!({
+            "account_hash": "A",
+            "order": {
+                "orderStrategyType": "SINGLE",
+                "orderType": "LIMIT",
+                "session": "NORMAL",
+                "duration": "DAY",
+                "price": "100",
+                "orderLegCollection": [{
+                    "quantity": "1",
+                    "instruction": "BUY",
+                    "instrument": {"symbol": "AAPL", "assetType": "EQUITY"}
+                }]
+            }
+        });
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut stale_touch = Touch::default();
+        stale_touch.ask = Some(Decimal::from(100));
+        stale_touch.quote_time_ms = Some(now - MAX_LIVE_COLLAR_QUOTE_AGE_MS - 1_000);
+        let stale = LiveQuoteStub(Some(stale_touch));
+        let err = check_collar(&desk, &stale, &order).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::RiskDenied(m) if m.contains("stale")),
+            "{err}"
+        );
+        let mut fresh_touch = Touch::default();
+        fresh_touch.ask = Some(Decimal::from(100));
+        fresh_touch.quote_time_ms = Some(now);
+        let fresh = LiveQuoteStub(Some(fresh_touch));
+        check_collar(&desk, &fresh, &order).await.unwrap();
     }
 }

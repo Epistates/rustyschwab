@@ -7,12 +7,12 @@
 //! - Transaction history
 //! - Execution reports
 //! - Query parameters for the order and transaction listings
-//!   ([`OrdersParams`](crate::trading::OrdersParams),
-//!   [`TransactionsParams`](crate::trading::TransactionsParams))
+//!   ([`OrdersParams`],
+//!   [`TransactionsParams`])
 //!
 //! # Building orders
 //!
-//! [`OrderRequest`](crate::trading::OrderRequest) is the strict outbound
+//! [`OrderRequest`] is the strict outbound
 //! shape. Its constructors assemble it the way Schwab's order examples are
 //! written, so callers never hand-nest `childOrderStrategies`: single orders
 //! start from a leg
@@ -24,7 +24,7 @@
 //! [`OrderRequest::one_cancels_other`](crate::trading::OrderRequest::one_cancels_other),
 //! [`OrderRequest::triggers`](crate::trading::OrderRequest::triggers) and
 //! [`OrderRequest::bracket`](crate::trading::OrderRequest::bracket) compose
-//! them. [`OptionSymbol`](crate::trading::OptionSymbol) formats and parses
+//! them. [`OptionSymbol`] formats and parses
 //! OSI option symbols.
 //! [`OrderRequest::validate`](crate::trading::OrderRequest::validate) checks
 //! structure before submission.

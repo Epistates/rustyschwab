@@ -1123,7 +1123,15 @@ async fn the_built_in_provider_judges_only_long_equity_limit_orders() {
     let mut trailing_limit = trailing.clone();
     trailing_limit["price"] = json!("1");
     let limit = json!({"price": "10"});
-    let fund = single("LIMIT", "BUY", "MUTUAL_FUND", "VFIAX", limit.clone());
+    let fund = single("MARKET", "BUY", "MUTUAL_FUND", "VFIAX", json!({}));
+    let fund_limit = single("LIMIT", "BUY", "MUTUAL_FUND", "VFIAX", limit.clone());
+    assert!(
+        matches!(
+            risk.check("A", &fund_limit, None).await,
+            Err(rustyschwab::Error::Validation(_))
+        ),
+        "LIMIT mutual fund order must fail validation before risk"
+    );
     let etf = single(
         "LIMIT",
         "BUY",
@@ -1155,7 +1163,7 @@ async fn the_built_in_provider_judges_only_long_equity_limit_orders() {
             equity("LIMIT", "BUY_TO_COVER", limit.clone()),
             not_long_equity,
         ),
-        (fund, not_long_equity),
+        (fund, unpriced),
         (etf, not_etfs),
     ]
     .into_iter()

@@ -227,6 +227,9 @@ async fn read_config_async(path: PathBuf) -> anyhow::Result<Vec<u8>> {
 pub struct Console {
     config: ConsoleConfig,
     backend: Backend,
+    /// When watching a paper venue read-only, the config needed to open it
+    /// read-write lazily on the first mutating venue command.
+    paper_writable: Option<(PathBuf, rustyschwab::paper::PaperConfig)>,
     /// The venue's own journal (orders, account baselines, the halt).
     state: StateDatabase,
     followed: Vec<Followed>,
@@ -261,11 +264,13 @@ impl Console {
     /// Open the venue and the principals' journals `config` names. Nothing
     /// is sent to Schwab.
     pub async fn open(config: ConsoleConfig) -> anyhow::Result<Self> {
-        let (backend, state) = match &config.paper {
+        let (backend, state, paper_writable) = match &config.paper {
             Some(files) => {
                 let bytes = read_config_async(files.config.clone()).await?;
                 let paper: rustyschwab::paper::PaperConfig = serde_json::from_slice(&bytes)?;
-                let broker = Arc::new(PaperBroker::open(files.state.clone(), paper).await?);
+                let broker = Arc::new(
+                    PaperBroker::open_read_only(paper.clone(), files.state.clone()).await?,
+                );
                 let state = broker.order_journal().database().clone();
                 (
                     Backend::Paper(Paper {
@@ -273,12 +278,13 @@ impl Console {
                         market_data: None,
                     }),
                     state,
+                    Some((files.state.clone(), paper)),
                 )
             }
             None => {
                 let client = SchwabClient::new(SchwabConfig::from_env()?)?;
                 let state = client.order_journal().database().clone();
-                (Backend::Live(Arc::new(client)), state)
+                (Backend::Live(Arc::new(client)), state, None)
             }
         };
         let policies: Vec<PrincipalPolicy> = match &config.policy_file {
@@ -307,6 +313,7 @@ impl Console {
         Ok(Self {
             config,
             backend,
+            paper_writable,
             state,
             followed,
             cursors: HashMap::new(),
@@ -709,6 +716,24 @@ impl Console {
         Ok(())
     }
 
+    /// Upgrade a read-only paper venue handle to read-write on the first
+    /// mutating operator command (`Halt`, `Resume`, `Kill`, `CancelOrder`).
+    async fn ensure_writable_backend(&mut self) -> anyhow::Result<Backend> {
+        if let Some((path, config)) = self.paper_writable.clone() {
+            let broker = Arc::new(PaperBroker::open(path, config).await?);
+            let state = broker.order_journal().database().clone();
+            let backend = Backend::Paper(Paper {
+                broker,
+                market_data: None,
+            });
+            self.backend = backend.clone();
+            self.state = state;
+            self.paper_writable = None;
+            return Ok(backend);
+        }
+        Ok(self.backend.clone())
+    }
+
     fn followed(&mut self, principal: &str) -> anyhow::Result<&mut Followed> {
         self.followed
             .iter_mut()
@@ -800,7 +825,8 @@ impl Console {
             }
             Command::Halt { reason } => {
                 anyhow::ensure!(!reason.trim().is_empty(), "A halt needs a reason");
-                self.backend
+                let backend = self.ensure_writable_backend().await?;
+                backend
                     .trading()
                     .execution_store()
                     .set_operator_halt(Some(reason.clone()), &operator)
@@ -808,7 +834,8 @@ impl Console {
                 Ok(format!("Trading halted: {reason}"))
             }
             Command::Resume => {
-                self.backend
+                let backend = self.ensure_writable_backend().await?;
+                backend
                     .trading()
                     .execution_store()
                     .set_operator_halt(None, &operator)
@@ -817,17 +844,19 @@ impl Console {
             }
             Command::Kill { reason } => {
                 anyhow::ensure!(!reason.trim().is_empty(), "A kill needs a reason");
+                let backend = self.ensure_writable_backend().await?;
                 // Halt first, so nothing new is placed while orders are cancelled.
-                self.backend
+                backend
                     .trading()
                     .halt_submissions(&reason, &operator)
                     .await?;
                 let mut warnings = Vec::new();
                 let accounts = self.accounts(&mut warnings).await;
-                cancel_working_orders_all(&self.backend, &self.live_login, accounts).await
+                cancel_working_orders_all(&backend, &self.live_login, accounts).await
             }
             Command::CancelOrder { account, order_id } => {
-                cancel_single_order(&self.backend, &self.live_login, &account, &order_id).await
+                let backend = self.ensure_writable_backend().await?;
+                cancel_single_order(&backend, &self.live_login, &account, &order_id).await
             }
         }
     }
@@ -861,22 +890,33 @@ impl Console {
                                     let _ = reply.send(Err("A kill needs a reason".into()));
                                 } else {
                                     let operator = self.config.operator.clone();
-                                    match self.backend.trading().halt_submissions(&reason, &operator).await {
-                                        Ok(_) => {
-                                            let mut warnings = Vec::new();
-                                            let accounts = self.accounts(&mut warnings).await;
-                                            let backend = self.backend.clone();
-                                            let live_login = Arc::clone(&self.live_login);
-                                            tokio::spawn(async move {
-                                                let outcome = cancel_working_orders_all(
-                                                    &backend,
-                                                    &live_login,
-                                                    accounts,
-                                                )
+                                    match self.ensure_writable_backend().await {
+                                        Ok(backend) => {
+                                            match backend
+                                                .trading()
+                                                .halt_submissions(&reason, &operator)
                                                 .await
-                                                .map_err(|e| format!("{e:#}"));
-                                                let _ = reply.send(outcome);
-                                            });
+                                            {
+                                                Ok(_) => {
+                                                    let mut warnings = Vec::new();
+                                                    let accounts =
+                                                        self.accounts(&mut warnings).await;
+                                                    let live_login = Arc::clone(&self.live_login);
+                                                    tokio::spawn(async move {
+                                                        let outcome = cancel_working_orders_all(
+                                                            &backend,
+                                                            &live_login,
+                                                            accounts,
+                                                        )
+                                                        .await
+                                                        .map_err(|e| format!("{e:#}"));
+                                                        let _ = reply.send(outcome);
+                                                    });
+                                                }
+                                                Err(e) => {
+                                                    let _ = reply.send(Err(format!("{e:#}")));
+                                                }
+                                            }
                                         }
                                         Err(e) => {
                                             let _ = reply.send(Err(format!("{e:#}")));
@@ -894,20 +934,26 @@ impl Console {
                         let Some(Request { command, reply }) = request else { return };
                         match command {
                             Command::CancelOrder { account, order_id } => {
-                                let backend = self.backend.clone();
-                                let live_login = Arc::clone(&self.live_login);
-                                tokio::spawn(async move {
-                                    let outcome = cancel_single_order(
-                                        &backend,
-                                        &live_login,
-                                        &account,
-                                        &order_id,
-                                    )
-                                    .await
-                                    .map_err(|e| format!("{e:#}"));
-                                    let _ = reply.send(outcome);
-                                });
-                                publish = false;
+                                match self.ensure_writable_backend().await {
+                                    Ok(backend) => {
+                                        let live_login = Arc::clone(&self.live_login);
+                                        tokio::spawn(async move {
+                                            let outcome = cancel_single_order(
+                                                &backend,
+                                                &live_login,
+                                                &account,
+                                                &order_id,
+                                            )
+                                            .await
+                                            .map_err(|e| format!("{e:#}"));
+                                            let _ = reply.send(outcome);
+                                        });
+                                        publish = false;
+                                    }
+                                    Err(e) => {
+                                        let _ = reply.send(Err(format!("{e:#}")));
+                                    }
+                                }
                             }
                             other => {
                                 let outcome = self.execute(other).await.map_err(|e| format!("{e:#}"));
@@ -1133,10 +1179,15 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
+        let state_path = state_dir.join("paper.sqlite3");
+        let parsed_paper: rustyschwab::paper::PaperConfig = serde_json::from_value(paper).unwrap();
+        let _seed = PaperBroker::open(state_path.clone(), parsed_paper)
+            .await
+            .unwrap();
         let config = ConsoleConfig {
             paper: Some(crate::config::PaperFiles {
                 config: paper_cfg,
-                state: state_dir.join("paper.sqlite3"),
+                state: state_path,
             }),
             policy_file: Some(policy_file),
             operator: "ops".into(),

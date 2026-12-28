@@ -7,6 +7,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Upgraded `turbomcp` to `4.0.0` GA** (dropping the `=4.0.0-beta.4`
+  prerelease pin and shedding unused transitive dependencies) and
+  `serde_json` 1.0.157 (RUSTSEC-2026-0650 / RUSTSEC-2026-0649).
+- **Fixed yanked crates in `fuzz/Cargo.lock`** (`serde`/`serde_core`/`serde_derive`
+  `1.0.229` -> `1.0.230`) and added `fuzz/deny.toml` + `license` so CI and
+  daily `security.yml` audit all three lockfiles with `--locked`.
+- **CI workflow hardening:** bumped `github/codeql-action/*` to `v4.39.7`
+  (`GHSA-r4rr-x8p7-qv2x`), `trufflesecurity/trufflehog` to `v3.101.0`, added
+  `python` to CodeQL, added `persist-credentials: false` to all checkouts,
+  fixed `release.yml` `SHA256SUMS` asset names, and validated `publish.yml`
+  tags.
+- **MCP price collar & transport guards:** `SELL STOP_LIMIT` orders now have
+  both `price` and `stop_price` collared against the bid (closing a bypass on
+  marketable sells); live collar quotes enforce a 60 s staleness bound; HTTP
+  and WebSocket transports enforce explicit body, concurrency, `Origin`, and
+  `Host` allowlists (`SCHWAB_MCP_ALLOWED_HOSTS` for remote proxy deploys);
+  policy reload resets `StreamHub` when streaming ownership changes.
+- **Approval & authority hardening:** `OrderJournal::refund_approval` now
+  enforces `armed == 0`, `outcome IN ('rejected', 'reconciled')`, lowercase
+  64-hex digests, and refuses tag/key release on revoked approvals;
+  `authority::admit` bounds unauthenticated auth checks behind dedicated
+  semaphores and verifies JWT/grants once per request; in-flight local
+  `attempt_id`s are shielded from premature `settle_stranded`.
+- **Secrets, file security & Windows ACL soundness:** SHA-256 hashed
+  `app_key` in quota/execution lease keys; redacted `customer_id`/`correl_id`
+  in `StreamerIdentity` `Debug`, `app_key` in `KeychainTokenStore` logs,
+  `access_token`/`refresh_token`/`id_token` and dashed/ERROR-frame account
+  numbers in MCP redaction, and activity log arguments; validated
+  `WebSocketTransport` scheme and domain allowlist; zeroized auth header
+  strings; used `openat` on Unix and 16 MiB cap in `read_private_file`;
+  fixed Windows `ACE_HEADER.AceSize` / `IsValidSid` and
+  `GetTokenInformation` length checks in `security_windows.rs`.
+- **Operator tools:** `tools/live_smoke.py` enforces `reference >= $2` in
+  `far_limit_price` and fully redacts credentials/tokens (including
+  URL-encoded forms); `rustyschwab-admin resolve` requires `--operator`.
+
+### Dependencies & Toolchains
+
+- Bumped `rust-toolchain.toml` to `1.101.0` (MSRV remains `1.95.0`).
+- Bumped `tokio` to `1.55`, `uuid` to `1.30`, and semver-compatible patches
+  across root, `crates/schwab-py`, and `fuzz` lockfiles.
+- `rusqlite` 0.44, `metrics` 0.25 with `metrics-exporter-prometheus` 0.19,
+  `metrics-util` 0.21 and `metrics-opentelemetry` 0.25033, `rustls`
+  0.23.49, and every semver-compatible update; the Python bindings' lock,
+  the Python CI requirement locks and the pinned GitHub Actions likewise.
+
+### Fixed
+
+- **Core SDK & wire types:** additive Schwab `ExtendedMarket` fields on
+  `QuoteExtended` and typed `OptionContract` fields; `MarketHours::phase_at`
+  overlapping-window fix; `TryFrom<&Order> for OrderRequest` preserves
+  `cancel_time`/`to_symbol`/`div_cap_gains` and fails on invalid times;
+  strict `defined_risk` strategy/child/leg-count checks; `OrderSpec` string
+  decimal serialization; `StreamClient` stops cleanly on dropped receiver and
+  preserves services on transient replay errors; `delivery.rs` overflow race
+  fix; key-dispatched `StreamMessage` deserialization; detached token refresh;
+  early `submission_admission()` pre-check; circuit-breaker `429` deadline fix;
+  `HistoryStore` generation check + O(1) span merge + bounded `recorded()`;
+  `PaperBroker` coalesced `pending_cash`, closed-position pruning, and
+  `PaperBroker::open_read_only`; `performance.rs` CAGR denominator and finite
+  ratio guards; atomic `StateDatabase::backup`/`restore`; cached read probe in
+  `healthcheck()`; `PRAGMA trusted_schema=OFF` and `secure_delete=ON`.
+- **MCP server:** offloaded `dead_man` FS I/O (`O_NOFOLLOW`, `0o600`),
+  continuous backoff retries while working orders remain, and
+  `retire_missing` on reload; `stream_cache` future-timestamp clamp, `clear()`
+  reset, baseline eviction, and byte-bounded `events`/`wait`; JWK `kty`/`use`/
+  `alg` checks and unknown-`kid` refresh throttling; `backtest` validation and
+  multi-symbol `BuyAndHold` allocation fix; bounded `activity` worker;
+  single-flight `SessionCalendar`; strict `contract` serialization errors;
+  `SCHWAB_METRICS_BIND` loopback guard and graceful shutdown drain.
+- **Python & Nautilus (`crates/schwab-py`):** preserved `attempt_id` on
+  unknown replacement discovery; rejected fractional modify qty; coalesced
+  Nautilus quote queue and guarded stream reconnect race; hashed client cache
+  key; calendar-month backtest boundaries across February; per-symbol option
+  multipliers in `Context.equity()`; `CancelledError` propagation in
+  `LiveVenue.sync`; BBO-only quote timestamps; DST spring-forward handling in
+  `schedule.py`; `sync.py` self-join/deadline/strong-ref fixes; PyO3
+  recursion, `utcoffset()`, `Decimal`, `PyBool`, timeout, and `py.detach`
+  guards; `OrderOptions` schedule fields and `market_on_close`/`limit_on_close`
+  helpers.
+- **Console, dashboard, ops, fuzz & docs:** `Console::open` opens paper
+  venues strictly read-only (lazy write upgrade on mutating commands) and
+  decouples live HTTP from urgent `Halt`/`Kill`; `Command::Deny` validates
+  64-hex digest and ownership; `read.rs` caps recursion depth; `rustyschwab-dash`
+  uses stable-ID selection, weekend-aware non-GTC `Until::MarketClose`,
+  control/bidi sanitization, pinned confirm footer, inline delegate errors,
+  modifier filtering, and `SIGTERM`/`SIGHUP` terminal restore; added missing
+  Prometheus alerts/panels, expanded fuzz targets, cleaned examples, and
+  aligned docs (`45` MCP tools, `5` crates, `turbomcp 4.0.0`).
+
 ### Upgrading
 
 - **Breaking (Rust, `rustyschwab-types`):** `OrderSettings` has five new
@@ -14,6 +106,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `price_link_basis`, `price_link_type`). A struct literal that names every
   field no longer compiles; add `..Default::default()` or use the builders.
 - **Behaviour changes callers can see:**
+  - `OrderJournal::refund_approval` refuses `Accepted`, armed, revoked, or
+    non-lowercase-hex/idempotency keys; `approve`/`revoke_approval` require
+    lowercase 64-hex digests; `rustyschwab-admin resolve` requires `--operator`.
+  - `SchwabClient` quota and execution lease keys hash `app_key` with SHA-256.
+  - `OrderRequest::validate` enforces `NORMAL`/`DAY`/`MARKET` for mutual funds,
+    `to_symbol` rules, `activation_price` ticks, and leg/node caps.
+  - `defined_risk` rejects non-`Single`, child strategies, `<2` or `>32` legs,
+    and mismatched `order.quantity`.
+  - `AssetType`, `OrderLegType`, and `OrderInstruction` default to `Unknown`
+    instead of `Equity`/`Buy` when omitted in inbound JSON.
   - `Error::Http`'s `ErrorEnvelope` message is "HTTP request failed with
     status …" and no longer carries Schwab's response body.
   - A stream whose first connection fails without a login denial reports
@@ -28,20 +130,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The paper venue refuses orders with `releaseTime`, `cancelTime` or
     `activationPrice`: it has none of those, and filled such orders at
     once as if they were absent.
-
-### Security
-
-- `serde_json` 1.0.157 is the minimum, fixing RUSTSEC-2026-0650 (a crafted
-  message nesting `RawValue` wrappers overflowed the stack and aborted the
-  process; `turbomcp` enables `raw_value`) and RUSTSEC-2026-0649.
-- `turbomcp` 4.0.0-beta.4, which requires the fixed `serde_json`.
-
-### Dependencies
-
-- `rusqlite` 0.44, `metrics` 0.25 with `metrics-exporter-prometheus` 0.19,
-  `metrics-util` 0.21 and `metrics-opentelemetry` 0.25033, `rustls`
-  0.23.49, and every semver-compatible update; the Python bindings' lock,
-  the Python CI requirement locks and the pinned GitHub Actions likewise.
 
 ### Fixed — found auditing the changes below
 

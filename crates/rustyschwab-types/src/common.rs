@@ -3,12 +3,12 @@
 //! This module contains shared enumerations and structures used throughout
 //! the Schwab API, including:
 //!
-//! - Asset types: [`AssetType`](crate::common::AssetType) on the Trader API
+//! - Asset types: [`AssetType`] on the Trader API
 //!   (positions, order legs, transactions) and
-//!   [`AssetMainType`](crate::common::AssetMainType) on Market Data
-//! - [`AccountsInstrument`](crate::common::AccountsInstrument), the
+//!   [`AssetMainType`] on Market Data
+//! - [`AccountsInstrument`], the
 //!   instrument shape positions and order legs share
-//! - [`schwab_timestamp`](crate::common::schwab_timestamp), the one
+//! - [`schwab_timestamp`], the one
 //!   timestamp spelling the Trader API's time-window query parameters accept
 //! - Response headers
 //! - Pagination info

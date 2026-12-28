@@ -8,7 +8,7 @@
 //!
 //! Response types keep fields this crate does not model in `extra` (Schwab
 //! adds them, for example `aggregatedBalance`), except
-//! [`StreamerInfo`](crate::accounts::StreamerInfo),
+//! [`StreamerInfo`],
 //! whose unmodelled fields could be credentials.
 
 use crate::common::AccountsInstrument;

@@ -532,7 +532,7 @@ impl StateDatabase {
     }
     /// Lightweight health probe for frequent readiness checks: runs a read
     /// probe (`SELECT 1` + schema version check) on every call and caches the
-    /// `BEGIN IMMEDIATE` write-lock probe for [`WRITE_HEALTHCHECK_TTL`].
+    /// `BEGIN IMMEDIATE` write-lock probe for `WRITE_HEALTHCHECK_TTL` (5 s).
     pub async fn healthcheck(&self) -> Result<()> {
         self.run(|c| {
             c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))

@@ -19,7 +19,7 @@
 //! ([`DataContent::fields`](crate::streaming::DataContent::fields));
 //! [`DataItem::decode`](crate::streaming::DataItem::decode) and the
 //! per-service `from_content` constructors turn them into
-//! [`StreamPayload`](crate::streaming::StreamPayload) values with named fields.
+//! [`StreamPayload`] values with named fields.
 
 mod payload;
 

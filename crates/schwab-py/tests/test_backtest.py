@@ -61,7 +61,7 @@ async def test_a_backtest_trades_and_accounts_exactly(tmp_path: Path) -> None:
     snapshot = await backtest(tmp_path / "run.sqlite3", CLOSES)
     ledger = snapshot["ledger"]
     assert snapshot["working_orders"] == []
-    assert Decimal(ledger["positions"]["ABC"]["quantity"]) == 0
+    assert "ABC" not in ledger["positions"]
     # Bought 5 at the 10.61 ask and sold 5 into the 10.29 bid: 1.60 lost on
     # the trades and 0.10 in fees (0.01 a share each way).
     assert Decimal(ledger["realized_pnl"]) == Decimal("-1.70")
