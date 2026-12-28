@@ -119,7 +119,7 @@ pub async fn grant(
         "{} may be granted at most {ceiling:?} (the policy's max_delegation)",
         principal.name
     );
-    let now = journal.database().clock().now().timestamp_millis();
+    let now = journal.database().clock().now().as_millisecond();
     anyhow::ensure!(
         until.is_none_or(|until| until > now),
         "`until` is in the past"
@@ -169,7 +169,7 @@ pub async fn apply(
     let mode = effective(
         principal,
         grant.as_ref(),
-        journal.database().clock().now().timestamp_millis(),
+        journal.database().clock().now().as_millisecond(),
     );
     principal.set_approval_mode(&mode);
     Ok(())
@@ -255,7 +255,7 @@ mod tests {
     #[tokio::test]
     async fn a_grant_is_in_force_until_exactly_its_end_by_the_journals_clock() {
         use rustyschwab::clock::{Clock, ManualClock};
-        let start = chrono::DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        let start = jiff::Timestamp::from_millisecond(1_800_000_000_000).unwrap();
         let clock = std::sync::Arc::new(ManualClock::new(start));
         let dir = tempfile::tempdir().unwrap();
         let journal = OrderJournal::with_clock(dir.path().join("desk.json"), clock.clone());
@@ -265,7 +265,7 @@ mod tests {
             "price_collar_bps": 500, "require_approval": true,
             "max_delegation": {"mode": "autonomous"}}))
         .unwrap();
-        let now = clock.now().timestamp_millis();
+        let now = clock.now().as_millisecond();
         assert!(
             grant(&journal, &desk, Mode::Autonomous, Some(now), "ops")
                 .await
@@ -280,7 +280,7 @@ mod tests {
             (until, Mode::Supervised),
             (until + 1, Mode::Supervised),
         ] {
-            clock.set(chrono::DateTime::from_timestamp_millis(at).unwrap());
+            clock.set(jiff::Timestamp::from_millisecond(at).unwrap());
             let mut applied = desk.clone();
             apply(&mut applied, &journal).await.unwrap();
             assert_eq!(applied.approval_mode(), mode, "at {at}");

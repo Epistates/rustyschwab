@@ -43,6 +43,28 @@ use crate::status::{self, SessionCalendar};
 use crate::stream_cache::{self, StreamCache, spawn_recovering_cache_feeder};
 
 mod hub;
+
+/// A calendar date (`YYYY-MM-DD`) parameter with `format: "date"` JSON Schema.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(transparent)]
+struct MarketDate(jiff::civil::Date);
+
+impl schemars::JsonSchema for MarketDate {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Date".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "format": "date"
+        })
+    }
+}
 pub use hub::{
     ALLOW_CANCEL_ENV, ALLOW_TRADING_ENV, RECOVERY_ACCOUNTS_ENV, RECOVERY_INTERVAL_ENV, StreamHub,
     Switches, parse_recovery_interval, recovery_accounts,
@@ -478,13 +500,13 @@ impl SchwabMcp {
     async fn get_markets(
         &self,
         markets: Vec<Market>,
-        date: Option<chrono::NaiveDate>,
+        date: Option<MarketDate>,
     ) -> McpResult<ToolResult> {
         contract::run("get_markets", async {
             let resp = self
                 .backend
                 .market_data("get_markets")?
-                .get_markets(&markets, date)
+                .get_markets(&markets, date.map(|d| d.0))
                 .await?;
             contract::rest(resp)
         })
@@ -498,16 +520,12 @@ impl SchwabMcp {
         idempotent = true,
         open_world = true
     )]
-    async fn get_market(
-        &self,
-        market: Market,
-        date: Option<chrono::NaiveDate>,
-    ) -> McpResult<ToolResult> {
+    async fn get_market(&self, market: Market, date: Option<MarketDate>) -> McpResult<ToolResult> {
         contract::run("get_market", async {
             let resp = self
                 .backend
                 .market_data("get_market")?
-                .get_market(market, date)
+                .get_market(market, date.map(|d| d.0))
                 .await?;
             contract::rest(resp)
         })

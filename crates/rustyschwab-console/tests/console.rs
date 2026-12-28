@@ -54,7 +54,7 @@ async fn venue(dir: &Path) -> Arc<PaperBroker> {
     let broker = PaperBroker::open(dir.join("state/paper.sqlite3"), config)
         .await
         .unwrap();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let events = [
         PaperEventKind::Session {
             session_id: "s1".into(),

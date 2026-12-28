@@ -291,7 +291,7 @@ impl JwtVerifier {
         validation.validate_nbf = true;
         validation.leeway = 15;
         let claims = decode::<Claims>(token, &key, &validation)?.claims;
-        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let now = jiff::Timestamp::now().as_second().max(0) as u64;
         anyhow::ensure!(
             !claims.sub.is_empty()
                 && claims.iat <= now + 15
@@ -378,7 +378,7 @@ mod tests {
     #[tokio::test]
     async fn identity_rejects_wrong_audience_issuer_expiry_lifetime_and_key() {
         let verifier = verifier();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let claims = serde_json::json!({"sub":"desk","iss":"https://issuer.example","aud":"https://mcp.example","iat":now,"exp":now+600});
         assert_eq!(
             verifier.verify(&token(&claims, "test")).await.unwrap().sub,
@@ -415,7 +415,7 @@ mod tests {
             required_scopes: vec!["trade".into()],
             ..config()
         });
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let claims = serde_json::json!({"sub":"desk","iss":"https://issuer.example",
             "aud":"https://mcp.example","iat":now,"exp":now+600,
             "azp":"desk-app","scope":"read trade"});

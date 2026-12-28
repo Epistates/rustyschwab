@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::Timestamp;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use rustyschwab::{
     CircuitState, Error, RequestBudgetUsage, SchwabClient,
@@ -75,7 +75,7 @@ impl Backend {
     /// "Now" for this venue: the client's clock live, the venue's clock in
     /// paper mode, so default windows (recent orders, the journal) cover a
     /// backtest's own past rather than today.
-    pub async fn now(&self) -> Result<chrono::DateTime<chrono::Utc>, ToolFailure> {
+    pub async fn now(&self) -> Result<Timestamp, ToolFailure> {
         match self {
             Self::Live(_) => Ok(self.clock().now()),
             Self::Paper(paper) => Ok(paper.broker.venue_time().await?),
@@ -493,8 +493,8 @@ impl Paper {
     async fn orders(&self, name: &str, params: &OrdersParams) -> Result<Vec<Order>, ToolFailure> {
         params.validate()?;
         const PAGE: u32 = 1000;
-        let from = params.from_entered_time.timestamp_millis();
-        let to = params.to_entered_time.timestamp_millis();
+        let from = params.from_entered_time.as_millisecond();
+        let to = params.to_entered_time.as_millisecond();
         let mut orders = Vec::new();
         let mut after = 0;
         loop {
@@ -636,9 +636,9 @@ fn paper_quote(quote: rustyschwab::paper::PaperQuote) -> Value {
 
 /// Schwab's order timestamps: `2025-01-15T14:31:22+0000`.
 fn schwab_time(ms: i64) -> Option<String> {
-    Utc.timestamp_millis_opt(ms)
-        .single()
-        .map(|t: DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%S%z").to_string())
+    Timestamp::from_millisecond(ms)
+        .ok()
+        .map(|t| t.strftime("%Y-%m-%dT%H:%M:%S+0000").to_string())
 }
 
 /// Cents, as Schwab reports money.

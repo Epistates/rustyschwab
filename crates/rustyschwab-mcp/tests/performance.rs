@@ -183,9 +183,9 @@ async fn performance_asks_no_further_back_than_schwabs_order_list() {
     .await;
     let window = &report["data"]["window"];
     assert_eq!(window["clampedToOrderHorizon"], true, "{report}");
-    let since = chrono::DateTime::parse_from_rfc3339(window["since"].as_str().unwrap()).unwrap();
-    let age = chrono::Utc::now() - since.with_timezone(&chrono::Utc);
-    assert_eq!(age.num_days(), 59);
+    let since: jiff::Timestamp = window["since"].as_str().unwrap().parse().unwrap();
+    let age = jiff::Timestamp::now().duration_since(since);
+    assert_eq!(age.as_hours(), 59 * 24);
 
     let ended = call(
         &server,
@@ -353,7 +353,7 @@ async fn performance_with_include_fees_reads_live_transaction_fees() {
 }
 
 /// Matches a transactions read whose `endDate` reaches `at`.
-struct EndsNoEarlierThan(chrono::DateTime<chrono::Utc>);
+struct EndsNoEarlierThan(jiff::Timestamp);
 
 impl wiremock::Match for EndsNoEarlierThan {
     fn matches(&self, request: &wiremock::Request) -> bool {
@@ -361,23 +361,23 @@ impl wiremock::Match for EndsNoEarlierThan {
             .url
             .query_pairs()
             .find(|(name, _)| name == "endDate")
-            .and_then(|(_, value)| chrono::DateTime::parse_from_rfc3339(&value).ok())
+            .and_then(|(_, value)| value.parse::<jiff::Timestamp>().ok())
             .is_some_and(|end| end >= self.0)
     }
 }
 
-fn schwab_time(at: chrono::DateTime<chrono::Utc>) -> String {
-    at.format("%Y-%m-%dT%H:%M:%S+0000").to_string()
+fn schwab_time(at: jiff::Timestamp) -> String {
+    at.strftime("%Y-%m-%dT%H:%M:%S+0000").to_string()
 }
 
 /// An order entered in the window but filled after `until` is charged its
 /// fee: the transaction read reaches the last fill.
 #[tokio::test]
 async fn include_fees_reads_transactions_through_the_last_fill() {
-    let now = chrono::Utc::now();
-    let entered = now - chrono::Duration::hours(30);
-    let until = now - chrono::Duration::hours(26);
-    let filled_at = now - chrono::Duration::hours(2);
+    let now = jiff::Timestamp::now();
+    let entered = now - jiff::SignedDuration::from_hours(30);
+    let until = now - jiff::SignedDuration::from_hours(26);
+    let filled_at = now - jiff::SignedDuration::from_hours(2);
     let rest = MockServer::start().await;
     let late = json!({
         "orderId": 1, "status": "FILLED", "enteredTime": schwab_time(entered),
@@ -424,8 +424,8 @@ async fn include_fees_reads_transactions_through_the_last_fill() {
         "get_performance",
         json!({
             "account_hash": "A",
-            "since": (now - chrono::Duration::days(3)).to_rfc3339(),
-            "until": until.to_rfc3339(),
+            "since": (now - jiff::SignedDuration::from_hours(3 * 24)).to_string(),
+            "until": until.to_string(),
             "include_fees": true
         }),
     )

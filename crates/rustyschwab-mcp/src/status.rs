@@ -7,7 +7,9 @@ use crate::contract::{FailureCode, ToolFailure};
 use crate::dead_man::DeadManStatus;
 use crate::policy::PrincipalPolicy;
 use crate::server::Switches;
-use chrono::{DateTime, Days, FixedOffset, NaiveDate, TimeDelta, Utc};
+use jiff::civil::Date;
+use jiff::tz::{Offset, TimeZone};
+use jiff::{SignedDuration, Timestamp, ToSpan};
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use rustyschwab::paper::PaperClockMode;
@@ -117,10 +119,10 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(3);
 const LOOKAHEAD_DAYS: u64 = 4;
 
 /// Re-read a calendar that names nothing ahead at this cadence.
-const RECHECK: TimeDelta = TimeDelta::minutes(15);
+const RECHECK: SignedDuration = SignedDuration::from_secs(15 * 60);
 
 /// Trust no calendar longer than this, whatever it says.
-const MAX_AGE: TimeDelta = TimeDelta::hours(6);
+const MAX_AGE: SignedDuration = SignedDuration::from_hours(6);
 
 /// The status as `get_server_status` reports it.
 #[derive(Debug, Serialize)]
@@ -184,11 +186,11 @@ pub struct ServerTime {
     pub epoch_ms: i64,
 }
 
-impl From<DateTime<Utc>> for ServerTime {
-    fn from(at: DateTime<Utc>) -> Self {
+impl From<Timestamp> for ServerTime {
+    fn from(at: Timestamp) -> Self {
         Self {
-            rfc3339: at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            epoch_ms: at.timestamp_millis(),
+            rfc3339: rustyschwab_types::common::schwab_timestamp(at),
+            epoch_ms: at.as_millisecond(),
         }
     }
 }
@@ -251,8 +253,9 @@ impl Approval {
             mode,
             delegated_by: grant.map(|g| g.operator.clone()),
             until: grant.and_then(|g| g.until).and_then(|ms| {
-                chrono::DateTime::from_timestamp_millis(ms)
-                    .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                Timestamp::from_millisecond(ms)
+                    .ok()
+                    .map(|at| at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
             }),
         }
     }
@@ -379,7 +382,7 @@ pub struct EquitySession {
     /// today's are past; null when none is known.
     pub next_transition: Option<SessionTransition>,
     /// When the calendar was read from Schwab.
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
 }
 
 /// Collect every section. Probes that fail become `warnings` and leave
@@ -507,7 +510,7 @@ struct CalendarEntry {
     /// The first boundary on a later day, found by looking ahead when
     /// today's were already past at fetch time.
     next_open: Option<SessionTransition>,
-    fetched_at: DateTime<Utc>,
+    fetched_at: Timestamp,
 }
 
 impl SessionCalendar {
@@ -516,7 +519,7 @@ impl SessionCalendar {
     pub async fn session(
         &self,
         client: &SchwabClient,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<EquitySession, ToolFailure> {
         if let Some(entry) = self.0.entry.lock().clone().filter(|e| e.answers(now)) {
             return Ok(entry.session(now));
@@ -532,17 +535,14 @@ impl SessionCalendar {
 }
 
 impl CalendarEntry {
-    async fn fetch(client: &SchwabClient, now: DateTime<Utc>) -> Result<Self, ToolFailure> {
+    async fn fetch(client: &SchwabClient, now: Timestamp) -> Result<Self, ToolFailure> {
         let today = equity_hours(client, None).await?;
         let mut next_open = None;
         if today.phase_at(now).1.is_none()
-            && let Some(date) = today
-                .date
-                .as_deref()
-                .and_then(|d| d.parse::<NaiveDate>().ok())
+            && let Some(date) = today.date.as_deref().and_then(|d| d.parse::<Date>().ok())
         {
             for ahead in 1..=LOOKAHEAD_DAYS {
-                let Some(day) = date.checked_add_days(Days::new(ahead)) else {
+                let Ok(day) = date.checked_add((ahead as i64).days()) else {
                     break;
                 };
                 if let (_, Some(next)) = equity_hours(client, Some(day)).await?.phase_at(now) {
@@ -558,15 +558,19 @@ impl CalendarEntry {
         })
     }
 
-    fn answers(&self, now: DateTime<Utc>) -> bool {
-        let age = now - self.fetched_at;
+    fn answers(&self, now: Timestamp) -> bool {
+        let age = now.duration_since(self.fetched_at);
         if age > MAX_AGE {
             return false;
         }
         // Schwab's local date, by the calendar's own offset, must still be
         // the one fetched.
         if let (Some(date), Some(offset)) = (self.today.date.as_deref(), self.offset())
-            && now.with_timezone(&offset).format("%Y-%m-%d").to_string() != date
+            && now
+                .to_zoned_datetime(TimeZone::fixed(offset))
+                .date()
+                .to_string()
+                != date
         {
             return false;
         }
@@ -580,28 +584,22 @@ impl CalendarEntry {
     }
 
     /// The offset the calendar's own timestamps carry.
-    fn offset(&self) -> Option<FixedOffset> {
-        self.today
-            .session_hours
-            .as_ref()
-            .and_then(|hours| {
-                [
-                    hours.pre_market.as_deref(),
-                    hours.regular_market.as_deref(),
-                    hours.post_market.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|window| window.start.as_deref())
-                .filter_map(|start| DateTime::parse_from_rfc3339(start).ok())
-                .map(|start| *start.offset())
-                .next()
-            })
-            .or_else(|| self.next_open.as_ref().map(|next| *next.at.offset()))
+    fn offset(&self) -> Option<Offset> {
+        self.today.session_hours.as_ref().and_then(|hours| {
+            [
+                hours.pre_market.as_deref(),
+                hours.regular_market.as_deref(),
+                hours.post_market.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|window| window.start.as_deref())
+            .find_map(parse_rfc3339_offset)
+        })
     }
 
-    fn session(&self, now: DateTime<Utc>) -> EquitySession {
+    fn session(&self, now: Timestamp) -> EquitySession {
         let (phase, next) = self.today.phase_at(now);
         EquitySession {
             phase,
@@ -613,9 +611,31 @@ impl CalendarEntry {
     }
 }
 
+fn parse_rfc3339_offset(text: &str) -> Option<Offset> {
+    if text.ends_with(['Z', 'z']) {
+        return Some(Offset::UTC);
+    }
+    let (time_part, offset_part) = text.rsplit_once(['+', '-'])?;
+    if !time_part.contains(['T', 't', ' ']) {
+        return None;
+    }
+    let sign = if text.as_bytes()[time_part.len()] == b'-' {
+        -1
+    } else {
+        1
+    };
+    let (hh, mm) = offset_part.split_once(':')?;
+    let hours: i32 = hh.parse().ok()?;
+    let minutes: i32 = mm.parse().ok()?;
+    if hours >= 24 || minutes >= 60 {
+        return None;
+    }
+    Offset::from_seconds(sign * (hours * 3600 + minutes * 60)).ok()
+}
+
 async fn equity_hours(
     client: &SchwabClient,
-    date: Option<NaiveDate>,
+    date: Option<Date>,
 ) -> Result<MarketHours, ToolFailure> {
     let response = tokio::time::timeout(PROBE_DEADLINE, client.get_market(Market::Equity, date))
         .await
@@ -673,10 +693,8 @@ mod tests {
     fn hours(value: Value) -> MarketHours {
         serde_json::from_value(value).unwrap()
     }
-    fn at(text: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(text)
-            .unwrap()
-            .with_timezone(&Utc)
+    fn at(text: &str) -> Timestamp {
+        text.parse::<Timestamp>().unwrap()
     }
     fn trading_day(date: &str) -> MarketHours {
         hours(json!({
@@ -714,7 +732,7 @@ mod tests {
         );
         let next_open = SessionTransition {
             phase: SessionPhase::PreMarket,
-            at: DateTime::parse_from_rfc3339("2025-01-16T07:00:00-05:00").unwrap(),
+            at: "2025-01-16T07:00:00-05:00".parse().unwrap(),
         };
         let looked_ahead = CalendarEntry {
             next_open: Some(next_open.clone()),

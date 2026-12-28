@@ -222,7 +222,7 @@ impl StreamCache {
     fn put(&self, service: String, key: String, value: Value, broker: i64) {
         let updated = {
             let mut cache = self.inner.write();
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = jiff::Timestamp::now().as_millisecond();
             // Match `apply_baseline`: do not trust outlier future broker
             // timestamps, which would corrupt `least_lag` and pin
             // `existing_broker` against valid future updates.
@@ -354,7 +354,7 @@ impl StreamCache {
     }
     pub fn snapshot(&self, service: &str, keys: Option<&[String]>) -> HashMap<String, Value> {
         let cache = self.inner.read();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache
             .snapshots
             .iter()
@@ -476,7 +476,7 @@ impl StreamCache {
                 return None;
             }
             matched.sort_by_key(|(_, entry)| entry.updated_seq);
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = jiff::Timestamp::now().as_millisecond();
             let mut used = METADATA_OVERHEAD_BYTES;
             let mut truncated = false;
             let mut last_seq = cache.seq;
@@ -603,7 +603,7 @@ impl StreamCache {
         }
         // An old quote time is a quiet key, not a bad baseline: the entry's
         // age and lag report it. A time ahead of this host is not trusted.
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let broker = prices.get("quoteTime").and_then(Value::as_i64).unwrap_or(0);
         if broker <= 0 || broker > now + FRESH_WINDOW_MS {
             return false;
@@ -926,7 +926,7 @@ mod tests {
             lost_messages: 0,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         for i in 0..MAX_SNAPSHOTS {
             cache.put("LEVELONE_EQUITIES".into(), format!("K{i}"), json!({}), now);
         }
@@ -948,7 +948,7 @@ mod tests {
             lost_messages: 0,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_EQUITIES".into(),
             "AAPL".into(),
@@ -979,7 +979,7 @@ mod tests {
             lost_messages: 0,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_EQUITIES".into(),
             "AAPL".into(),
@@ -1012,7 +1012,7 @@ mod tests {
             lost_messages: 0,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_EQUITIES".into(),
             "AAPL".into(),
@@ -1063,7 +1063,7 @@ mod tests {
             lost_messages: 0,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_EQUITIES".into(),
             "AAPL".into(),
@@ -1091,7 +1091,7 @@ mod tests {
             lost_messages: 1,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_EQUITIES".into(),
             "AAPL".into(),
@@ -1196,7 +1196,7 @@ mod tests {
         };
         cache.update_status(ready(1));
         cache.observe_live(&ready(2));
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_EQUITIES".into(),
             "AAPL".into(),
@@ -1222,7 +1222,7 @@ mod tests {
             generation: 1,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_FUTURES".into(),
             "/ES".into(),
@@ -1295,7 +1295,7 @@ mod tests {
             generation: 1,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_EQUITIES".into(),
             "AAPL".into(),
@@ -1375,7 +1375,7 @@ mod tests {
             generation: 1,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         for key in ["AAPL", "MSFT", "NVDA"] {
             cache.put(
                 "LEVELONE_EQUITIES".into(),
@@ -1454,7 +1454,7 @@ mod tests {
         let writer = cache.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(15)).await;
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = jiff::Timestamp::now().as_millisecond();
             writer.put(
                 "LEVELONE_EQUITIES".into(),
                 "AAPL".into(),
@@ -1516,7 +1516,7 @@ mod tests {
             generation: 1,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         cache.put(
             "LEVELONE_EQUITIES".into(),
             "AAPL".into(),
@@ -1545,7 +1545,7 @@ mod tests {
             generation: 1,
             ..Default::default()
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         for i in 0..MAX_SNAPSHOTS {
             let key = format!("K{i}");
             cache.put("LEVELONE_EQUITIES".into(), key.clone(), json!({}), now);

@@ -113,7 +113,7 @@ fn describe_order(out: &mut String, order: &OrderRequest, depth: usize) {
         ("cancel", order.cancel_time),
     ] {
         if let Some(time) = time {
-            let _ = write!(out, " {name} {}", time.to_rfc3339());
+            let _ = write!(out, " {name} {time}");
         }
     }
     if let Some(method) = &order.tax_lot_method {

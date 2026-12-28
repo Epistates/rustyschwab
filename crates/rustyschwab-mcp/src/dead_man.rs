@@ -707,12 +707,12 @@ impl Reaper {
         &self,
         unread: &mut Vec<ToolFailure>,
     ) -> Result<Vec<(String, String)>, ToolFailure> {
-        let lookback = chrono::Duration::days(ORDER_LOOKBACK_DAYS);
+        let lookback = jiff::SignedDuration::from_hours(ORDER_LOOKBACK_DAYS * 24);
         let records = self
             .audit
             .records_since(
                 &self.principal.name,
-                (self.audit.database().clock().now() - lookback).timestamp_millis(),
+                (self.audit.database().clock().now() - lookback).as_millisecond(),
             )
             .await?;
         let accounts = placed(&records, &self.principal);
@@ -795,7 +795,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
             .mount(&venue)
             .await;
-        let placed_at = chrono::DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        let placed_at = jiff::Timestamp::from_millisecond(1_800_000_000_000).unwrap();
         let clock = Arc::new(ManualClock::new(placed_at));
         let dir = tempfile::tempdir().unwrap();
         let tokens = dir.path().join("tokens.json");
@@ -807,7 +807,7 @@ mod tests {
                 "Bearer".into(),
                 1800,
                 "".into(),
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
             ))
             .unwrap();
         let mut client = rustyschwab::ClientConfig::default();
@@ -854,10 +854,13 @@ mod tests {
             audit,
             backend: Backend::Live(Arc::new(client)),
         };
-        let lookback = chrono::Duration::days(ORDER_LOOKBACK_DAYS);
+        let lookback = jiff::SignedDuration::from_hours(ORDER_LOOKBACK_DAYS * 24);
         for (at, reads) in [
             (placed_at + lookback, 1),
-            (placed_at + lookback + chrono::Duration::milliseconds(1), 1),
+            (
+                placed_at + lookback + jiff::SignedDuration::from_millis(1),
+                1,
+            ),
         ] {
             clock.set(at);
             let mut unread = Vec::new();

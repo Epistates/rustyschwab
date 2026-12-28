@@ -6,8 +6,8 @@
 //! kind, so this tool reads and writes tokens exactly as the SDK does.
 
 use anyhow::Result;
-use chrono::{Duration, Utc};
 use clap::{Parser, Subcommand};
+use jiff::{SignedDuration, Timestamp};
 use rustyschwab::auth::{AuthManager, TokenNotification, open_token_store};
 use rustyschwab::client::SchwabClient;
 use rustyschwab::config::SchwabConfig;
@@ -173,8 +173,8 @@ async fn main() -> Result<()> {
             println!("\n{rule}");
             match open_token_store(&config.oauth).load() {
                 Ok(tokens) => {
-                    let now = Utc::now();
-                    let access_left = tokens.expires_at - now;
+                    let now = Timestamp::now();
+                    let access_left = tokens.expires_at.duration_since(now);
                     println!(
                         "Access token: {} (expires {}, {} minutes)",
                         if tokens.is_valid() {
@@ -183,9 +183,10 @@ async fn main() -> Result<()> {
                             "EXPIRED"
                         },
                         tokens.expires_at,
-                        access_left.num_minutes()
+                        access_left.as_secs() / 60
                     );
-                    let refresh_left = tokens.refresh_expiry() - now;
+                    let refresh_left = tokens.refresh_expiry().duration_since(now);
+                    let refresh_hours = refresh_left.as_secs() / 3600;
                     println!(
                         "Refresh token: {} (expires {}, {} days {} hours)",
                         if tokens.refresh_token_expired() {
@@ -194,8 +195,8 @@ async fn main() -> Result<()> {
                             "VALID"
                         },
                         tokens.refresh_expiry(),
-                        refresh_left.num_days(),
-                        refresh_left.num_hours() % 24
+                        refresh_hours / 24,
+                        refresh_hours % 24
                     );
                 }
                 Err(e) => {
@@ -247,10 +248,10 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
             };
-            let now = Utc::now();
-            tokens.expires_at = now - Duration::minutes(1);
+            let now = Timestamp::now();
+            tokens.expires_at = now - SignedDuration::from_secs(60);
             if refresh_token {
-                tokens.refresh_token_expires_at = Some(now - Duration::minutes(1));
+                tokens.refresh_token_expires_at = Some(now - SignedDuration::from_secs(60));
             }
             store.save(&tokens)?;
 

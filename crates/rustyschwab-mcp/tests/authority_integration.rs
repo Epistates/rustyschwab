@@ -34,7 +34,7 @@ impl IdentityVerifier for TestIdentity {
         };
         Ok(ServiceIdentity {
             subject: subject.into(),
-            expires_at: chrono::Utc::now().timestamp() as u64 + 120,
+            expires_at: jiff::Timestamp::now().as_second() as u64 + 120,
         })
     }
 }
@@ -87,8 +87,8 @@ async fn setup() -> Setup {
 async fn setup_with_baseline_age(age_ms: i64) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let broker = MockServer::start().await;
-    let clock = Arc::new(ManualClock::new(chrono::Utc::now()));
-    let baseline_at = clock.now().timestamp_millis() - age_ms;
+    let clock = Arc::new(ManualClock::new(jiff::Timestamp::now()));
+    let baseline_at = clock.now().as_millisecond() - age_ms;
     let mut config = SchwabConfig::default();
     config.client.clock = clock.clone();
     config.oauth.app_key = "k".repeat(32);
@@ -108,7 +108,7 @@ async fn setup_with_baseline_age(age_ms: i64) -> Setup {
             "Bearer".into(),
             1800,
             "".into(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         ))
         .unwrap();
     let client = SchwabClient::new(config).unwrap();
@@ -196,7 +196,7 @@ async fn approve(s: &Setup, order: &Value) {
         "place_order",
         &json!({"account_hash":"A","order":order}),
     );
-    let expires_at = s.client.client_config().clock.now().timestamp() + 60;
+    let expires_at = s.client.client_config().clock.now().as_second() + 60;
     assert_eq!(
         post(
             s,
@@ -373,7 +373,7 @@ async fn verified_approval_gateway_fencing_replay_and_operator_revocation() {
         first,
         "gateway approval normalization changed input"
     );
-    assert_eq!(post(&s,"/v1/operator",'t',json!({"action":"approve","principal":"desk","digest":"a".repeat(64),"expires_at":chrono::Utc::now().timestamp()+60})).await.status(),403);
+    assert_eq!(post(&s,"/v1/operator",'t',json!({"action":"approve","principal":"desk","digest":"a".repeat(64),"expires_at":jiff::Timestamp::now().as_second()+60})).await.status(),403);
     assert_eq!(
         post(
             &s,
@@ -555,7 +555,7 @@ async fn pending_intents_cover_exactly_the_hours_asked_by_the_clients_clock() {
         (100_000, THIRTY_DAYS_MS + 1, false),
     ] {
         s.clock
-            .set(asked_at + chrono::Duration::milliseconds(after_ms));
+            .set(asked_at + jiff::SignedDuration::from_millis(after_ms));
         let pending: Value = post(
             &s,
             "/v1/operator",
@@ -658,7 +658,7 @@ async fn paper_gateway_uses_verified_approvals_and_isolates_market_ingestion() {
     let digest = rustyschwab_mcp::policy::intent_digest("place_order", &args);
     let gateway = json!({"request_id":uuid::Uuid::new_v4().to_string(),"account_hash":"paper-demo","lease":lease,"action":{"kind":"place","order":request}});
     assert_eq!(call(&app, "/v1/orders", "t", gateway.clone()).await.0, 403);
-    assert_eq!(call(&app,"/v1/operator","o",json!({"action":"approve","principal":"desk","digest":digest,"expires_at":chrono::Utc::now().timestamp()+60})).await.0,200);
+    assert_eq!(call(&app,"/v1/operator","o",json!({"action":"approve","principal":"desk","digest":digest,"expires_at":jiff::Timestamp::now().as_second()+60})).await.0,200);
     let (status, accepted) = call(&app, "/v1/orders", "t", gateway.clone()).await;
     assert_eq!(status, 200, "{accepted}");
     assert_eq!(accepted["status"], "accepted");
@@ -832,7 +832,7 @@ async fn admit_bounds_auth_checks_and_verifies_once_per_request() {
             };
             Ok(ServiceIdentity {
                 subject: subject.into(),
-                expires_at: chrono::Utc::now().timestamp() as u64 + 120,
+                expires_at: jiff::Timestamp::now().as_second() as u64 + 120,
             })
         }
     }

@@ -114,7 +114,7 @@ async fn venue(dir: &Path) -> (Arc<PaperBroker>, i64) {
 }
 
 async fn venue_with(dir: &Path, config: PaperConfig) -> (Arc<PaperBroker>, i64) {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let broker = PaperBroker::open(dir.join("state/paper.sqlite3"), config)
         .await
         .unwrap();
@@ -1101,7 +1101,7 @@ async fn a_submission_can_hold_for_an_approval_that_lands_out_of_band() {
                 "paper-desk",
                 &landing,
                 "operator",
-                chrono::Utc::now().timestamp() + 60,
+                jiff::Timestamp::now().as_second() + 60,
             )
             .await
             .unwrap();
@@ -1190,7 +1190,7 @@ async fn approve(server: &AuthorizedServer, digest: &str) {
             "paper-desk",
             digest,
             "operator",
-            chrono::Utc::now().timestamp() + 60,
+            jiff::Timestamp::now().as_second() + 60,
         )
         .await
         .unwrap();
@@ -1304,7 +1304,7 @@ async fn a_held_submission_ends_with_its_http_session() {
         let mut desk = policy();
         desk.require_approval = true;
         desk.token_sha256 = rustyschwab_mcp::policy::digest(token.as_bytes());
-        desk.token_expires_at = Some(chrono::Utc::now().timestamp() + 3600);
+        desk.token_expires_at = Some(jiff::Timestamp::now().as_second() + 3600);
         let server = AuthorizedServer::new(backend(broker.clone(), None), TRADING, desk);
         let intent = json!({"account_hash": ACCOUNT, "order": order("BUY", "1", "11")});
         let digest = rustyschwab_mcp::policy::intent_digest("place_order", &intent);
@@ -1556,7 +1556,7 @@ async fn a_slow_http_call_answers_as_an_event_stream() {
     let mut desk = policy();
     desk.require_approval = true;
     desk.token_sha256 = rustyschwab_mcp::policy::digest(token.as_bytes());
-    desk.token_expires_at = Some(chrono::Utc::now().timestamp() + 3600);
+    desk.token_expires_at = Some(jiff::Timestamp::now().as_second() + 3600);
     let server = AuthorizedServer::new(backend(broker, None), TRADING, desk);
     let app = rustyschwab_mcp::network::router(vec![server]);
 
@@ -1624,7 +1624,7 @@ async fn a_websocket_connection_runs_32_calls_at_a_time() {
     let mut desk = policy();
     desk.require_approval = true;
     desk.token_sha256 = rustyschwab_mcp::policy::digest(token.as_bytes());
-    desk.token_expires_at = Some(chrono::Utc::now().timestamp() + 3600);
+    desk.token_expires_at = Some(jiff::Timestamp::now().as_second() + 3600);
     let server = AuthorizedServer::new(backend(broker, None), TRADING, desk);
     let network = rustyschwab_mcp::network::network(vec![server.clone()]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2036,7 +2036,7 @@ async fn delegation_decides_approval_within_the_policys_ceiling() {
     assert_eq!(checked["requiresApproval"], false, "{checked}");
 
     // Autonomous, until a minute from now; then lapsed, back to supervised.
-    let soon = chrono::Utc::now().timestamp_millis() + 60_000;
+    let soon = jiff::Timestamp::now().as_millisecond() + 60_000;
     delegation::grant(
         &desk.audit,
         &desk.principal,
@@ -2052,7 +2052,7 @@ async fn delegation_decides_approval_within_the_policys_ceiling() {
     assert_eq!(status["principal"]["approval"]["delegatedBy"], "ops");
     assert!(status["principal"]["approval"]["until"].is_string());
     let mut lapsed = delegation::stored(&desk.audit).await.unwrap().unwrap();
-    lapsed.until = Some(chrono::Utc::now().timestamp_millis() - 1);
+    lapsed.until = Some(jiff::Timestamp::now().as_millisecond() - 1);
     desk.audit
         .set_setting(
             delegation::SETTING,
@@ -2108,14 +2108,14 @@ async fn sell_stop_limit_penny_order_is_rejected_by_collar_in_check_and_place() 
     broker
         .apply(PaperEvent {
             sequence: 3,
-            at_ms: chrono::Utc::now().timestamp_millis(),
+            at_ms: jiff::Timestamp::now().as_millisecond(),
             kind: PaperEventKind::Quote {
                 symbol: "AAPL".into(),
                 bid: d("200"),
                 ask: d("200.5"),
                 bid_size: d("100"),
                 ask_size: d("100"),
-                source_at_ms: chrono::Utc::now().timestamp_millis(),
+                source_at_ms: jiff::Timestamp::now().as_millisecond(),
             },
         })
         .await

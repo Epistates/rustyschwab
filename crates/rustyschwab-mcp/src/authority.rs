@@ -73,7 +73,7 @@ struct VerifiedAuth {
 
 impl VerifiedAuth {
     fn require(&self, role: Role) -> Result<(&ServiceIdentity, &[Grant]), StatusCode> {
-        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let now = jiff::Timestamp::now().as_second().max(0) as u64;
         if self.identity.expires_at <= now {
             return Err(StatusCode::UNAUTHORIZED);
         }
@@ -219,7 +219,7 @@ impl Authority {
             .verify(token)
             .await
             .map_err(|_| StatusCode::UNAUTHORIZED)?;
-        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let now = jiff::Timestamp::now().as_second().max(0) as u64;
         if identity.expires_at <= now {
             return Err(StatusCode::UNAUTHORIZED);
         }
@@ -494,7 +494,7 @@ fn allowance(identity: &ServiceIdentity) -> Duration {
     Duration::from_secs(
         identity
             .expires_at
-            .saturating_sub(chrono::Utc::now().timestamp().max(0) as u64)
+            .saturating_sub(jiff::Timestamp::now().as_second().max(0) as u64)
             .min(30),
     )
 }
@@ -644,7 +644,7 @@ async fn operator(
                     }
                     OperatorRequest::Pending { principal, hours } => {
                         let journal = journal(&principal)?;
-                        let since = journal.database().clock().now().timestamp_millis()
+                        let since = journal.database().clock().now().as_millisecond()
                             - hours.clamp(1, 24 * 30) * 3_600_000;
                         let intents: Vec<_> = journal
                             .intents(None, since, 500)

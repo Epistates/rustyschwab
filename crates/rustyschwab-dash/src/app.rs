@@ -2,14 +2,23 @@
 //! own: an action that changes anything goes through a confirmation and
 //! comes out as a console [`Command`] for the caller to run.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use chrono::{DateTime, Datelike, Duration, NaiveTime, TimeZone, Utc, Weekday};
-use chrono_tz::America::New_York;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use jiff::civil::{Weekday, time};
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustyschwab_console::Mode;
 use rustyschwab_console::{Command, Snapshot};
+
+/// The `America/New_York` time zone from the bundled IANA tzdb.
+pub(crate) fn new_york() -> &'static TimeZone {
+    static TZ: LazyLock<TimeZone> = LazyLock::new(|| {
+        TimeZone::get("America/New_York").expect("bundled IANA tzdb contains America/New_York")
+    });
+    &TZ
+}
 
 /// The panes the selection keys move in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,31 +68,29 @@ impl Until {
             Until::MarketClose => "today's close (16:00 ET)",
         }
     }
-    pub fn at(self, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>, String> {
+    pub fn at(self, now: Timestamp) -> Result<Option<Timestamp>, String> {
         match self {
             Until::Cancelled => Ok(None),
-            Until::OneHour => Ok(Some(now + Duration::hours(1))),
-            Until::FourHours => Ok(Some(now + Duration::hours(4))),
+            Until::OneHour => Ok(Some(now + SignedDuration::from_hours(1))),
+            Until::FourHours => Ok(Some(now + SignedDuration::from_hours(4))),
             Until::MarketClose => {
-                let local = now.with_timezone(&New_York);
-                let close = NaiveTime::from_hms_opt(16, 0, 0)
-                    .ok_or_else(|| "Could not construct 16:00 ET close time".to_owned())?;
-                let mut day = local.date_naive();
+                let local = now.to_zoned_datetime(new_york().clone());
+                let close = time(16, 0, 0, 0);
+                let mut day = local.date();
                 if local.time() >= close {
                     day = day
-                        .succ_opt()
-                        .ok_or_else(|| "Date overflow computing market close".to_owned())?;
+                        .tomorrow()
+                        .map_err(|_| "Date overflow computing market close".to_owned())?;
                 }
-                while matches!(day.weekday(), Weekday::Sat | Weekday::Sun) {
+                while matches!(day.weekday(), Weekday::Saturday | Weekday::Sunday) {
                     day = day
-                        .succ_opt()
-                        .ok_or_else(|| "Date overflow skipping weekend".to_owned())?;
+                        .tomorrow()
+                        .map_err(|_| "Date overflow skipping weekend".to_owned())?;
                 }
-                New_York
-                    .from_local_datetime(&day.and_time(close))
-                    .single()
-                    .map(|at| Some(at.with_timezone(&Utc)))
-                    .ok_or_else(|| "Could not resolve unique 16:00 ET market close time".to_owned())
+                day.at(16, 0, 0, 0)
+                    .to_zoned_datetime(new_york().clone())
+                    .map(|at| Some(at.timestamp()))
+                    .map_err(|_| "Could not resolve unique 16:00 ET market close time".to_owned())
             }
         }
     }
@@ -171,7 +178,7 @@ pub enum Modal {
 /// The last command's result, for the status line.
 #[derive(Debug, Clone)]
 pub struct Status {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub ok: bool,
     pub text: String,
 }
@@ -301,12 +308,12 @@ impl App {
         self.busy = false;
         self.status = Some(match outcome {
             Ok(text) => Status {
-                at: Utc::now(),
+                at: Timestamp::now(),
                 ok: true,
                 text,
             },
             Err(text) => Status {
-                at: Utc::now(),
+                at: Timestamp::now(),
                 ok: false,
                 text,
             },
@@ -315,7 +322,7 @@ impl App {
 
     fn fail(&mut self, text: impl Into<String>) {
         self.status = Some(Status {
-            at: Utc::now(),
+            at: Timestamp::now(),
             ok: false,
             text: text.into(),
         });
@@ -559,7 +566,7 @@ impl App {
                 match key.code {
                     KeyCode::Esc => return None,
                     KeyCode::Enter => match form.mode().and_then(|mode| {
-                        let until = form.until.at(Utc::now())?;
+                        let until = form.until.at(Timestamp::now())?;
                         Ok((mode, until))
                     }) {
                         Ok((mode, until)) => {
@@ -680,7 +687,7 @@ mod tests {
             tool: "place_order".into(),
             description: "BUY 1 ABC".into(),
             rationale: Some("why".into()),
-            first_seen: Utc::now(),
+            first_seen: Timestamp::now(),
             seen: 1,
         });
         Arc::new(snapshot)
@@ -764,60 +771,64 @@ mod tests {
                 above: Decimal::from(2500)
             }
         );
-        assert!(until.is_some_and(|u| u > Utc::now()));
+        assert!(until.is_some_and(|u| u > Timestamp::now()));
     }
 
     #[test]
     fn market_close_is_the_next_four_pm_in_new_york() {
-        let morning = New_York
-            .with_ymd_and_hms(2026, 10, 20, 10, 0, 0)
+        let ny = new_york().clone();
+        let morning = jiff::civil::date(2026, 10, 20)
+            .at(10, 0, 0, 0)
+            .to_zoned_datetime(ny.clone())
             .unwrap()
-            .with_timezone(&Utc);
+            .timestamp();
         let close = Until::MarketClose
             .at(morning)
             .unwrap()
             .unwrap()
-            .with_timezone(&New_York);
+            .to_zoned_datetime(ny.clone());
         assert_eq!(
-            close.format("%Y-%m-%d %H:%M").to_string(),
+            close.strftime("%Y-%m-%d %H:%M").to_string(),
             "2026-10-20 16:00"
         );
-        let evening = morning + Duration::hours(8);
+        let evening = morning + SignedDuration::from_hours(8);
         let close = Until::MarketClose
             .at(evening)
             .unwrap()
             .unwrap()
-            .with_timezone(&New_York);
+            .to_zoned_datetime(ny.clone());
         assert_eq!(
-            close.format("%Y-%m-%d %H:%M").to_string(),
+            close.strftime("%Y-%m-%d %H:%M").to_string(),
             "2026-10-21 16:00"
         );
         // Friday after close skips Saturday and Sunday to Monday 16:00 ET.
-        let friday_evening = New_York
-            .with_ymd_and_hms(2026, 10, 23, 17, 0, 0)
+        let friday_evening = jiff::civil::date(2026, 10, 23)
+            .at(17, 0, 0, 0)
+            .to_zoned_datetime(ny.clone())
             .unwrap()
-            .with_timezone(&Utc);
+            .timestamp();
         let close = Until::MarketClose
             .at(friday_evening)
             .unwrap()
             .unwrap()
-            .with_timezone(&New_York);
+            .to_zoned_datetime(ny.clone());
         assert_eq!(
-            close.format("%Y-%m-%d %H:%M").to_string(),
+            close.strftime("%Y-%m-%d %H:%M").to_string(),
             "2026-10-26 16:00"
         );
         // Saturday morning also advances to Monday 16:00 ET.
-        let saturday = New_York
-            .with_ymd_and_hms(2026, 10, 24, 9, 0, 0)
+        let saturday = jiff::civil::date(2026, 10, 24)
+            .at(9, 0, 0, 0)
+            .to_zoned_datetime(ny.clone())
             .unwrap()
-            .with_timezone(&Utc);
+            .timestamp();
         let close = Until::MarketClose
             .at(saturday)
             .unwrap()
             .unwrap()
-            .with_timezone(&New_York);
+            .to_zoned_datetime(ny);
         assert_eq!(
-            close.format("%Y-%m-%d %H:%M").to_string(),
+            close.strftime("%Y-%m-%d %H:%M").to_string(),
             "2026-10-26 16:00"
         );
     }
@@ -831,7 +842,7 @@ mod tests {
             tool: "place_order".into(),
             description: "BUY 1 AAA".into(),
             rationale: None,
-            first_seen: Utc::now(),
+            first_seen: Timestamp::now(),
             seen: 1,
         });
         first.approvals.push(ApprovalView {
@@ -840,7 +851,7 @@ mod tests {
             tool: "place_order".into(),
             description: "BUY 1 BBB".into(),
             rationale: None,
-            first_seen: Utc::now(),
+            first_seen: Timestamp::now(),
             seen: 1,
         });
         let mut app = App::new(Arc::new(first));
@@ -858,7 +869,7 @@ mod tests {
                 tool: "place_order".into(),
                 description: "BUY 1 CCC".into(),
                 rationale: None,
-                first_seen: Utc::now(),
+                first_seen: Timestamp::now(),
                 seen: 1,
             },
         );

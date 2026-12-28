@@ -41,7 +41,7 @@ pub fn tagged(mut order: OrderRequest) -> (OrderRequest, String) {
 /// Milliseconds since the epoch, early by a second so a clock step between
 /// this call and the journal's own timestamp cannot hide the record.
 pub fn journal_window_start() -> i64 {
-    chrono::Utc::now().timestamp_millis() - 1_000
+    jiff::Timestamp::now().as_millisecond() - 1_000
 }
 
 /// Bound the diagnostic journal lookup so a stalled store cannot hold up an

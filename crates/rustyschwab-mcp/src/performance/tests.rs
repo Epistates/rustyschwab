@@ -226,11 +226,7 @@ fn unvalued_assets_unknown_instructions_and_other_symbols_are_set_aside() {
 
 #[test]
 fn the_window_defaults_to_thirty_days_and_stays_inside_schwabs_horizon() {
-    let at = |text: &str| {
-        DateTime::parse_from_rfc3339(text)
-            .unwrap()
-            .with_timezone(&Utc)
-    };
+    let at = |text: &str| text.parse::<Timestamp>().unwrap();
     let now = at("2026-03-01T12:00:00Z");
     let request = |extra: Value| {
         let mut args = json!({"account_hash": "A"});
@@ -247,7 +243,10 @@ fn the_window_defaults_to_thirty_days_and_stays_inside_schwabs_horizon() {
 
     let long = request(json!({"since": "2025-06-01"}));
     let clamped = Window::resolve(&long, now, true).unwrap();
-    assert_eq!(clamped.since, now - Duration::days(ORDER_LOOKBACK_DAYS));
+    assert_eq!(
+        clamped.since,
+        now - SignedDuration::from_hours(ORDER_LOOKBACK_DAYS * 24)
+    );
     assert!(clamped.clamped);
     // The paper venue has no such horizon.
     let paper = Window::resolve(&long, now, false).unwrap();
@@ -257,7 +256,10 @@ fn the_window_defaults_to_thirty_days_and_stays_inside_schwabs_horizon() {
     let ending = request(json!({"until": "2026-02-10"}));
     let w = Window::resolve(&ending, now, true).unwrap();
     assert_eq!(w.until, at("2026-02-10T23:59:59.999Z"));
-    assert_eq!(w.since, w.until - Duration::days(DEFAULT_WINDOW_DAYS));
+    assert_eq!(
+        w.since,
+        w.until - SignedDuration::from_hours(DEFAULT_WINDOW_DAYS * 24)
+    );
 
     let inverted = request(json!({"since": "2026-02-10", "until": "2026-02-01"}));
     assert!(Window::resolve(&inverted, now, true).is_err());
