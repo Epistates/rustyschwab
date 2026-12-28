@@ -35,7 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Bearer".into(),
         1800,
         "".into(),
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     ))?;
     let client = SchwabClient::new(config)?;
     for _ in 0..20 {

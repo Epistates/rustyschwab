@@ -112,9 +112,13 @@ struct ProcessedData {
 }
 
 fn print_market_data(data: &ProcessedData) {
-    use chrono::{DateTime, Utc};
-    let dt = DateTime::<Utc>::from_timestamp(data.timestamp / 1000, 0)
-        .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+    let dt = jiff::Timestamp::from_second(data.timestamp / 1000)
+        .ok()
+        .map(|ts| {
+            ts.to_zoned_datetime(jiff::tz::TimeZone::UTC)
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
         .unwrap_or_else(|| "Unknown".to_string());
 
     println!("📈 [{} - {}] ({})", data.service, data.symbol, dt);

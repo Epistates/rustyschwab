@@ -22,7 +22,7 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "Bearer".into(),
         seconds as i64 + 600,
         "".into(),
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     ))?;
     let auth = AuthManager::new(OAuthConfig {
         app_key: "k".repeat(32),
@@ -63,7 +63,7 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             for _ in 0..2000 {
                 total += 1;
-                let frame = json!({"data":[{"service":"LEVELONE_EQUITIES","timestamp":chrono::Utc::now().timestamp_millis(),"command":"SUBS","content":[{"key":"AAPL","1":100.01,"2":100.02,"3":total}]}]});
+                let frame = json!({"data":[{"service":"LEVELONE_EQUITIES","timestamp":jiff::Timestamp::now().as_millisecond(),"command":"SUBS","content":[{"key":"AAPL","1":100.01,"2":100.02,"3":total}]}]});
                 if ws
                     .send(tokio_tungstenite::tungstenite::Message::Text(
                         frame.to_string().into(),
