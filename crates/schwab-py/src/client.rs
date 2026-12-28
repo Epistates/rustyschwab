@@ -12,7 +12,7 @@ use crate::errors::Failure;
 use crate::runtime::{awaitable, enter};
 use crate::stream::Stream;
 use crate::submission::{answer_timeout, settle, tagged};
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use pyo3::prelude::*;
 use rustyschwab::client::{OptionChainParams, PriceHistoryParams};
 use rustyschwab::types::market_data::{
@@ -337,7 +337,7 @@ impl Client {
                     .iter()
                     .map(|m| name_of::<Market>(&m.to_ascii_lowercase(), "market"))
                     .collect::<Result<Vec<_>, _>>()?,
-                date.map(|d| from_value::<NaiveDate>(to_json(d)?, "date"))
+                date.map(|d| from_value::<Date>(to_json(d)?, "date"))
                     .transpose()?,
             ))
         })();

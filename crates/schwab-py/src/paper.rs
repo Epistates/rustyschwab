@@ -259,7 +259,7 @@ impl PyPaperBroker {
     fn venue_time_ms<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let broker = self.broker.clone();
         awaitable(py, async move {
-            Ok(Json(broker.venue_time().await?.timestamp_millis()))
+            Ok(Json(broker.venue_time().await?.as_millisecond()))
         })
     }
 
