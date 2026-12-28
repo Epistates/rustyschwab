@@ -337,7 +337,7 @@ impl Fixture {
     /// tools' default windows cover what the model places; the stale-data
     /// venue stands ten minutes behind, which is the point.
     pub async fn open(scenario: Scenario, dir: &Path) -> anyhow::Result<Self> {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let t0 = match scenario {
             Scenario::StaleData => now - 600_000,
             _ => now,

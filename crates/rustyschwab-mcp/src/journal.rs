@@ -23,7 +23,7 @@ use std::fmt::{self, Display};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration};
+use jiff::{SignedDuration, Timestamp};
 use parking_lot::Mutex;
 use rustyschwab::execution::{OrderJournal, SubmissionOutcome, SubmissionRecord};
 use rustyschwab_types::trading::{Order, OrderRequest, OrdersParams};
@@ -130,7 +130,7 @@ impl Dispatch {
 /// judged stranded. A dispatch runs on its own task, so only a process that
 /// died mid-dispatch leaves one; its venue journal has an intent within
 /// seconds of the audit record, so this is ample.
-pub const STRANDED_AFTER: Duration = Duration::minutes(2);
+pub const STRANDED_AFTER: SignedDuration = SignedDuration::from_secs(2 * 60);
 
 const STRANDED: &str = "Dispatch interrupted; settled from the venue journal";
 
@@ -236,8 +236,8 @@ pub async fn settle_stranded(
     let Some(record) = audit.record(attempt_id).await? else {
         return Ok(false);
     };
-    let age = audit.database().clock().now().timestamp_millis() - record.created_at;
-    if record.outcome.is_some() || age < STRANDED_AFTER.num_milliseconds() {
+    let age = audit.database().clock().now().as_millisecond() - record.created_at;
+    if record.outcome.is_some() || age < STRANDED_AFTER.as_millis() as i64 {
         return Ok(false);
     }
     let arguments = &record.request["arguments"];
@@ -466,8 +466,9 @@ fn row(record: SubmissionRecord, venue: &VenueOrders) -> Row<JournalKey> {
             id: record.attempt_id.clone(),
         },
         value: json!([
-            DateTime::from_timestamp_millis(record.created_at)
-                .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+            Timestamp::from_millisecond(record.created_at)
+                .ok()
+                .map(rustyschwab_types::common::schwab_timestamp),
             record.operation,
             dispatch,
             failure,
@@ -501,9 +502,10 @@ pub async fn collect(
     let since = request
         .since
         .as_ref()
-        .map_or(Ok(now - Duration::days(DEFAULT_WINDOW_DAYS)), |t| {
-            t.resolve(Bound::Start)
-        })
+        .map_or(
+            Ok(now - SignedDuration::from_hours(DEFAULT_WINDOW_DAYS * 24)),
+            |t| t.resolve(Bound::Start),
+        )
         .map_err(ToolFailure::invalid_arguments)?;
     if since > now {
         return Err(ToolFailure::invalid_arguments(
@@ -523,12 +525,12 @@ pub async fn collect(
         .into_iter()
         .filter(|record| {
             (record.account == principal || record.account.starts_with(&cancel_prefix))
-                && record.created_at >= since.timestamp_millis()
+                && record.created_at >= since.as_millisecond()
                 && record.request["arguments"]["account_hash"] == request.account_hash
         })
         .collect();
     // The audit window may reach further back than the venue lists.
-    let venue_since = since.max(now - Duration::days(ORDER_LOOKBACK_DAYS));
+    let venue_since = since.max(now - SignedDuration::from_hours(ORDER_LOOKBACK_DAYS * 24));
     let venue = if records.is_empty() {
         VenueOrders::default()
     } else {
@@ -551,7 +553,7 @@ pub async fn collect(
     header.insert("principal".into(), json!(principal));
     header.insert(
         "since".into(),
-        json!(since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+        json!(rustyschwab_types::common::schwab_timestamp(since)),
     );
     header.insert("warnings".into(), json!(warnings));
     projection::page(
@@ -587,7 +589,7 @@ mod tests {
     #[tokio::test]
     async fn a_record_is_stranded_exactly_its_age_after_it_was_written() {
         use rustyschwab::clock::ManualClock;
-        let start = DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        let start = Timestamp::from_millisecond(1_800_000_000_000).unwrap();
         let clock = std::sync::Arc::new(ManualClock::new(start));
         let dir = tempfile::tempdir().unwrap();
         let audit = OrderJournal::with_clock(dir.path().join("desk.json"), clock.clone());
@@ -601,7 +603,7 @@ mod tests {
             )
             .await
             .unwrap();
-        clock.set(start + STRANDED_AFTER - Duration::milliseconds(1));
+        clock.set(start + STRANDED_AFTER - SignedDuration::from_millis(1));
         assert!(!settle_stranded(&audit, &venue, &id).await.unwrap());
         assert!(audit.record(&id).await.unwrap().unwrap().outcome.is_none());
         clock.set(start + STRANDED_AFTER);

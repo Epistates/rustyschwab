@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustyschwab::execution::{ExecutionStore, IntentState, OrderJournal, SubmissionOutcome};
 use rustyschwab::paper::PaperBroker;
@@ -53,7 +53,7 @@ pub enum Command {
     Delegate {
         principal: String,
         mode: Mode,
-        until: Option<DateTime<Utc>>,
+        until: Option<Timestamp>,
     },
     /// Withdraw `principal`'s delegation: the policy's own mode again.
     EndDelegation {
@@ -350,7 +350,7 @@ impl Console {
     /// Read local state (SQLite journals and heartbeat metadata) without
     /// touching live HTTP.
     async fn refresh_local(&mut self) -> Snapshot {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut snapshot = Snapshot::empty(self.mode(), &self.config.operator);
         snapshot.at = now;
         let store = self.backend.trading().execution_store();
@@ -390,12 +390,12 @@ impl Console {
     async fn principal(
         &mut self,
         index: usize,
-        now: DateTime<Utc>,
+        now: Timestamp,
         snapshot: &mut Snapshot,
         placed: &mut HashMap<(String, String), String>,
         fresh: &mut Vec<ActivityView>,
     ) -> PrincipalView {
-        let now_ms = now.timestamp_millis();
+        let now_ms = now.as_millisecond();
         let followed = &mut self.followed[index];
         let policy = followed.policy.clone();
         let name = policy.name.clone();
@@ -433,11 +433,11 @@ impl Console {
             .await
             .and_then(|m| m.modified())
             .ok()
-            .map(DateTime::<Utc>::from);
+            .and_then(|t| Timestamp::try_from(t).ok());
         view.last_call = heard;
         if let Some(window) = policy.dead_man_secs {
             let window = u64::from(window.get());
-            let silent = heard.map_or(window, |at| (now - at).num_seconds().max(0) as u64);
+            let silent = heard.map_or(window, |at| now.duration_since(at).as_secs().max(0) as u64);
             view.dead_man = Some(DeadManView {
                 window_secs: window,
                 seconds_left: window.saturating_sub(silent),
@@ -523,7 +523,7 @@ impl Console {
                         principal: i.principal,
                         digest: i.digest,
                         tool: i.tool,
-                        first_seen: DateTime::from_timestamp_millis(i.first_seen).unwrap_or(now),
+                        first_seen: Timestamp::from_millisecond(i.first_seen).unwrap_or(now),
                         seen: i.seen,
                     }),
             ),
@@ -593,7 +593,7 @@ impl Console {
     async fn account(
         &self,
         hash: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         placed: &HashMap<(String, String), String>,
         snapshot: &mut Snapshot,
     ) {
@@ -608,7 +608,9 @@ impl Console {
                     .and_then(|a| serde_json::to_value(a).map_err(|e| e.to_string()));
                 let params = OrdersParams::new(
                     venue_now
-                        - chrono::Duration::days(rustyschwab_mcp::portfolio::ORDER_LOOKBACK_DAYS),
+                        - SignedDuration::from_hours(
+                            rustyschwab_mcp::portfolio::ORDER_LOOKBACK_DAYS * 24,
+                        ),
                     venue_now,
                 );
                 let orders = self
@@ -630,7 +632,7 @@ impl Console {
                     .as_ref()
                     .ok()
                     .and_then(Option::as_ref)
-                    .and_then(|s| DateTime::from_timestamp_millis(s.observed_at));
+                    .and_then(|s| Timestamp::from_millisecond(s.observed_at).ok());
                 let account = match state {
                     Ok(Some(state)) => Ok(state.snapshot),
                     Ok(None) => Err("not reconciled yet".to_owned()),
@@ -762,7 +764,7 @@ impl Console {
                     "That order is no longer waiting ({:?})",
                     intent.state
                 );
-                let expires = Utc::now().timestamp() + APPROVAL_MINUTES * 60;
+                let expires = Timestamp::now().as_second() + APPROVAL_MINUTES * 60;
                 journal
                     .approve(&principal, &digest, &operator, expires)
                     .await?;
@@ -803,7 +805,7 @@ impl Console {
                     &journal,
                     &policy,
                     mode,
-                    until.map(|u| u.timestamp_millis()),
+                    until.map(|u| u.as_millisecond()),
                     &operator,
                 )
                 .await?;
@@ -811,7 +813,7 @@ impl Console {
                     "{principal}: {} {}",
                     describe_mode(&grant.mode),
                     match until {
-                        Some(until) => format!("until {}", until.format("%Y-%m-%d %H:%M UTC")),
+                        Some(until) => format!("until {}", until.strftime("%Y-%m-%d %H:%M UTC")),
                         None => "until cancelled".into(),
                     }
                 ))
@@ -1029,7 +1031,7 @@ fn activity(principal: &str, entry: rustyschwab::execution::Activity) -> Activit
     };
     ActivityView {
         sequence: entry.sequence,
-        at: DateTime::from_timestamp_millis(entry.at).unwrap_or_default(),
+        at: Timestamp::from_millisecond(entry.at).unwrap_or(Timestamp::UNIX_EPOCH),
         principal: principal.to_owned(),
         outcome: payload["outcome"].as_str().unwrap_or("?").to_owned(),
         duration_ms: payload["durationMs"].as_u64().unwrap_or(0),

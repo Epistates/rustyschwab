@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::{Decimal, RoundingStrategy};
 use rustyschwab::performance::{self, Fill, PerformanceOptions, PerformanceReport, Side};
@@ -99,8 +99,8 @@ impl Request {
 /// list horizon cut it short.
 #[derive(Debug, PartialEq)]
 struct Window {
-    since: DateTime<Utc>,
-    until: DateTime<Utc>,
+    since: Timestamp,
+    until: Timestamp,
     clamped: bool,
 }
 
@@ -108,7 +108,7 @@ impl Window {
     /// The request's window, by default the last [`DEFAULT_WINDOW_DAYS`]
     /// ending `now`. With `horizon`, a start older than Schwab's order list
     /// reaches is moved up to it.
-    fn resolve(request: &Request, now: DateTime<Utc>, horizon: bool) -> Result<Self, ToolFailure> {
+    fn resolve(request: &Request, now: Timestamp, horizon: bool) -> Result<Self, ToolFailure> {
         let (mut since, until) = window_of(
             request.since.as_ref(),
             request.until.as_ref(),
@@ -117,7 +117,7 @@ impl Window {
         )
         .map_err(ToolFailure::invalid_arguments)?;
         let mut clamped = false;
-        let oldest = now - Duration::days(ORDER_LOOKBACK_DAYS);
+        let oldest = now - SignedDuration::from_hours(ORDER_LOOKBACK_DAYS * 24);
         if horizon && since < oldest {
             since = oldest;
             clamped = true;
@@ -127,7 +127,7 @@ impl Window {
                 format!(
                     "The window ends before the {ORDER_LOOKBACK_DAYS} days of orders Schwab \
                      lists; `until` must be later than {}",
-                    oldest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    oldest.strftime("%Y-%m-%dT%H:%M:%SZ")
                 )
             } else {
                 "`since` must not be after `until`".to_owned()
@@ -382,7 +382,7 @@ fn extract(orders: &[Order], multipliers: &Multipliers, filter: &SymbolFilter) -
                     quantity: decimal(execution.quantity?).filter(|q| *q > Decimal::ZERO)?,
                     price: decimal(execution.price?).filter(|p| *p > Decimal::ZERO)?,
                     fee: fee_of(execution),
-                    at_ms: at?.timestamp_millis(),
+                    at_ms: at?.as_millisecond(),
                     multiplier: multiplier(leg, multipliers)?,
                     order_id: order.order_id.clone(),
                     event_sequence: None,
@@ -648,7 +648,7 @@ async fn apply_live_fees(
     backend: &Backend,
     account_hash: &str,
     window: &Window,
-    now: DateTime<Utc>,
+    now: Timestamp,
     extraction: &mut Extraction,
     warnings: &mut Vec<String>,
 ) -> bool {
@@ -660,10 +660,10 @@ async fn apply_live_fees(
         .iter()
         .map(|fill| fill.at_ms)
         .max()
-        .and_then(DateTime::<Utc>::from_timestamp_millis);
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok());
     // A minute of slack for a transaction stamped just after its execution.
     let end_date = last_fill
-        .map(|at| (at + Duration::minutes(1)).min(now.max(window.until)))
+        .map(|at| (at + SignedDuration::from_secs(60)).min(now.max(window.until)))
         .map_or(window.until, |at| at.max(window.until));
     let params = TransactionsParams {
         start_date: window.since,
@@ -863,8 +863,8 @@ pub async fn collect(
     out.insert(
         "window".into(),
         json!({
-            "since": window.since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            "until": window.until.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "since": rustyschwab_types::common::schwab_timestamp(window.since),
+            "until": rustyschwab_types::common::schwab_timestamp(window.until),
             "clampedToOrderHorizon": window.clamped,
         }),
     );

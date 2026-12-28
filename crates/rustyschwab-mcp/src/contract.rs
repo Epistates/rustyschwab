@@ -363,7 +363,7 @@ pub fn envelope<T: Serialize>(source: Source, value: T) -> Result<Value, ToolFai
         .map_err(|e| ToolFailure::internal("Response serialization failed", e))?;
     redact::apply(&mut data);
     Ok(json!({
-        "asOf": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "asOf": rustyschwab_types::common::schwab_timestamp(jiff::Timestamp::now()),
         "source": source,
         "data": data,
     }))

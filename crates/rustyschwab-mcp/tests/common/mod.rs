@@ -38,7 +38,7 @@ pub fn mocked_client(rest_uri: &str, dir: &Path) -> Arc<SchwabClient> {
             "Bearer".into(),
             1800,
             "".into(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         ))
         .unwrap();
     Arc::new(SchwabClient::new(config).unwrap())

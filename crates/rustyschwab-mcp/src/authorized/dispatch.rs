@@ -485,7 +485,7 @@ impl AuthorizedServer {
 
     /// When an approval the client's user gives now lapses (Unix seconds).
     pub(super) fn client_approval_expires_at(&self) -> i64 {
-        self.audit.database().clock().now().timestamp() + CLIENT_APPROVAL_SECS
+        self.audit.database().clock().now().as_second() + CLIENT_APPROVAL_SECS
     }
 
     /// Hold for the operator's approval of `digest` and answer with the
@@ -598,7 +598,7 @@ impl AuthorizedServer {
             }
             if let Some(principal) = status.principal.as_mut() {
                 let grant = crate::delegation::stored(&self.audit).await?;
-                let now = self.audit.database().clock().now().timestamp_millis();
+                let now = self.audit.database().clock().now().as_millisecond();
                 let mode = crate::delegation::effective(&self.principal, grant.as_ref(), now);
                 let delegated = grant.as_ref().filter(|g| g.active(now) && g.mode == mode);
                 principal.require_approval = mode != crate::delegation::Mode::Autonomous;

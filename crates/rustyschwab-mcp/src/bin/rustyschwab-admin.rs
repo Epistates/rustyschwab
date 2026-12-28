@@ -218,7 +218,7 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", journal.prune_history(before_ms).await?)
         }
         DurableCommand::Pending { hours, all } => {
-            let since = chrono::Utc::now().timestamp_millis() - hours.max(0) * 3_600_000;
+            let since = jiff::Timestamp::now().as_millisecond() - hours.max(0) * 3_600_000;
             for intent in journal.intents(None, since, 500).await? {
                 if all || intent.state == rustyschwab::execution::IntentState::Awaiting {
                     println!("{}\n", rustyschwab_mcp::approvals::render(&intent));

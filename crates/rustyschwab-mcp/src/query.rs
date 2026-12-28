@@ -3,7 +3,9 @@
 //! model is likely to write (a calendar date, RFC 3339 or epoch
 //! milliseconds; an omitted window) and resolve to the SDK types, so the
 //! request Schwab receives is still built and validated by the SDK.
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
+use jiff::civil::{Date, DateTime};
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use rustyschwab_types::market_data::{FrequencyType, PeriodType, PriceHistoryParams};
 use rustyschwab_types::trading::{OrderStatus, OrdersParams, TransactionType, TransactionsParams};
 use schemars::JsonSchema;
@@ -35,26 +37,35 @@ pub enum Bound {
 
 impl FlexibleTime {
     /// The instant this stands for as the `bound` of a window.
-    pub fn resolve(&self, bound: Bound) -> Result<DateTime<Utc>, String> {
+    pub fn resolve(&self, bound: Bound) -> Result<Timestamp, String> {
         match self {
-            Self::EpochMillis(ms) => DateTime::from_timestamp_millis(*ms)
-                .ok_or_else(|| format!("{ms} is out of range for milliseconds since the epoch")),
+            Self::EpochMillis(ms) => Timestamp::from_millisecond(*ms)
+                .map_err(|_| format!("{ms} is out of range for milliseconds since the epoch")),
             Self::Text(text) => {
                 let text = text.trim();
-                if let Ok(at) = DateTime::parse_from_rfc3339(text) {
-                    return Ok(at.with_timezone(&Utc));
+                if let Ok(at) = text.parse::<Timestamp>() {
+                    return Ok(at);
                 }
-                if let Ok(naive) = NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f") {
-                    return Ok(naive.and_utc());
+                if text.contains('T')
+                    && let Ok(naive) = text.parse::<DateTime>()
+                {
+                    return naive
+                        .to_zoned_datetime(TimeZone::UTC)
+                        .map(|z| z.timestamp())
+                        .map_err(|e| format!("{text:?} is out of range: {e}"));
                 }
-                if let Ok(date) = NaiveDate::parse_from_str(text, "%Y-%m-%d") {
+                if let Ok(date) = text.parse::<Date>() {
                     let start = date
-                        .and_hms_opt(0, 0, 0)
-                        .expect("midnight exists")
-                        .and_utc();
+                        .at(0, 0, 0, 0)
+                        .to_zoned_datetime(TimeZone::UTC)
+                        .map_err(|e| format!("{text:?} is out of range: {e}"))?
+                        .timestamp();
                     return match bound {
                         Bound::Start => Ok(start),
-                        Bound::End => shift(start, Duration::days(1) - Duration::milliseconds(1)),
+                        Bound::End => shift(
+                            start,
+                            SignedDuration::from_hours(24) - SignedDuration::from_millis(1),
+                        ),
                     };
                 }
                 Err(format!(
@@ -71,8 +82,8 @@ impl FlexibleTime {
 fn window(
     start: Option<&FlexibleTime>,
     end: Option<&FlexibleTime>,
-    now: DateTime<Utc>,
-) -> Result<(DateTime<Utc>, DateTime<Utc>), String> {
+    now: Timestamp,
+) -> Result<(Timestamp, Timestamp), String> {
     window_of(start, end, now, DEFAULT_WINDOW_DAYS)
 }
 
@@ -80,22 +91,21 @@ fn window(
 pub(crate) fn window_of(
     start: Option<&FlexibleTime>,
     end: Option<&FlexibleTime>,
-    now: DateTime<Utc>,
+    now: Timestamp,
     days: i64,
-) -> Result<(DateTime<Utc>, DateTime<Utc>), String> {
+) -> Result<(Timestamp, Timestamp), String> {
     let end = end.map_or(Ok(now), |t| t.resolve(Bound::End))?;
     let start = start.map_or_else(
-        || shift(end, -Duration::days(days)),
+        || shift(end, -SignedDuration::from_hours(days * 24)),
         |t| t.resolve(Bound::Start),
     )?;
     Ok((start, end))
 }
 
-/// `at + by`, refused rather than panicking at the edge of chrono's range
-/// (`+262142-12-31` is a valid date to parse).
-fn shift(at: DateTime<Utc>, by: Duration) -> Result<DateTime<Utc>, String> {
-    at.checked_add_signed(by)
-        .ok_or_else(|| format!("{at} is too far from the present for a query window"))
+/// `at + by`, refused rather than panicking at the edge of jiff's range.
+fn shift(at: Timestamp, by: SignedDuration) -> Result<Timestamp, String> {
+    at.checked_add(by)
+        .map_err(|_| format!("{at} is too far from the present for a query window"))
 }
 
 /// Parameters of `get_account_orders` and `get_all_orders`.
@@ -120,7 +130,7 @@ pub struct OrdersQuery {
 
 impl OrdersQuery {
     /// The SDK request, with the window defaulted relative to `now`.
-    pub fn into_params(self, now: DateTime<Utc>) -> Result<OrdersParams, String> {
+    pub fn into_params(self, now: Timestamp) -> Result<OrdersParams, String> {
         let (from_entered_time, to_entered_time) = window(
             self.from_entered_time.as_ref(),
             self.to_entered_time.as_ref(),
@@ -158,7 +168,7 @@ pub struct TransactionsQuery {
 impl TransactionsQuery {
     /// The SDK request, with the window defaulted relative to `now` and
     /// the types defaulted to trades.
-    pub fn into_params(self, now: DateTime<Utc>) -> Result<TransactionsParams, String> {
+    pub fn into_params(self, now: Timestamp) -> Result<TransactionsParams, String> {
         let (start_date, end_date) = window(self.start_date.as_ref(), self.end_date.as_ref(), now)?;
         let types = if self.types.is_empty() {
             vec![TransactionType::Trade]
@@ -214,7 +224,7 @@ impl PriceHistoryQuery {
     /// The SDK request, with the window resolved to epoch milliseconds.
     pub fn into_params(self) -> Result<PriceHistoryParams, String> {
         let millis = |time: Option<FlexibleTime>, bound: Bound| {
-            time.map(|t| t.resolve(bound).map(|at| at.timestamp_millis()))
+            time.map(|t| t.resolve(bound).map(|at| at.as_millisecond()))
                 .transpose()
         };
         Ok(PriceHistoryParams {
@@ -236,10 +246,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn at(rfc3339: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(rfc3339)
-            .unwrap()
-            .with_timezone(&Utc)
+    fn at(rfc3339: &str) -> Timestamp {
+        rfc3339.parse::<Timestamp>().unwrap()
     }
 
     #[test]
@@ -251,7 +259,7 @@ mod tests {
                 .resolve(bound)
         };
         assert_eq!(
-            resolve(json!(noon.timestamp_millis()), Bound::Start).unwrap(),
+            resolve(json!(noon.as_millisecond()), Bound::Start).unwrap(),
             noon
         );
         assert_eq!(
@@ -264,7 +272,7 @@ mod tests {
         );
         assert_eq!(
             resolve(json!("2025-01-15T12:00:00.250"), Bound::Start).unwrap(),
-            noon + Duration::milliseconds(250)
+            noon + SignedDuration::from_millis(250)
         );
         assert_eq!(
             resolve(json!("2025-01-15"), Bound::Start).unwrap(),
@@ -278,12 +286,14 @@ mod tests {
         assert!(resolve(json!("2025-13-01"), Bound::Start).is_err());
         assert!(resolve(json!(i64::MAX), Bound::Start).is_err());
         assert!(serde_json::from_value::<FlexibleTime>(json!(true)).is_err());
-        // Chrono's last and first dates parse: the last day's end is its
-        // final millisecond, and a default window before the first is refused.
-        let last = resolve(json!(NaiveDate::MAX.to_string()), Bound::End).unwrap();
-        assert_eq!(last.date_naive(), NaiveDate::MAX);
-        let earliest = FlexibleTime::Text(NaiveDate::MIN.to_string());
-        assert!(window(None, Some(&earliest), Utc::now()).is_err());
+        // jiff's civil Date::MAX/MIN extend slightly beyond Timestamp::MAX/MIN,
+        // so out-of-range dates are refused rather than panicking, and the
+        // earliest representable UTC date refuses a default lookback window.
+        assert!(resolve(json!(Date::MAX.to_string()), Bound::End).is_err());
+        assert!(resolve(json!(Date::MIN.to_string()), Bound::Start).is_err());
+        let earliest_date = Timestamp::MIN.to_zoned_datetime(TimeZone::UTC).date();
+        let earliest = FlexibleTime::Text(earliest_date.to_string());
+        assert!(window(None, Some(&earliest), Timestamp::now()).is_err());
     }
 
     #[test]
@@ -350,7 +360,7 @@ mod tests {
         let params = query.into_params().unwrap();
         assert_eq!(
             params.start_date,
-            Some(at("2025-01-13T00:00:00Z").timestamp_millis())
+            Some(at("2025-01-13T00:00:00Z").as_millisecond())
         );
         assert_eq!(params.end_date, Some(1_736_985_600_000));
         assert_eq!(params.period_type, Some(PeriodType::Day));

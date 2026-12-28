@@ -9,7 +9,7 @@
 //! not answered. The reads are not an atomic snapshot. The account read
 //! is essential; the others degrade to a null section and a warning.
 
-use chrono::Duration;
+use jiff::SignedDuration;
 use rustyschwab_types::accounts::{Balance, Position, SecuritiesAccount};
 use rustyschwab_types::trading::{Order, OrdersParams};
 use serde::Serialize;
@@ -190,7 +190,7 @@ pub async fn collect(
     account_hash: &str,
 ) -> Result<PortfolioSummary, ToolFailure> {
     let now = backend.now().await?;
-    let since = now - Duration::days(ORDER_LOOKBACK_DAYS);
+    let since = now - SignedDuration::from_hours(ORDER_LOOKBACK_DAYS * 24);
     let budget = projection::budget() / 2;
     let mut warnings = Vec::new();
     let working_orders = match backend
@@ -247,7 +247,7 @@ pub async fn collect(
         pnl,
         positions,
         working_orders,
-        orders_since: since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        orders_since: rustyschwab_types::common::schwab_timestamp(since),
         pending_submissions,
         paper,
         warnings,

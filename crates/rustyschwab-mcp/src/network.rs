@@ -90,7 +90,7 @@ impl Principals {
     /// The principal `token` authenticates, with the credential's expiry
     /// (Unix seconds) and the policy generation it was checked against.
     async fn authenticate(&self, token: &str) -> Option<(String, i64, u64)> {
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         if let Some(identity) = &self.identity {
             let claims = identity.verify(token).await.ok()?;
             let registry = self.registry.read();
@@ -215,7 +215,7 @@ impl PrincipalRouter {
             .claim(GENERATION_CLAIM)
             .and_then(Value::as_u64)
             .ok_or_else(refused)?;
-        if expires_at <= chrono::Utc::now().timestamp() {
+        if expires_at <= jiff::Timestamp::now().as_second() {
             return Err(refused());
         }
         self.principals.server(name, generation).ok_or_else(refused)
@@ -609,7 +609,7 @@ mod tests {
         )
         .unwrap();
         let policy: PrincipalPolicy = serde_json::from_value(
-            serde_json::json!({"name":name,"token_sha256":digest(token.as_bytes()),"token_expires_at":chrono::Utc::now().timestamp()+3600,"tools":tools}),
+            serde_json::json!({"name":name,"token_sha256":digest(token.as_bytes()),"token_expires_at":jiff::Timestamp::now().as_second()+3600,"tools":tools}),
         )
         .unwrap();
         AuthorizedServer::new(
@@ -991,12 +991,12 @@ mod tests {
         let b_policy: PrincipalPolicy = serde_json::from_value(serde_json::json!({
             "name": "B",
             "token_sha256": digest("b".repeat(32).as_bytes()),
-            "token_expires_at": chrono::Utc::now().timestamp() + 3600,
+            "token_expires_at": jiff::Timestamp::now().as_second() + 3600,
             "tools": ["stream_snapshot"],
         }))
         .unwrap();
         let hub = a.inner.stream_hub();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         hub.cache()
             .update_status(rustyschwab_types::streaming::StreamStatus {
                 ready: true,

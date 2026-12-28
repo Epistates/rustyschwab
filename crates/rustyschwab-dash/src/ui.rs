@@ -1,7 +1,6 @@
 //! Drawing the dashboard: amber on black, gains green, losses red.
 
-use chrono::Utc;
-use chrono_tz::America::New_York;
+use jiff::Timestamp;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -9,7 +8,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use rustyschwab_console::Mode;
 
-use crate::app::{App, Modal, ModeChoice, Pane, Purpose};
+use crate::app::{App, Modal, ModeChoice, Pane, Purpose, new_york};
 
 const AMBER: Color = Color::Rgb(255, 176, 0);
 const DIM: Color = Color::Rgb(150, 105, 0);
@@ -158,9 +157,9 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
 
 fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let s = &app.snapshot;
-    let clock = Utc::now()
-        .with_timezone(&New_York)
-        .format("%a %b %d %H:%M:%S ET");
+    let clock = Timestamp::now()
+        .to_zoned_datetime(new_york().clone())
+        .strftime("%a %b %d %H:%M:%S ET");
     let bar = Style::new()
         .fg(BLACK)
         .bg(AMBER)
@@ -213,14 +212,14 @@ fn render_agents(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 || "policy".to_owned(),
                 |g| {
                     g.until
-                        .and_then(chrono::DateTime::from_timestamp_millis)
+                        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
                         .map_or_else(
                             || format!("by {} GTC", g.operator),
                             |at| {
                                 format!(
                                     "by {} to {}",
                                     g.operator,
-                                    at.with_timezone(&New_York).format("%H:%M")
+                                    at.to_zoned_datetime(new_york().clone()).strftime("%H:%M")
                                 )
                             },
                         )
@@ -229,7 +228,10 @@ fn render_agents(frame: &mut Frame<'_>, app: &App, area: Rect) {
             let dead_man = p.dead_man.as_ref().map_or_else(
                 || Cell::from("-"),
                 |d| {
-                    let elapsed = (Utc::now() - app.snapshot.at).num_seconds().max(0) as u64;
+                    let elapsed = Timestamp::now()
+                        .duration_since(app.snapshot.at)
+                        .as_secs()
+                        .max(0) as u64;
                     let remaining = d.seconds_left.saturating_sub(elapsed);
                     let style = if remaining < 60 {
                         Style::new().fg(RED).add_modifier(Modifier::BOLD)
@@ -260,7 +262,7 @@ fn render_agents(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     }
                 },
                 |at| {
-                    let ago = (Utc::now() - at).num_seconds().max(0);
+                    let ago = Timestamp::now().duration_since(at).as_secs().max(0);
                     format!("{ago}s ago")
                 },
             );
@@ -324,7 +326,11 @@ fn render_tape(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .rev()
         .map(|a| {
             Row::new(vec![
-                Cell::from(a.at.with_timezone(&New_York).format("%H:%M:%S").to_string()),
+                Cell::from(
+                    a.at.to_zoned_datetime(new_york().clone())
+                        .strftime("%H:%M:%S")
+                        .to_string(),
+                ),
                 Cell::from(Span::styled(sanitize(&a.principal), Style::new().fg(CYAN))),
                 Cell::from(Span::styled(sanitize(&a.tool), Style::new().fg(WHITE))),
                 Cell::from(Span::styled(
@@ -640,7 +646,7 @@ fn render_account(frame: &mut Frame<'_>, app: &App, area: Rect) {
             signed(account.open_pnl),
         ));
         if let Some(at) = account.observed_at {
-            let age = (Utc::now() - at).num_seconds().max(0);
+            let age = Timestamp::now().duration_since(at).as_secs().max(0);
             lines.push(Line::from(Span::styled(
                 format!("as of {age}s ago"),
                 Style::new().fg(DIM),
@@ -673,7 +679,10 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Span::styled(
                 format!(
                     " {} {} ",
-                    status.at.with_timezone(&New_York).format("%H:%M:%S"),
+                    status
+                        .at
+                        .to_zoned_datetime(new_york().clone())
+                        .strftime("%H:%M:%S"),
                     sanitize(&status.text)
                 ),
                 Style::new().fg(if status.ok { GREEN } else { RED }),
@@ -1010,7 +1019,7 @@ mod tests {
     fn footer_shows_error_status_on_80_col_terminal() {
         let mut app = App::new(Arc::new(Snapshot::empty("paper", "ops")));
         app.status = Some(crate::app::Status {
-            at: Utc::now(),
+            at: Timestamp::now(),
             ok: false,
             text: "Boom failed".into(),
         });
@@ -1085,7 +1094,7 @@ mod tests {
         snapshot.halt = Some("lunch".into());
         snapshot.activity.push(ActivityView {
             sequence: 1,
-            at: Utc::now(),
+            at: Timestamp::now(),
             principal: "desk".into(),
             tool: "place_order".into(),
             outcome: "approval_required".into(),
@@ -1101,7 +1110,7 @@ mod tests {
             tool: "place_order".into(),
             description: "BUY 1 ABC LIMIT 9".into(),
             rationale: None,
-            first_seen: Utc::now(),
+            first_seen: Timestamp::now(),
             seen: 1,
         });
         let mut app = App::new(Arc::new(snapshot));

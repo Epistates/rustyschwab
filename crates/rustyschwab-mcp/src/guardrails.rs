@@ -140,8 +140,8 @@ async fn collar(venue: &dyn TradingBackend, order: &OrderRequest, bps: u32) -> R
         if venue.mode() == "live"
             && let Some(quote_time_ms) = touch.quote_time_ms
         {
-            let age_ms = chrono::Utc::now()
-                .timestamp_millis()
+            let age_ms = jiff::Timestamp::now()
+                .as_millisecond()
                 .saturating_sub(quote_time_ms);
             if age_ms > MAX_LIVE_COLLAR_QUOTE_AGE_MS {
                 return Err(Error::RiskDenied(format!(
@@ -254,7 +254,7 @@ pub async fn day_usage(
 ) -> Result<DayUsage> {
     let since = rustyschwab::paper::feed::trading_day_start(audit.database().clock().now());
     let records = audit
-        .records_since(&policy.name, since.timestamp_millis())
+        .records_since(&policy.name, since.as_millisecond())
         .await?;
     let mut usage = DayUsage::default();
     for record in records
@@ -352,14 +352,12 @@ mod tests {
     async fn the_budget_counts_from_new_york_midnight_by_the_journals_clock() {
         use rustyschwab::clock::ManualClock;
         // Midnight in New York on 2027-01-15 (EST, five hours behind).
-        let midnight = chrono::DateTime::parse_from_rfc3339("2027-01-15T05:00:00Z")
-            .unwrap()
-            .to_utc();
+        let midnight: jiff::Timestamp = "2027-01-15T05:00:00Z".parse().unwrap();
         let clock = std::sync::Arc::new(ManualClock::new(midnight));
         let dir = tempfile::tempdir().unwrap();
         let audit = OrderJournal::with_clock(dir.path().join("desk.json"), clock.clone());
         let desk = policy(json!({}));
-        for at in [midnight - chrono::Duration::milliseconds(1), midnight] {
+        for at in [midnight - jiff::SignedDuration::from_millis(1), midnight] {
             clock.set(at);
             let id = audit
                 .begin_once(
@@ -376,7 +374,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        clock.set(midnight + chrono::Duration::hours(12));
+        clock.set(midnight + jiff::SignedDuration::from_hours(12));
         let used = day_usage(&audit, &desk, None).await.unwrap();
         assert_eq!(used.orders, 1);
         assert_eq!(used.notional, Decimal::from(10));
@@ -718,7 +716,7 @@ mod tests {
                 }]
             }
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let mut stale_touch = Touch::default();
         stale_touch.ask = Some(Decimal::from(100));
         stale_touch.quote_time_ms = Some(now - MAX_LIVE_COLLAR_QUOTE_AGE_MS - 1_000);
