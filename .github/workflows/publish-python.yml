@@ -55,12 +55,12 @@ jobs:
             target: aarch64-unknown-linux-gnu
             manylinux: "2_28"
           - name: macos-arm64
-            os: macos-latest
+            os: macos-15
             target: aarch64-apple-darwin
             manylinux: "off"
           # Apple's toolchain cross-compiles to Intel from an arm64 runner.
           - name: macos-x86_64
-            os: macos-latest
+            os: macos-15
             target: x86_64-apple-darwin
             manylinux: "off"
           - name: windows-x86_64
