@@ -53,7 +53,6 @@ serde = { version = "1.0.230", features = ["derive"] }
 # `float_roundtrip`: Schwab's JSON floats must parse to the nearest f64 in
 # every build, not only where another dependency happens to enable it.
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
-serde_with = "3.25"
 
 # Encoding
 base64 = "0.23.1"

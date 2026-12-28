@@ -15,7 +15,6 @@
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_with::skip_serializing_none;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,7 +130,6 @@ pub enum AssetMainType {
 ///
 /// The fields Schwab documents for every asset type are typed, plus the
 /// option and fixed-income extensions; anything else lands in `extra`.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 // A position or leg Schwab sends without a field must not fail the list.
@@ -140,26 +138,37 @@ pub enum AssetMainType {
 pub struct AccountsInstrument {
     pub asset_type: AssetType,
     pub symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cusip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub instrument_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub net_change: Option<f64>,
     /// Subtype whose value set depends on `asset_type` (`SWEEP_VEHICLE`
     /// for cash equivalents, `VANILLA` for options, …).
     #[serde(rename = "type")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub type_: Option<String>,
     /// Options only. `None` when Schwab reports `UNKNOWN`.
     #[serde(default, deserialize_with = "lenient")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub put_call: Option<PutCall>,
     /// Options only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub underlying_symbol: Option<String>,
     /// Options only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub option_multiplier: Option<i64>,
     /// Fixed income only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub maturity_date: Option<String>,
     /// Fixed income only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub factor: Option<f64>,
     /// Fixed income only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub variable_rate: Option<f64>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,

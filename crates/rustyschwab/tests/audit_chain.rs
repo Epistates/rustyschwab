@@ -344,6 +344,44 @@ async fn activity_pages_in_order_and_keeps_only_the_newest() {
     );
 }
 
+#[tokio::test]
+async fn recent_activity_returns_tail_oldest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = OrderJournal::new(dir.path().join("recent_activity.json"));
+    let first = journal
+        .record_activity("desk", "tool_call", json!({"tool": "get_quote"}))
+        .await
+        .unwrap();
+    let second = journal
+        .record_activity("desk", "tool_call", json!({"tool": "place_order"}))
+        .await
+        .unwrap();
+    let third = journal
+        .record_activity("desk", "tool_call", json!({"tool": "cancel_order"}))
+        .await
+        .unwrap();
+
+    let tail = journal.recent_activity(2).await.unwrap();
+    assert_eq!(
+        tail.iter().map(|a| a.sequence).collect::<Vec<_>>(),
+        vec![second, third]
+    );
+    assert_eq!(tail[0].payload["tool"], "place_order");
+    assert_eq!(tail[1].payload["tool"], "cancel_order");
+
+    let all = journal.recent_activity(10).await.unwrap();
+    assert_eq!(
+        all.iter().map(|a| a.sequence).collect::<Vec<_>>(),
+        vec![first, second, third]
+    );
+
+    let clamped = journal.recent_activity(0).await.unwrap();
+    assert_eq!(
+        clamped.iter().map(|a| a.sequence).collect::<Vec<_>>(),
+        vec![third]
+    );
+}
+
 /// A setting is set and cleared with an audited `setting_changed` event.
 /// Each setting keeps its own value, in a namespace that cannot touch the
 /// journal's own entries.

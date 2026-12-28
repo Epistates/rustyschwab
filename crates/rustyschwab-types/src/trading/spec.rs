@@ -14,7 +14,6 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use serde_with::skip_serializing_none;
 
 /// One order, keyed by `kind`. Single orders take a `leg` (or `legs` for
 /// the net-priced multi-leg kinds) and optional `settings`; `oco`,
@@ -195,7 +194,6 @@ pub enum OrderSpec {
 }
 
 /// One leg of an order.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -210,11 +208,11 @@ pub struct LegSpec {
     pub quantity: Decimal,
     pub instrument: InstrumentSpec,
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub position_effect: Option<PositionEffect>,
 }
 
 /// What a leg trades, keyed by `asset_type`.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(
@@ -232,16 +230,20 @@ pub enum InstrumentSpec {
     /// `CALL`) and `strike`.
     Option {
         #[serde(default)]
+        #[serde(skip_serializing_if = "Option::is_none")]
         symbol: Option<String>,
         #[serde(default)]
+        #[serde(skip_serializing_if = "Option::is_none")]
         underlying: Option<String>,
         #[serde(default)]
         #[cfg_attr(
             feature = "schemars",
             schemars(with = "Option<crate::common::jiff_schema::DateSchema>")
         )]
+        #[serde(skip_serializing_if = "Option::is_none")]
         expiration: Option<Date>,
         #[serde(default)]
+        #[serde(skip_serializing_if = "Option::is_none")]
         right: Option<PutCall>,
         #[serde(
             default,
@@ -252,37 +254,47 @@ pub enum InstrumentSpec {
             feature = "schemars",
             schemars(with = "Option<crate::common::DecimalString>")
         )]
+        #[serde(skip_serializing_if = "Option::is_none")]
         strike: Option<Decimal>,
     },
 }
 
 /// Fields every single order accepts. `session` defaults to `NORMAL` and
 /// `duration` to `DAY`.
-#[skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case", deny_unknown_fields, default)]
 pub struct OrderSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<OrderSession>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<OrderDuration>,
     /// Caller's own identifier for the order.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub complex_strategy: Option<ComplexOrderStrategyType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub special_instruction: Option<SpecialInstruction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub destination: Option<RequestedDestination>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tax_lot_method: Option<TaxLotMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_type: Option<StopType>,
     /// Hold the order until this RFC 3339 timestamp (`AWAITING_RELEASE_TIME`).
     #[cfg_attr(
         feature = "schemars",
         schemars(with = "Option<crate::common::jiff_schema::TimestampSchema>")
     )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub release_time: Option<Timestamp>,
     /// Cancel the order at this RFC 3339 timestamp if it has not filled.
     #[cfg_attr(
         feature = "schemars",
         schemars(with = "Option<crate::common::jiff_schema::TimestampSchema>")
     )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cancel_time: Option<Timestamp>,
     #[serde(
         default,
@@ -293,8 +305,11 @@ pub struct OrderSettings {
         feature = "schemars",
         schemars(with = "Option<crate::common::DecimalString>")
     )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub activation_price: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub price_link_basis: Option<PriceLinkBasis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub price_link_type: Option<PriceLinkType>,
 }
 

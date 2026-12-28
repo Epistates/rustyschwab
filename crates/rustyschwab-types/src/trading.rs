@@ -48,7 +48,6 @@ use crate::common::{AccountsInstrument, AssetType, PutCall};
 use crate::validation::{ValidationError, ValidationError as VE, ValidationErrorKind as K};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use serde_with::skip_serializing_none;
 use std::collections::HashMap;
 
 mod builder;
@@ -65,45 +64,75 @@ pub use spec::{InstrumentSpec, LegSpec, OrderSettings, OrderSpec};
 ///
 /// `session`, `duration` and `order_type` are `None` when Schwab omits
 /// them, as it does on an `OCO` parent: nothing is inferred.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Order {
     #[serde(default, deserialize_with = "crate::common::optional_id")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub order_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<OrderSession>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<OrderDuration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub order_type: Option<OrderType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub complex_order_strategy_type: Option<ComplexOrderStrategyType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quantity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub filled_quantity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub remaining_quantity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_destination: Option<RequestedDestination>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub destination_link_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub price: Option<f64>,
     #[serde(default)]
     pub order_leg_collection: Vec<OrderLeg>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub order_strategy_type: Option<OrderStrategyType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cancelable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub editable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<OrderStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status_description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub entered_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub close_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cancel_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub release_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_price_link_basis: Option<PriceLinkBasis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_price_link_type: Option<PriceLinkType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_price_offset: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_type: Option<StopType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub price_link_basis: Option<PriceLinkBasis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub price_link_type: Option<PriceLinkType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub activation_price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tax_lot_method: Option<TaxLotMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub special_instruction: Option<SpecialInstruction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     #[serde(default)]
     pub child_order_strategies: Vec<Order>,
@@ -114,10 +143,10 @@ pub struct Order {
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
     #[serde(default, deserialize_with = "crate::common::optional_id")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub account_number: Option<String>,
 }
 
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 // One leg Schwab sends without a field must not fail the whole order list.
@@ -125,13 +154,18 @@ pub struct Order {
 #[non_exhaustive]
 pub struct OrderLeg {
     pub order_leg_type: OrderLegType,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub leg_id: Option<i64>,
     pub instrument: AccountsInstrument,
     pub instruction: OrderInstruction,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub position_effect: Option<PositionEffect>,
     pub quantity: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quantity_type: Option<QuantityType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub div_cap_gains: Option<DivCapGains>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub to_symbol: Option<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -141,16 +175,19 @@ pub struct OrderLeg {
 /// fill) or an order action. The real payload carries more than the spec
 /// documents (an `activityId`, `executionType: CANCELED`), so
 /// `execution_type` stays a string and the rest lands in `extra`.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct OrderActivity {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub activity_type: Option<OrderActivityType>,
     /// `FILL` is the only documented value; `CANCELED` has been observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quantity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub order_remaining_quantity: Option<f64>,
     #[serde(default)]
     pub execution_legs: Vec<ExecutionLeg>,
@@ -171,17 +208,22 @@ pub enum OrderActivityType {
 }
 
 /// Per-leg detail of an [`OrderActivity`] execution.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct ExecutionLeg {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub leg_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quantity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mismarked_quantity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub instrument_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -559,17 +601,19 @@ pub enum RequestedDestination {
 /// A preview Schwab would refuse still answers 200; read
 /// [`is_rejected`](Self::is_rejected) (and the `rejects`) rather than the
 /// HTTP status. Fields Schwab adds land in `extra`.
-#[skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", default)]
 #[non_exhaustive]
 pub struct OrderPreview {
     #[serde(deserialize_with = "crate::common::optional_id")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub order_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub order_strategy: Option<PreviewOrderStrategy>,
     pub order_validation_result: OrderValidationResult,
     /// Commission and fee legs, as Schwab reports them.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub commission_and_fee: Option<serde_json::Value>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -597,30 +641,35 @@ impl OrderPreview {
 
 /// The order as Schwab previewed it: its status and projected balances;
 /// the rest of the strategy is in `extra`.
-#[skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", default)]
 #[non_exhaustive]
 pub struct PreviewOrderStrategy {
     #[serde(deserialize_with = "crate::common::lenient")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<OrderStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub order_balance: Option<PreviewOrderBalance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub order_value: Option<f64>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
 /// What the order would do to the account's balances.
-#[skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", default)]
 #[non_exhaustive]
 pub struct PreviewOrderBalance {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub order_value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub projected_available_fund: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub projected_buying_power: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub projected_commission: Option<f64>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -642,17 +691,22 @@ pub struct OrderValidationResult {
 }
 
 /// One validation finding on a preview.
-#[skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", default)]
 #[non_exhaustive]
 pub struct ValidationFinding {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub validation_rule_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub activity_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub original_severity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub override_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub override_severity: Option<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -691,7 +745,6 @@ pub struct OrderSubmitResponse {
 /// lists only orders entered in the last 60 days, however far back the
 /// window reaches. Callers that want the whole horizon should stay just
 /// inside it; the SDK's own reads use 59 days.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -711,8 +764,10 @@ pub struct OrdersParams {
     )]
     pub to_entered_time: Timestamp,
     /// Page size (≥ 1); Schwab's default is 3000.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_results: Option<u32>,
     /// Only orders in this status.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<OrderStatus>,
 }
 
@@ -752,29 +807,42 @@ impl OrdersParams {
 /// top-level instrument or fee map; a trade's security leg and each of its
 /// fees are separate items, and the fees are the ones whose
 /// [`fee_type`](TransferItem::fee_type) is set.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Transaction {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub activity_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<TransactionUser>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, deserialize_with = "crate::common::optional_id")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub account_number: Option<String>,
     /// `Unknown` for a category this release does not know.
     #[serde(rename = "type")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub type_: Option<TransactionType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<TransactionStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sub_account: Option<SubAccount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub trade_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub settlement_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub position_id: Option<i64>,
     #[serde(default, deserialize_with = "crate::common::optional_id")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub order_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub net_amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub activity_type: Option<TransactionActivityType>,
     #[serde(default)]
     pub transfer_items: Vec<TransferItem>,
@@ -883,20 +951,25 @@ pub enum TransactionActivityType {
 }
 
 /// One leg of a [`Transaction`]: a security or cash movement, or a fee.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct TransferItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub instrument: Option<TransactionInstrument>,
     /// Quantity moved (shares, contracts, or currency units).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub price: Option<f64>,
     /// Set on fee items only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fee_type: Option<FeeType>,
     /// `Unknown` when Schwab reports `UNKNOWN`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub position_effect: Option<PositionEffect>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -936,20 +1009,27 @@ pub enum FeeType {
     Unknown,
 }
 
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct TransactionUser {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cd_domain_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
     #[serde(rename = "type")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub type_: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub user_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub system_user_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub first_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub broker_rep_code: Option<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -958,7 +1038,6 @@ pub struct TransactionUser {
 /// The instrument on a [`TransferItem`] (`TransactionInstrument` in the
 /// Trader API spec). The base fields plus the option, fixed-income and
 /// future extensions are typed; the rest lands in `extra`.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", default)]
@@ -966,38 +1045,55 @@ pub struct TransactionUser {
 pub struct TransactionInstrument {
     pub asset_type: AssetType,
     pub symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cusip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub instrument_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub net_change: Option<f64>,
     /// Subtype whose value set depends on `asset_type` (`COMMON_STOCK`,
     /// `SWEEP_VEHICLE`, `VANILLA`, …).
     #[serde(rename = "type")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub type_: Option<String>,
     /// Observed on live payloads (`ACTIVE`), undocumented in the spec.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     /// Observed on live payloads, undocumented in the spec.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub closing_price: Option<f64>,
     /// Options and futures.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub expiration_date: Option<String>,
     /// Options only. `None` when Schwab reports `UNKNOWN`.
     #[serde(default, deserialize_with = "crate::common::lenient")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub put_call: Option<PutCall>,
     /// Options only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub strike_price: Option<f64>,
     /// Options only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub option_premium_multiplier: Option<i64>,
     /// Options only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub underlying_symbol: Option<String>,
     /// Options only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub underlying_cusip: Option<String>,
     /// Fixed income only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub maturity_date: Option<String>,
     /// Fixed income only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub factor: Option<f64>,
     /// Fixed income only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub variable_rate: Option<f64>,
     /// Fixed income and futures.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub multiplier: Option<f64>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -1011,7 +1107,6 @@ pub struct TransactionInstrument {
 /// Transaction history reaches back that far; the order list
 /// ([`OrdersParams`]) reaches back only 60 days. The two limits are
 /// different, and neither is enforced here: Schwab answers the request.
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -1039,6 +1134,7 @@ pub struct TransactionsParams {
     )]
     pub types: Vec<TransactionType>,
     /// Only activity in this symbol.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
 }
 
@@ -1126,14 +1222,17 @@ fn deserialize_transaction_types<'de, D: serde::Deserializer<'de>>(
 /// Outgoing orders have a strict schema, separate from tolerant broker responses.
 /// Unsupported fields fail deserialization rather than silently altering a trade,
 /// and decimals parse exactly (see [`exact_decimal`](crate::common::exact_decimal)).
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OrderRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<OrderSession>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<OrderDuration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub order_type: Option<OrderType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub complex_order_strategy_type: Option<ComplexOrderStrategyType>,
     /// The order's unit count, when present: a single leg trades exactly it,
     /// and each leg of a multi-leg order a whole multiple of it (a 1x2
@@ -1147,6 +1246,7 @@ pub struct OrderRequest {
         feature = "schemars",
         schemars(with = "Option<crate::common::QuantityNumber>")
     )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quantity: Option<rust_decimal::Decimal>,
     #[serde(
         default,
@@ -1157,6 +1257,7 @@ pub struct OrderRequest {
         feature = "schemars",
         schemars(with = "Option<crate::common::DecimalString>")
     )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub price: Option<rust_decimal::Decimal>,
     #[serde(
         default,
@@ -1167,8 +1268,11 @@ pub struct OrderRequest {
         feature = "schemars",
         schemars(with = "Option<crate::common::DecimalString>")
     )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_price: Option<rust_decimal::Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_price_link_basis: Option<PriceLinkBasis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_price_link_type: Option<PriceLinkType>,
     #[serde(
         default,
@@ -1179,13 +1283,21 @@ pub struct OrderRequest {
         feature = "schemars",
         schemars(with = "Option<crate::common::DecimalString>")
     )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_price_offset: Option<rust_decimal::Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_type: Option<StopType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub price_link_basis: Option<PriceLinkBasis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub price_link_type: Option<PriceLinkType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tax_lot_method: Option<TaxLotMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub special_instruction: Option<SpecialInstruction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_destination: Option<RequestedDestination>,
     /// Hold the order until this time (Schwab reports it
     /// `AWAITING_RELEASE_TIME` until then).
@@ -1198,6 +1310,7 @@ pub struct OrderRequest {
         feature = "schemars",
         schemars(with = "Option<crate::common::jiff_schema::TimestampSchema>")
     )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub release_time: Option<Timestamp>,
     /// Cancel the order at this time if it has not filled.
     #[serde(
@@ -1209,6 +1322,7 @@ pub struct OrderRequest {
         feature = "schemars",
         schemars(with = "Option<crate::common::jiff_schema::TimestampSchema>")
     )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cancel_time: Option<Timestamp>,
     /// The price at which a conditional order activates.
     #[serde(
@@ -1220,6 +1334,7 @@ pub struct OrderRequest {
         feature = "schemars",
         schemars(with = "Option<crate::common::DecimalString>")
     )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub activation_price: Option<rust_decimal::Decimal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order_leg_collection: Vec<OrderRequestLeg>,
@@ -1228,7 +1343,6 @@ pub struct OrderRequest {
     pub child_order_strategies: Vec<OrderRequest>,
 }
 
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1243,16 +1357,20 @@ pub struct OrderRequestLeg {
     #[cfg_attr(feature = "schemars", schemars(with = "crate::common::QuantityNumber"))]
     pub quantity: rust_decimal::Decimal,
     pub instrument: OrderRequestInstrument,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub position_effect: Option<PositionEffect>,
     /// Mutual funds only: whether `quantity` is shares, dollars or the whole
     /// position.
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quantity_type: Option<QuantityType>,
     /// Mutual funds only: what happens to dividends and capital gains.
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub div_cap_gains: Option<DivCapGains>,
     /// Mutual funds only: the fund an `EXCHANGE` moves into.
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub to_symbol: Option<String>,
 }
 
