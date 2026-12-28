@@ -34,7 +34,8 @@ proptest! {
     }
 }
 
-use chrono::NaiveDate;
+use rustyschwab_types::jiff::ToSpan;
+use rustyschwab_types::jiff::civil::date;
 use rustyschwab_types::{
     common::PutCall,
     streaming::DataContent,
@@ -51,7 +52,7 @@ proptest! {
         call in any::<bool>(),
         thousandths in 1i64..100_000_000,
     ) {
-        let expiry = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap() + chrono::Duration::days(days);
+        let expiry = date(2000, 1, 1).checked_add(days.days()).unwrap();
         let right = if call { PutCall::Call } else { PutCall::Put };
         let symbol = OptionSymbol::new(&root, expiry, right, Decimal::new(thousandths, 3)).unwrap();
         let text = symbol.to_string();

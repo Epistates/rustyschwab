@@ -404,7 +404,7 @@ impl PortfolioRisk {
     async fn instrument_type(&self, symbol: &str, market: &SchwabClient) -> Result<InstrumentType> {
         // The cache's one reading of the clock: it judges what is kept and
         // dates what is read.
-        let now = self.database.clock().now().timestamp_millis();
+        let now = self.database.clock().now().as_millisecond();
         let key = symbol.to_owned();
         let kept = self
             .database
@@ -497,7 +497,7 @@ impl PortfolioRisk {
                 };
                 let (at, valid, body) =
                     state.ok_or_else(|| stale("Account requires reconciliation before trading"))?;
-                let now = clock.now().timestamp_millis();
+                let now = clock.now().as_millisecond();
                 let revalidate = matches!(check, Check::Revalidate { .. });
                 let dry_run = matches!(check, Check::DryRun { .. });
                 if revalidate {

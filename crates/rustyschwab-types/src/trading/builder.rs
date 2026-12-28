@@ -9,7 +9,8 @@ use super::{
 };
 use crate::common::{AssetType, PutCall};
 use crate::validation::{ValidationError, ValidationErrorKind as K};
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use jiff::Timestamp;
+use jiff::civil::Date;
 use rust_decimal::Decimal;
 use std::{fmt, str::FromStr};
 
@@ -19,11 +20,11 @@ use std::{fmt, str::FromStr};
 /// (`AAPL  240517P00190000`).
 ///
 /// ```
-/// use chrono::NaiveDate;
 /// use rustyschwab_types::Decimal;
+/// use rustyschwab_types::jiff::civil::date;
 /// use rustyschwab_types::trading::OptionSymbol;
 ///
-/// let expiry = NaiveDate::from_ymd_opt(2024, 5, 17).unwrap();
+/// let expiry = date(2024, 5, 17);
 /// let put = OptionSymbol::put("AAPL", expiry, Decimal::from(190)).unwrap();
 /// assert_eq!(put.to_string(), "AAPL  240517P00190000");
 /// assert_eq!("AAPL  240517P00190000".parse::<OptionSymbol>().unwrap(), put);
@@ -31,7 +32,7 @@ use std::{fmt, str::FromStr};
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OptionSymbol {
     underlying: String,
-    expiration: NaiveDate,
+    expiration: Date,
     put_call: PutCall,
     strike: Decimal,
 }
@@ -44,7 +45,7 @@ impl OptionSymbol {
     /// tenth of a cent. A refusal is a [`ValidationErrorKind::Symbol`](K::Symbol).
     pub fn new(
         underlying: impl AsRef<str>,
-        expiration: NaiveDate,
+        expiration: Date,
         put_call: PutCall,
         strike: Decimal,
     ) -> Result<Self, ValidationError> {
@@ -81,7 +82,7 @@ impl OptionSymbol {
     /// A call contract; see [`OptionSymbol::new`] for the validation rules.
     pub fn call(
         underlying: impl AsRef<str>,
-        expiration: NaiveDate,
+        expiration: Date,
         strike: Decimal,
     ) -> Result<Self, ValidationError> {
         Self::new(underlying, expiration, PutCall::Call, strike)
@@ -90,7 +91,7 @@ impl OptionSymbol {
     /// A put contract; see [`OptionSymbol::new`] for the validation rules.
     pub fn put(
         underlying: impl AsRef<str>,
-        expiration: NaiveDate,
+        expiration: Date,
         strike: Decimal,
     ) -> Result<Self, ValidationError> {
         Self::new(underlying, expiration, PutCall::Put, strike)
@@ -100,7 +101,7 @@ impl OptionSymbol {
         &self.underlying
     }
 
-    pub fn expiration(&self) -> NaiveDate {
+    pub fn expiration(&self) -> Date {
         self.expiration
     }
 
@@ -123,9 +124,11 @@ impl fmt::Display for OptionSymbol {
         let thousandths = (self.strike * Decimal::from(1000)).normalize().mantissa();
         write!(
             f,
-            "{:<6}{}{right}{thousandths:08}",
+            "{:<6}{:02}{:02}{:02}{right}{thousandths:08}",
             self.underlying,
-            self.expiration.format("%y%m%d")
+            self.expiration.year() % 100,
+            self.expiration.month(),
+            self.expiration.day()
         )
     }
 }
@@ -155,11 +158,11 @@ impl FromStr for OptionSymbol {
         if !digits(date) {
             return Err(invalid());
         }
-        let field = |range: std::ops::Range<usize>| date[range].parse::<u32>().ok();
+        let field = |range: std::ops::Range<usize>| date[range].parse::<i32>().ok();
         let expiration = field(0..2)
             .zip(field(2..4))
             .zip(field(4..6))
-            .and_then(|((y, m), d)| NaiveDate::from_ymd_opt(2000 + y as i32, m, d))
+            .and_then(|((y, m), d)| Date::new((2000 + y) as i16, m as i8, d as i8).ok())
             .ok_or_else(invalid)?;
         let put_call = match right {
             "C" => PutCall::Call,
@@ -453,12 +456,12 @@ impl OrderRequest {
         self
     }
 
-    pub fn with_release_time(mut self, release_time: DateTime<Utc>) -> Self {
+    pub fn with_release_time(mut self, release_time: Timestamp) -> Self {
         self.release_time = Some(release_time);
         self
     }
 
-    pub fn with_cancel_time(mut self, cancel_time: DateTime<Utc>) -> Self {
+    pub fn with_cancel_time(mut self, cancel_time: Timestamp) -> Self {
         self.cancel_time = Some(cancel_time);
         self
     }
@@ -568,8 +571,8 @@ mod tests {
         s.parse().unwrap()
     }
 
-    fn expiry() -> NaiveDate {
-        NaiveDate::from_ymd_opt(2024, 5, 17).unwrap()
+    fn expiry() -> Date {
+        jiff::civil::date(2024, 5, 17)
     }
 
     #[test]
@@ -606,7 +609,7 @@ mod tests {
         assert!(OptionSymbol::call("AAPL", expiry(), d("1.0005")).is_err());
         // Two year digits: 2125 and 1999 would print as 2025 and 2099.
         for year in [1999, 2100, 2125] {
-            let date = NaiveDate::from_ymd_opt(year, 6, 20).unwrap();
+            let date = Date::new(year, 6, 20).unwrap();
             assert!(OptionSymbol::call("SPY", date, d("550")).is_err(), "{year}");
         }
         for bad in [

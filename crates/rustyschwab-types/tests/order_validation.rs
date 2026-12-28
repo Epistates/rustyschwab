@@ -1,7 +1,7 @@
 //! `OrderRequest::validate` refuses orders Schwab would reject or misread,
 //! before anything is sent.
 
-use chrono::NaiveDate;
+use rustyschwab_types::jiff::civil::date;
 use rustyschwab_types::trading::{
     OptionSymbol, OrderDuration, OrderInstruction, OrderRequest, OrderRequestLeg, OrderSession,
     OrderType, PriceLinkBasis, PriceLinkType,
@@ -366,10 +366,7 @@ fn quantities_are_sent_as_exact_json_numbers() {
 fn osi_symbols_parse_only_their_canonical_form() {
     // 2070 is 2070, not 1970.
     let late: OptionSymbol = "AAPL  700117C00100000".parse().unwrap();
-    assert_eq!(
-        late.expiration(),
-        NaiveDate::from_ymd_opt(2070, 1, 17).unwrap()
-    );
+    assert_eq!(late.expiration(), date(2070, 1, 17));
     for padded in ["  AAPL240517P00190000", "aapl  240517P00190000"] {
         assert!(padded.parse::<OptionSymbol>().is_err(), "{padded}");
     }

@@ -6,6 +6,7 @@ use crate::{
     storage::{meta, sql},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const AUDIT_STREAM_ID_KEY: &str = "audit_stream_id";
 
@@ -119,9 +120,8 @@ impl OrderJournal {
 pub fn audit_digest(batch: &AuditBatch) -> Result<String> {
     let mut body = batch.clone();
     body.batch_sha256.clear();
-    let hash = ring::digest::digest(
-        &ring::digest::SHA256,
-        &serde_json::to_vec(&crate::utils::canonical_json(&serde_json::to_value(&body)?))?,
-    );
-    Ok(hash.as_ref().iter().map(|b| format!("{b:02x}")).collect())
+    let hash = Sha256::digest(serde_json::to_vec(&crate::utils::canonical_json(
+        &serde_json::to_value(&body)?,
+    ))?);
+    Ok(hash.iter().map(|b| format!("{b:02x}")).collect())
 }

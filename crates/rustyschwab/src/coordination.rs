@@ -133,7 +133,7 @@ impl Coordinator for StateDatabase {
             // rate can only be overstated, and the waits below stay within a
             // window instead of growing with the step. Refusing instead would
             // stop every request, cancels included, until the clock caught up.
-            let now = clock.now().timestamp_millis();
+            let now = clock.now().as_millisecond();
             let ahead = tx
                 .execute(
                     "UPDATE quota SET at=?2 WHERE key=?1 AND at>?2",
@@ -197,7 +197,7 @@ impl Coordinator for StateDatabase {
             let tx = c
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(sql)?;
-            let now = clock.now().timestamp_millis();
+            let now = clock.now().as_millisecond();
             let expires_at = expiry(now, ttl)?;
             let old: Option<(String, i64, i64)> = tx
                 .query_row(SELECT_LEASE, [&resource], |r| {
@@ -254,7 +254,7 @@ impl Coordinator for StateDatabase {
         let mut lease = lease.clone();
         let clock = self.clock().clone();
         self.write(move |c| {
-            let now = clock.now().timestamp_millis();
+            let now = clock.now().as_millisecond();
             let expires_at = expiry(now, ttl)?;
             let epoch = i64::try_from(lease.epoch).map_err(|_| Error::OwnershipLost)?;
             let renewed = c
@@ -293,7 +293,7 @@ impl Coordinator for StateDatabase {
     async fn valid(&self, lease: &Lease) -> Result<bool> {
         let lease = lease.clone();
         let clock = self.clock().clone();
-        self.run(move |c| lease_held(c, &lease, clock.now().timestamp_millis()))
+        self.run(move |c| lease_held(c, &lease, clock.now().as_millisecond()))
             .await
     }
 }

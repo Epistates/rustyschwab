@@ -23,7 +23,7 @@ impl OrderJournal {
             ));
         }
         let clock = self.database.clock().clone();
-        if approval_expiry_out_of_range(expires_at, clock.now().timestamp()) {
+        if approval_expiry_out_of_range(expires_at, clock.now().as_second()) {
             return Err(Error::InvalidParameter(
                 "Approval must expire within one hour".into(),
             ));
@@ -36,7 +36,7 @@ impl OrderJournal {
                 let tx = c
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(sql)?;
-                let now = clock.now().timestamp();
+                let now = clock.now().as_second();
                 if tx
                     .execute(
                         INSERT_APPROVAL,
@@ -93,7 +93,7 @@ impl OrderJournal {
                         values.1,
                         values.2,
                         values.3,
-                        clock.now().timestamp_millis()
+                        clock.now().as_millisecond()
                     ],
                     |r| r.get(0),
                 )
@@ -113,7 +113,7 @@ impl OrderJournal {
         let clock = self.database.clock().clone();
         self.database
             .run(move |c| {
-                let now = clock.now().timestamp();
+                let now = clock.now().as_second();
                 let mut stmt = c.prepare(SELECT_INTENTS).map_err(sql)?;
                 let rows = stmt
                     .query_map(rusqlite::params![digest, since, limit], |r| {
@@ -185,7 +185,7 @@ impl OrderJournal {
             .run(move |c| {
                 c.query_row(
                     SELECT_APPROVAL_LIVE,
-                    rusqlite::params![digest, principal, clock.now().timestamp()],
+                    rusqlite::params![digest, principal, clock.now().as_second()],
                     |r| r.get(0),
                 )
                 .map_err(sql)

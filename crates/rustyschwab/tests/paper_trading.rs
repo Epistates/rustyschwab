@@ -742,7 +742,7 @@ async fn wall_clock_mode_rejects_stopped_feeds_without_a_clock_event() {
     let b = PaperBroker::open(dir.path().join("state/paper.sqlite3"), config)
         .await
         .unwrap();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     b.apply(PaperEvent {
         sequence: 1,
         at_ms: now,
@@ -755,7 +755,7 @@ async fn wall_clock_mode_rejects_stopped_feeds_without_a_clock_event() {
     .unwrap();
     b.apply(quote(
         2,
-        chrono::Utc::now().timestamp_millis(),
+        jiff::Timestamp::now().as_millisecond(),
         "10",
         "10.01",
         "1",
@@ -824,7 +824,7 @@ async fn diligence_extreme_quote_timestamps_are_validation_errors_not_worker_pan
         .unwrap();
     b.apply(PaperEvent {
         sequence: 1,
-        at_ms: chrono::Utc::now().timestamp_millis(),
+        at_ms: jiff::Timestamp::now().as_millisecond(),
         kind: PaperEventKind::Session {
             session_id: "wall".into(),
             open: true,
@@ -833,7 +833,7 @@ async fn diligence_extreme_quote_timestamps_are_validation_errors_not_worker_pan
     .await
     .unwrap();
     for source in [i64::MIN, -1, i64::MAX] {
-        let mut event = quote(2, chrono::Utc::now().timestamp_millis(), "10", "11", "1");
+        let mut event = quote(2, jiff::Timestamp::now().as_millisecond(), "10", "11", "1");
         if let PaperEventKind::Quote { source_at_ms, .. } = &mut event.kind {
             *source_at_ms = source;
         }
@@ -1245,9 +1245,10 @@ async fn stop_limit_trigger_is_persistent_and_never_fills_on_trigger_event() {
 #[test]
 fn calendar_respects_offsets_early_closes_and_unknown_dates() {
     let hours=serde_json::from_value(json!({"date":"2026-11-27","isOpen":true,"sessionHours":{"regularMarket":[{"start":"2026-11-27T09:30:00-05:00","end":"2026-11-27T13:00:00-05:00"}]}})).unwrap();
-    let at = chrono::DateTime::parse_from_rfc3339("2026-11-27T12:59:59-05:00")
+    let at = "2026-11-27T12:59:59-05:00"
+        .parse::<jiff::Timestamp>()
         .unwrap()
-        .timestamp_millis();
+        .as_millisecond();
     assert!(feed::regular_session_open(&hours, "2026-11-27", at).unwrap());
     assert!(!feed::regular_session_open(&hours, "2026-11-27", at + 1000).unwrap());
     assert!(feed::regular_session_open(&hours, "2026-11-28", at).is_err());
@@ -1262,7 +1263,7 @@ async fn a_closed_calendar_day_closes_the_session_instead_of_faulting_the_feed()
     let server = MockServer::start().await;
     let (client, _tokens_dir, _) = common::mock_client(&server, false);
     // The feed's day is New York's, which is not UTC's in the evening.
-    let today = feed::trading_date(chrono::Utc::now()).to_string();
+    let today = feed::trading_date(jiff::Timestamp::now()).to_string();
     Mock::given(method("GET"))
         .and(path("/marketdata/v1/markets/equity"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -1300,7 +1301,7 @@ async fn a_feed_stopped_by_a_busy_state_file_says_so() {
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let server = MockServer::start().await;
     let (client, _tokens_dir, _) = common::mock_client(&server, false);
-    let today = feed::trading_date(chrono::Utc::now()).to_string();
+    let today = feed::trading_date(jiff::Timestamp::now()).to_string();
     Mock::given(method("GET"))
         .and(path("/marketdata/v1/markets/equity"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({

@@ -16,7 +16,8 @@
 
 use crate::common::{AssetMainType, AssetSubType};
 use crate::validation::{ValidationError, ValidationError as VE, ValidationErrorKind as K};
-use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+use jiff::Timestamp;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use std::collections::HashMap;
@@ -427,7 +428,11 @@ pub struct ExpirationChainResponse {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct ExpirationItem {
-    pub expiration_date: NaiveDate,
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "crate::common::jiff_schema::DateSchema")
+    )]
+    pub expiration_date: Date,
     #[serde(default)]
     pub days_to_expiration: i32,
     #[serde(default)]
@@ -1245,8 +1250,16 @@ pub struct OptionChainParams {
     pub interval: Option<f64>,
     pub strike: Option<f64>,
     pub range: Option<Range>,
-    pub from_date: Option<NaiveDate>,
-    pub to_date: Option<NaiveDate>,
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::common::jiff_schema::DateSchema>")
+    )]
+    pub from_date: Option<Date>,
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::common::jiff_schema::DateSchema>")
+    )]
+    pub to_date: Option<Date>,
     /// Volatility used in `ANALYTICAL` calculations.
     pub volatility: Option<f64>,
     /// Underlying price used in `ANALYTICAL` calculations.
@@ -1468,7 +1481,7 @@ pub enum SessionPhase {
 #[serde(rename_all = "camelCase")]
 pub struct SessionTransition {
     pub phase: SessionPhase,
-    pub at: DateTime<FixedOffset>,
+    pub at: Timestamp,
 }
 
 impl MarketHours {
@@ -1480,14 +1493,13 @@ impl MarketHours {
     /// no session windows is `Closed` with no transition; so is the time
     /// after the last window, since the next day's calendar is a separate
     /// request.
-    pub fn phase_at(&self, at: DateTime<Utc>) -> (SessionPhase, Option<SessionTransition>) {
+    pub fn phase_at(&self, at: Timestamp) -> (SessionPhase, Option<SessionTransition>) {
         // Collect valid windows and track which ones are active at each
         // boundary instant so overlapping windows never collapse prematurely
         // to `Closed`. Priority when windows overlap: Regular, PreMarket,
         // PostMarket.
-        let mut windows: Vec<(DateTime<FixedOffset>, DateTime<FixedOffset>, SessionPhase)> =
-            Vec::new();
-        let mut boundaries: Vec<DateTime<FixedOffset>> = Vec::new();
+        let mut windows: Vec<(Timestamp, Timestamp, SessionPhase)> = Vec::new();
+        let mut boundaries: Vec<Timestamp> = Vec::new();
         if self.is_open != Some(false)
             && let Some(hours) = &self.session_hours
         {
@@ -1500,7 +1512,7 @@ impl MarketHours {
                     let parse = |bound: &Option<String>| {
                         bound
                             .as_deref()
-                            .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+                            .and_then(|text| text.parse::<Timestamp>().ok())
                     };
                     if let (Some(start), Some(end)) = (parse(&window.start), parse(&window.end))
                         && start < end
@@ -1514,7 +1526,7 @@ impl MarketHours {
         }
         boundaries.sort();
         boundaries.dedup();
-        let mut timeline: Vec<(DateTime<FixedOffset>, SessionPhase)> = Vec::new();
+        let mut timeline: Vec<(Timestamp, SessionPhase)> = Vec::new();
         for boundary in boundaries {
             let active = [
                 SessionPhase::Regular,
@@ -1572,7 +1584,8 @@ pub fn equity_hours(response: &MarketsHoursResponse) -> Option<&MarketHours> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use jiff::civil::date;
+    use jiff::tz::TimeZone;
 
     #[test]
     fn quote_extended_and_option_contract_decode_new_and_legacy_fields() {
@@ -1630,7 +1643,13 @@ mod tests {
                 .and_then(|s| s.outcry_market.as_ref())
                 .is_some()
         );
-        let at = |h, m| Utc.with_ymd_and_hms(2026, 1, 5, h, m, 0).unwrap();
+        let at = |h, m| {
+            date(2026, 1, 5)
+                .at(h, m, 0, 0)
+                .to_zoned_datetime(TimeZone::UTC)
+                .unwrap()
+                .timestamp()
+        };
         // Pre-market ends at 15:00 while regular (14:30-21:00) is still active.
         assert_eq!(hours.phase_at(at(15, 0)).0, SessionPhase::Regular);
         assert_eq!(hours.phase_at(at(16, 0)).0, SessionPhase::Regular);

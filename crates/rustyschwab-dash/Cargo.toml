@@ -21,8 +21,7 @@ path = "src/main.rs"
 [dependencies]
 rustyschwab-console = { path = "../rustyschwab-console", version = "0.4.0" }
 anyhow = { workspace = true }
-chrono = { workspace = true }
-chrono-tz = { workspace = true }
+jiff = { workspace = true }
 clap = { workspace = true }
 # The same crossterm ratatui drives, with its async event stream.
 crossterm = { version = "0.29", features = ["event-stream"] }

@@ -412,7 +412,7 @@ async fn a_refused_refresh_token_requires_reauthorization_and_is_not_retried() {
             "Bearer".into(),
             0,
             "".into(),
-            chrono::Utc::now() - chrono::Duration::hours(1),
+            jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1),
         ))
         .unwrap();
     let manager = AuthManager::new(config.oauth.clone()).unwrap();
@@ -459,7 +459,7 @@ async fn refreshed_tokens_stay_in_use_when_they_cannot_be_saved() {
             "Bearer".into(),
             0,
             "".into(),
-            chrono::Utc::now() - chrono::Duration::hours(1),
+            jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1),
         ))
         .unwrap();
     let manager = AuthManager::new(config.oauth.clone()).unwrap();

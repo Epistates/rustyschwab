@@ -117,7 +117,7 @@ async fn later_passes_scan_incrementally() {
     .await
     .expect("two order scans");
     let requests = server.received_requests().await.unwrap();
-    let windows: Vec<chrono::Duration> = requests
+    let windows: Vec<jiff::SignedDuration> = requests
         .iter()
         .filter(|r| r.url.path() == "/trader/v1/accounts/A/orders")
         .map(|r| {
@@ -125,18 +125,18 @@ async fn later_passes_scan_incrementally() {
                 r.url
                     .query_pairs()
                     .find(|(k, _)| k == name)
-                    .map(|(_, v)| chrono::DateTime::parse_from_rfc3339(&v).unwrap())
+                    .map(|(_, v)| v.parse::<jiff::Timestamp>().unwrap())
                     .unwrap()
             };
-            param("toEnteredTime") - param("fromEnteredTime")
+            param("toEnteredTime").duration_since(param("fromEnteredTime"))
         })
         .collect();
     assert!(
-        windows[0] > chrono::Duration::days(58),
+        windows[0] > jiff::SignedDuration::from_hours(58 * 24),
         "the first pass scans the lookback"
     );
     assert!(
-        windows[1] < chrono::Duration::hours(1),
+        windows[1] < jiff::SignedDuration::from_hours(1),
         "the next pass scans since the last one: {:?}",
         windows[1]
     );

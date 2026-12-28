@@ -207,7 +207,7 @@ async fn a_pass_older_than_the_baseline_is_superseded() {
     let dir = tempfile::tempdir().unwrap();
     let journal = OrderJournal::new(dir.path().join("orders.json"));
     let database = journal.database();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let pass = |started_at: i64, snapshot: &str| {
         database.reconcile_snapshot("A", 1, started_at, json!({"pass": snapshot}), vec![])
     };
@@ -284,7 +284,7 @@ async fn an_unarmed_intent_is_never_dispatched_only_past_the_deadline() {
         .unwrap();
     age_submissions(&journal, Duration::from_secs(20 * 60));
     let created_at = journal.record(&id).await.unwrap().unwrap().created_at;
-    let deadline = created_at + NEVER_DISPATCHED_AFTER.num_milliseconds();
+    let deadline = created_at + NEVER_DISPATCHED_AFTER.as_millis() as i64;
     let pass = |started_at: i64| {
         journal
             .database()
@@ -473,9 +473,11 @@ async fn listed_windows(server: &MockServer) -> Vec<((i64, i64), Option<String>)
                     .map(|(_, value)| value.into_owned())
             };
             let time = |name: &str| {
-                chrono::DateTime::parse_from_rfc3339(&param(name).unwrap())
+                param(name)
                     .unwrap()
-                    .timestamp_millis()
+                    .parse::<jiff::Timestamp>()
+                    .unwrap()
+                    .as_millisecond()
             };
             (
                 (time("fromEnteredTime"), time("toEnteredTime")),
@@ -694,7 +696,7 @@ async fn an_older_unresolved_intent_widens_the_scan_to_just_before_it() {
             "hash",
             1,
             ReconciliationOptions {
-                since: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+                since: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)),
                 ..Default::default()
             },
         )
@@ -748,7 +750,7 @@ async fn a_reference_the_broker_cannot_account_for_fails_the_pass() {
             .reconcile_snapshot(
                 "hash",
                 1,
-                chrono::Utc::now().timestamp_millis(),
+                jiff::Timestamp::now().as_millisecond(),
                 funded(),
                 vec![],
             )
@@ -860,9 +862,7 @@ impl Respond for HeldList {
             .query_pairs()
             .find(|(key, _)| key == "toEnteredTime")
             .unwrap();
-        let started = chrono::DateTime::parse_from_rfc3339(&to)
-            .unwrap()
-            .timestamp_millis();
+        let started = to.parse::<jiff::Timestamp>().unwrap().as_millisecond();
         self.arrived.send(started).unwrap();
         // A dropped sender (the test failed) lets the request go as well.
         let _ = self.release.lock().unwrap().recv();
@@ -972,7 +972,7 @@ async fn a_failed_pass_leaves_a_newer_baseline_standing() {
 async fn a_failed_pass_leaves_a_newer_generations_baseline_standing() {
     let server = MockServer::start().await;
     let (client, _dir, _) = mock_client(&server, false);
-    baseline_of(&client, 1, chrono::Utc::now().timestamp_millis() - 10_000).await;
+    baseline_of(&client, 1, jiff::Timestamp::now().as_millisecond() - 10_000).await;
     let held = HeldPass::start(&server, &client, 1).await;
     let newer = baseline_of(&client, 2, held.started - 1000).await;
 
@@ -1011,7 +1011,7 @@ impl RiskProvider for RefusesBaselines {
 async fn a_failed_pass_invalidates_its_own_generations_baseline() {
     let server = MockServer::start().await;
     let (client, _dir, _) = mock_client(&server, false);
-    baseline_of(&client, 1, chrono::Utc::now().timestamp_millis()).await;
+    baseline_of(&client, 1, jiff::Timestamp::now().as_millisecond()).await;
     Mock::given(method("GET"))
         .and(path("/trader/v1/accounts/hash/orders"))
         .respond_with(ResponseTemplate::new(400))
@@ -1052,7 +1052,7 @@ async fn a_failed_pass_invalidates_its_own_generations_baseline() {
 async fn a_failed_pass_fails_closed_on_an_older_stored_generation() {
     let server = MockServer::start().await;
     let (client, _dir, _) = mock_client(&server, false);
-    baseline_of(&client, 1, chrono::Utc::now().timestamp_millis() - 10_000).await;
+    baseline_of(&client, 1, jiff::Timestamp::now().as_millisecond() - 10_000).await;
     let held = HeldPass::start(&server, &client, 1).await;
     rusqlite::Connection::open(client.order_journal().path())
         .unwrap()

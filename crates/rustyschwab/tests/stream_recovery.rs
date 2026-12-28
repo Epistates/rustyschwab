@@ -26,7 +26,7 @@ fn client(url: String, capacity: usize) -> (StreamClient, tempfile::TempDir) {
             "Bearer".into(),
             1800,
             "".into(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         ))
         .unwrap();
     let auth = AuthManager::new(OAuthConfig {
@@ -260,7 +260,7 @@ impl Coordinator for NoDisk {
             resource: resource.into(),
             owner: owner.into(),
             epoch: 1,
-            expires_at: chrono::Utc::now().timestamp_millis() + ttl.as_millis() as i64,
+            expires_at: jiff::Timestamp::now().as_millisecond() + ttl.as_millis() as i64,
         })
     }
     async fn renew(&self, lease: &Lease, _: Duration) -> rustyschwab::Result<Lease> {
@@ -429,7 +429,7 @@ fn refreshing_client(url: String, token_url: String) -> (StreamClient, tempfile:
             "Bearer".into(),
             1800,
             "".into(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         ))
         .unwrap();
     let auth = AuthManager::new(OAuthConfig {

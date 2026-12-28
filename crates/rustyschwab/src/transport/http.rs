@@ -256,13 +256,12 @@ async fn read_capped(mut response: Response, limit: usize) -> Result<Option<Vec<
 
 fn parse_retry_after(value: &str) -> Option<u64> {
     value.parse().ok().or_else(|| {
-        chrono::DateTime::parse_from_rfc2822(value)
-            .ok()
-            .map(|date| {
-                (date.with_timezone(&chrono::Utc) - chrono::Utc::now())
-                    .num_seconds()
-                    .max(0) as u64
-            })
+        jiff::fmt::rfc2822::parse(value).ok().map(|date| {
+            date.timestamp()
+                .duration_since(jiff::Timestamp::now())
+                .as_secs()
+                .max(0) as u64
+        })
     })
 }
 

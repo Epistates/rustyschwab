@@ -183,9 +183,11 @@ impl TradingBackend for SchwabClient {
         }))
     }
     async fn working_orders(&self, account: &str) -> Result<Vec<String>> {
-        let now = chrono::Utc::now();
-        let params =
-            crate::types::trading::OrdersParams::new(now - chrono::Duration::days(59), now);
+        let now = jiff::Timestamp::now();
+        let params = crate::types::trading::OrdersParams::new(
+            now - jiff::SignedDuration::from_hours(59 * 24),
+            now,
+        );
         fn collect(order: &crate::types::trading::Order, ids: &mut Vec<String>) {
             if !order.status.is_some_and(|s| s.is_terminal())
                 && order.cancelable != Some(false)

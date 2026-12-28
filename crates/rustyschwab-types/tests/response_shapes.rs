@@ -278,7 +278,7 @@ fn market_hours_are_nested_two_levels() {
 /// a closed day or a malformed window never opens the market.
 #[test]
 fn market_hours_classify_the_session_phase() {
-    use chrono::{DateTime, Utc};
+    use rustyschwab_types::jiff::Timestamp;
     use rustyschwab_types::market_data::{MarketHours, SessionPhase};
     let hours: MarketHours = serde_json::from_str(
         r#"{
@@ -292,11 +292,7 @@ fn market_hours_classify_the_session_phase() {
     }"#,
     )
     .unwrap();
-    let at = |text: &str| {
-        DateTime::parse_from_rfc3339(text)
-            .unwrap()
-            .with_timezone(&Utc)
-    };
+    let at = |text: &str| text.parse::<Timestamp>().unwrap();
     let (phase, next) = hours.phase_at(at("2025-01-15T06:59:59-05:00"));
     assert_eq!(phase, SessionPhase::Closed);
     let next = next.unwrap();

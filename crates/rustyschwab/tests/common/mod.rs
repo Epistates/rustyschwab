@@ -1,7 +1,7 @@
 //! Shared fixtures for wiremock-backed integration tests.
 #![allow(dead_code)]
 
-use chrono::{Duration as CDuration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rustyschwab::auth::{FileTokenStore, TokenSet, TokenStore, TokenStoreKind};
 use rustyschwab::clock::ManualClock;
 use rustyschwab::execution::OrderJournal;
@@ -43,7 +43,7 @@ pub fn mock_client_with(
     config.client.retry.initial_backoff = Duration::from_millis(1);
     config.client.retry.max_backoff = Duration::from_millis(2);
     config.streaming = None;
-    let issued = Utc::now() - CDuration::days(2);
+    let issued = Timestamp::now() - SignedDuration::from_hours(2 * 24);
     let mut tokens = TokenSet::new(
         "old_access".into(),
         "same_refresh".into(),
@@ -54,9 +54,9 @@ pub fn mock_client_with(
         issued,
     );
     tokens.expires_at = if expired {
-        Utc::now() - CDuration::minutes(1)
+        Timestamp::now() - SignedDuration::from_secs(60)
     } else {
-        Utc::now() + CDuration::minutes(20)
+        Timestamp::now() + SignedDuration::from_secs(20 * 60)
     };
     FileTokenStore::new(config.oauth.tokens_file.clone())
         .save(&tokens)
@@ -74,7 +74,7 @@ pub const DEFAULT_SNAPSHOT_AGE_MS: i64 = 5_000;
 /// A clock stopped at the current time: nothing a store on it keeps ages
 /// unless the test moves it.
 pub fn stopped_clock() -> Arc<ManualClock> {
-    Arc::new(ManualClock::new(Utc::now()))
+    Arc::new(ManualClock::new(Timestamp::now()))
 }
 
 /// The journal at `path`, its store on a [`stopped_clock`].
@@ -84,7 +84,7 @@ pub fn stopped_journal(path: PathBuf) -> OrderJournal {
 
 /// What `database`'s clock reads, in milliseconds since the epoch.
 pub fn now_ms(database: &StateDatabase) -> i64 {
-    database.clock().now().timestamp_millis()
+    database.clock().now().as_millisecond()
 }
 
 /// Record in `database` that Schwab calls each of `symbols` plain common

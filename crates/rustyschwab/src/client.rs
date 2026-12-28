@@ -18,9 +18,10 @@ use crate::types::market_data::{
 use crate::types::trading::{
     Order, OrderRequest, OrderSubmitResponse, OrdersParams, Transaction, TransactionsParams,
 };
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tracing::{debug, info};
 use url::Url;
@@ -219,12 +220,10 @@ impl SchwabClient {
             .map_err(|e| Error::Config(format!("Invalid base URL: {e}")))?
             .origin()
             .ascii_serialization();
-        let app_key_hash: String =
-            ring::digest::digest(&ring::digest::SHA256, config.oauth.app_key.as_bytes())
-                .as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+        let app_key_hash: String = Sha256::digest(config.oauth.app_key.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         let budget_key = format!("{app_key_hash}:{origin}");
         let auth_manager = AuthManager::new(config.oauth).map_err(Error::Auth)?;
         let transport = HttpTransport::new(
@@ -1207,7 +1206,7 @@ impl SchwabClient {
     pub async fn get_markets(
         &self,
         markets: &[Market],
-        date: Option<NaiveDate>,
+        date: Option<Date>,
     ) -> Result<MarketsHoursResponse> {
         if markets.is_empty() {
             return Err(Error::InvalidParameter("No markets provided".into()));
@@ -1238,7 +1237,7 @@ impl SchwabClient {
     pub async fn get_market(
         &self,
         market: Market,
-        date: Option<NaiveDate>,
+        date: Option<Date>,
     ) -> Result<MarketsHoursResponse> {
         let mut params = Vec::new();
         if let Some(date) = date {
@@ -1771,12 +1770,10 @@ mod tests {
         cfg.oauth.tokens_file = dir.path().join("tokens.json");
         let client = SchwabClient::new(cfg).unwrap();
         assert!(!client.inner.quota_key.contains(app_key));
-        let expected_prefix: String =
-            ring::digest::digest(&ring::digest::SHA256, app_key.as_bytes())
-                .as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+        let expected_prefix: String = Sha256::digest(app_key.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         assert!(client.inner.quota_key.starts_with(&expected_prefix));
     }
 }

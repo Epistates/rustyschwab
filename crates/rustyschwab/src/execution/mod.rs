@@ -320,7 +320,7 @@ impl OrderJournal {
                         .map_err(sql)?;
                     if configured
                         && tx
-                            .execute(CONSUME_APPROVAL, params![key, account, now.timestamp()])
+                            .execute(CONSUME_APPROVAL, params![key, account, now.as_second()])
                             .map_err(sql)?
                             != 1
                     {
@@ -353,7 +353,7 @@ impl OrderJournal {
                     account,
                     operation,
                     request,
-                    created_at: now.timestamp_millis(),
+                    created_at: now.as_millisecond(),
                     outcome: None,
                     dedup_key,
                     armed: false,
@@ -578,7 +578,7 @@ impl OrderJournal {
                 c.execute(
                     "INSERT INTO activity(at,subject,kind,payload) VALUES(?1,?2,?3,?4)",
                     rusqlite::params![
-                        chrono::Utc::now().timestamp_millis(),
+                        jiff::Timestamp::now().as_millisecond(),
                         subject,
                         kind,
                         payload

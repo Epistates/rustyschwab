@@ -144,7 +144,7 @@ async fn approvals_expire_revoke_and_cannot_be_self_issued() {
     let dir = tempfile::tempdir().unwrap();
     let j = common::stopped_journal(dir.path().join("audit.json"));
     let digest = "a".repeat(64);
-    let expires = j.database().clock().now().timestamp() + 60;
+    let expires = j.database().clock().now().as_second() + 60;
     assert!(j.approve("desk", &digest, "desk", expires).await.is_err());
     j.approve("desk", &digest, "operator", expires)
         .await
@@ -168,7 +168,7 @@ async fn an_approval_lasts_until_exactly_its_expiry() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(at_ms(1_800_000_000_000)));
     let j = OrderJournal::with_clock(dir.path().join("audit.json"), clock.clone());
-    let now = clock.now().timestamp();
+    let now = clock.now().as_second();
     let digest = "c".repeat(64);
     assert!(j.approve("desk", &digest, "operator", now).await.is_err());
     assert!(
@@ -253,18 +253,18 @@ async fn a_quota_window_ends_exactly_a_second_after_the_attempt() {
     let clock = Arc::new(ManualClock::new(at_ms(1_800_000_000_000)));
     let db = StateDatabase::with_clock(dir.path().join("state.json"), clock.clone());
     assert_eq!(db.quota("credential", 1, 1).await.unwrap(), Duration::ZERO);
-    clock.advance(chrono::TimeDelta::milliseconds(999));
+    clock.advance(jiff::SignedDuration::from_millis(999));
     assert_eq!(
         db.quota("credential", 1, 1).await.unwrap(),
         Duration::from_millis(1)
     );
-    clock.advance(chrono::TimeDelta::milliseconds(1));
+    clock.advance(jiff::SignedDuration::from_millis(1));
     assert_eq!(db.quota("credential", 1, 1).await.unwrap(), Duration::ZERO);
 }
 
 /// The instant `ms` milliseconds after the epoch.
-fn at_ms(ms: i64) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::from_timestamp_millis(ms).unwrap()
+fn at_ms(ms: i64) -> jiff::Timestamp {
+    jiff::Timestamp::from_millisecond(ms).unwrap()
 }
 
 /// An approval spent on a submission the broker never saw can be given back
@@ -274,7 +274,7 @@ async fn approvals_refund_only_for_resolved_unsent_submissions() {
     let dir = tempfile::tempdir().unwrap();
     let j = common::stopped_journal(dir.path().join("audit.json"));
     let digest = "b".repeat(64);
-    let expires = j.database().clock().now().timestamp() + 60;
+    let expires = j.database().clock().now().as_second() + 60;
     j.approve("desk", &digest, "operator", expires)
         .await
         .unwrap();
@@ -831,7 +831,7 @@ async fn direct_child_lookup_wins_over_stale_embedded_parent_copy() {
         )
         .await
         .unwrap();
-    journal.database().reconcile_snapshot("A",1,chrono::Utc::now().timestamp_millis(),json!({}),vec![json!({"orderId":100,"status":"FILLED"}),json!({"orderId":99,"status":"WORKING","childOrderStrategies":[{"orderId":100,"status":"WORKING"}]})]).await.unwrap();
+    journal.database().reconcile_snapshot("A",1,jiff::Timestamp::now().as_millisecond(),json!({}),vec![json!({"orderId":100,"status":"FILLED"}),json!({"orderId":99,"status":"WORKING","childOrderStrategies":[{"orderId":100,"status":"WORKING"}]})]).await.unwrap();
     // The direct FILLED copy won: 100 is no longer a target, 99 still is.
     use rustyschwab::execution::ExecutionStore;
     assert_eq!(
@@ -870,7 +870,7 @@ async fn retention_keeps_live_order_links_until_terminal_reconciliation() {
         .reconcile_snapshot(
             "A",
             1,
-            chrono::Utc::now().timestamp_millis(),
+            jiff::Timestamp::now().as_millisecond(),
             json!({}),
             vec![json!({"orderId":123,"status":"FILLED"})],
         )

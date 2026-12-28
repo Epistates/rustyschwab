@@ -340,9 +340,9 @@ impl PaperBroker {
 }
 
 pub(super) fn payload_receipt(payload: &str) -> String {
-    let hash = ring::digest::digest(&ring::digest::SHA256, payload.as_bytes());
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(payload.as_bytes());
     let hex = hash
-        .as_ref()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
@@ -376,8 +376,9 @@ impl PaperBroker {
                 if through_sequence > saved.sequence {
                     return Err(invalid("Archive does not cover requested frontier"));
                 }
+                use sha2::Digest;
                 let mut file = std::fs::File::open(&destination)?;
-                let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+                let mut digest = sha2::Sha256::new();
                 let mut buffer = [0_u8; 65536];
                 loop {
                     let bytes = file.read(&mut buffer)?;
@@ -387,8 +388,7 @@ impl PaperBroker {
                     digest.update(&buffer[..bytes]);
                 }
                 let hash = digest
-                    .finish()
-                    .as_ref()
+                    .finalize()
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<String>();

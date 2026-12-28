@@ -45,7 +45,7 @@ axum = "0.8.9"
 # TLS for the local OAuth callback server (Schwab requires an https
 # callback URL, so the capture server must terminate TLS itself).
 axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 urlencoding = "2.1"
 
 # Serialization
@@ -98,9 +98,7 @@ tracing-opentelemetry = { version = "0.34", default-features = false }
 metrics-opentelemetry = "0.25033"
 
 # Time and date
-chrono = { version = "0.4.46", features = ["serde"] }
-chrono-tz = "0.10"
-humantime-serde = "1.1"
+jiff = { version = "1.1", features = ["serde", "tzdb-bundle-always"] }
 
 # Utilities
 parking_lot = "0.13.0"
@@ -111,7 +109,8 @@ governor = "0.10.4"
 tower = "0.5.3"
 
 # Security - Best-in-class 2026
-ring = "0.17"
+sha2 = "0.11"
+getrandom = "0.4"
 # "aws_lc_rs" feature: the callback server and the streamer name the
 # aws-lc-rs CryptoProvider (post-quantum key exchange by default). rustls
 # 0.23.48 deprecated the ring provider for its lack of post-quantum
@@ -152,7 +151,7 @@ tempfile = "3.27"
 turbomcp = { version = "4.0", default-features = false }
 
 # JSON-Schema for MCP tool parameter schemas (must match turbomcp's schemars version)
-schemars = { version = "1.2.3", features = ["chrono04"] }
+schemars = "1.2.3"
 
 # Shared lint policy; each crate opts in with `[lints] workspace = true`.
 [workspace.lints.rust]

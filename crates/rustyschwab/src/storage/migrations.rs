@@ -344,7 +344,7 @@ pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
             rusqlite::params![
                 migration.version,
                 migration.name,
-                chrono::Utc::now().timestamp_millis()
+                jiff::Timestamp::now().as_millisecond()
             ],
         )
         .map_err(sql)?;
@@ -483,7 +483,7 @@ pub fn audit(
     subject: &str,
     payload: &serde_json::Value,
 ) -> Result<()> {
-    let at = chrono::Utc::now().timestamp_millis();
+    let at = jiff::Timestamp::now().as_millisecond();
     let payload = serde_json::to_string(payload)?;
     if !conn.is_autocommit() {
         if conn.transaction_state(None::<&str>).map_err(sql)? != rusqlite::TransactionState::Write {

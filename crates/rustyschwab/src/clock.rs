@@ -21,22 +21,31 @@
 //!
 //! [`ClientConfig::clock`]: crate::config::ClientConfig::clock
 
-use chrono::{DateTime, TimeDelta, Utc};
-use std::sync::Arc;
+use jiff::{SignedDuration, Timestamp};
+use std::sync::{Arc, LazyLock};
+
+/// The `America/New_York` time zone from the bundled IANA tzdb.
+pub fn new_york() -> &'static jiff::tz::TimeZone {
+    static TZ: LazyLock<jiff::tz::TimeZone> = LazyLock::new(|| {
+        jiff::tz::TimeZone::get("America/New_York")
+            .expect("bundled IANA tzdb contains America/New_York")
+    });
+    &TZ
+}
 
 /// A source of the current time.
 pub trait Clock: std::fmt::Debug + Send + Sync {
     /// The current time.
-    fn now(&self) -> DateTime<Utc>;
+    fn now(&self) -> Timestamp;
 }
 
-/// The system's clock: [`Utc::now`].
+/// The system's clock: [`Timestamp::now`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now()
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
     }
 }
 
@@ -51,12 +60,12 @@ pub(crate) fn system() -> Arc<dyn Clock> {
 /// clock is moved past it.
 #[derive(Debug)]
 pub struct ManualClock {
-    now: parking_lot::Mutex<DateTime<Utc>>,
+    now: parking_lot::Mutex<Timestamp>,
 }
 
 impl ManualClock {
     /// A clock stopped at `at`.
-    pub fn new(at: DateTime<Utc>) -> Self {
+    pub fn new(at: Timestamp) -> Self {
         Self {
             now: parking_lot::Mutex::new(at),
         }
@@ -64,7 +73,7 @@ impl ManualClock {
 
     /// Stop the clock at `at`, which may be earlier than it reads now, as
     /// a system clock is after it steps back.
-    pub fn set(&self, at: DateTime<Utc>) {
+    pub fn set(&self, at: Timestamp) {
         *self.now.lock() = at;
     }
 
@@ -72,17 +81,17 @@ impl ManualClock {
     ///
     /// # Panics
     ///
-    /// If the time it would read is outside the range of [`DateTime`].
-    pub fn advance(&self, by: TimeDelta) {
+    /// If the time it would read is outside the range of [`Timestamp`].
+    pub fn advance(&self, by: SignedDuration) {
         let mut now = self.now.lock();
         *now = now
-            .checked_add_signed(by)
+            .checked_add(by)
             .expect("a manual clock moved outside the range of dates");
     }
 }
 
 impl Clock for ManualClock {
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Timestamp {
         *self.now.lock()
     }
 }
@@ -93,21 +102,26 @@ mod tests {
 
     #[test]
     fn a_manual_clock_reads_what_it_was_set_to_and_moves_only_when_told() {
-        let start = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
+        let start = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
         let clock = ManualClock::new(start);
         assert_eq!(clock.now(), start);
-        clock.advance(TimeDelta::milliseconds(1));
-        assert_eq!(clock.now(), start + TimeDelta::milliseconds(1));
-        clock.advance(TimeDelta::milliseconds(-2));
-        assert_eq!(clock.now(), start - TimeDelta::milliseconds(1));
+        clock.advance(SignedDuration::from_millis(1));
+        assert_eq!(clock.now(), start + SignedDuration::from_millis(1));
+        clock.advance(SignedDuration::from_millis(-2));
+        assert_eq!(clock.now(), start - SignedDuration::from_millis(1));
         clock.set(start);
         assert_eq!(clock.now(), start);
     }
 
     #[test]
     fn the_system_clock_reads_the_system_time() {
-        let before = Utc::now();
+        let before = Timestamp::now();
         let read = SystemClock.now();
-        assert!(before <= read && read <= Utc::now());
+        assert!(before <= read && read <= Timestamp::now());
+    }
+
+    #[test]
+    fn new_york_timezone_loads_from_bundled_tzdb() {
+        assert_eq!(new_york().iana_name(), Some("America/New_York"));
     }
 }

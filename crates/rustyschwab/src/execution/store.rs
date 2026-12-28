@@ -153,7 +153,7 @@ impl ExecutionStore for OrderJournal {
                     &tx,
                     &account,
                     &order,
-                    clock.now().timestamp_millis(),
+                    clock.now().as_millisecond(),
                     &mut activities,
                 )?;
                 tx.commit().map_err(sql)

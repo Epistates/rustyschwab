@@ -210,7 +210,7 @@ async fn reconciliation_keeps_no_order_under_an_id_that_is_not_a_whole_number() 
         .reconcile_snapshot(
             "A",
             1,
-            chrono::Utc::now().timestamp_millis(),
+            jiff::Timestamp::now().as_millisecond(),
             json!({}),
             vec![
                 json!({"orderId": "abc", "status": "WORKING", "tag": "unidentified"}),

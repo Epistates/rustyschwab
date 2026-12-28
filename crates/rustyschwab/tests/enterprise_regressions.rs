@@ -81,8 +81,8 @@ async fn refresh_preserves_original_refresh_token_expiry() {
         .unwrap();
     assert_eq!(old.refresh_token().unwrap(), new.refresh_token().unwrap());
     assert_eq!(
-        new.refresh_token_expires_at.unwrap().timestamp(),
-        old.refresh_token_expires_at.unwrap().timestamp()
+        new.refresh_token_expires_at.unwrap().as_second(),
+        old.refresh_token_expires_at.unwrap().as_second()
     );
 }
 
@@ -101,7 +101,8 @@ async fn a_refresh_token_refreshes_until_it_expires() {
         .await;
     let (client, dir, mut tokens) = client(&server, true);
     let store = FileTokenStore::new(dir.path().join("tokens.json"));
-    tokens.refresh_token_expires_at = Some(chrono::Utc::now() + chrono::Duration::minutes(20));
+    tokens.refresh_token_expires_at =
+        Some(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(20 * 60));
     store.save(&tokens).unwrap();
     client.auth_manager().ensure_valid_tokens().await.unwrap();
     assert_eq!(
@@ -110,9 +111,10 @@ async fn a_refresh_token_refreshes_until_it_expires() {
     );
 
     let mut expired = store.load().unwrap();
-    expired.expires_at = chrono::Utc::now() - chrono::Duration::minutes(1);
-    expired.refresh_token_expires_at = Some(chrono::Utc::now() - chrono::Duration::minutes(1));
-    expired.issued_at += chrono::Duration::seconds(1);
+    expired.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60);
+    expired.refresh_token_expires_at =
+        Some(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60));
+    expired.issued_at += jiff::SignedDuration::from_secs(1);
     store.save(&expired).unwrap();
     let error = client
         .auth_manager()
@@ -630,8 +632,8 @@ async fn concurrent_managers_share_refresh_and_persist_rotation() {
         .unwrap();
     assert_eq!(saved.refresh_token().unwrap(), "rotated_refresh");
     assert_eq!(
-        saved.refresh_token_expires_at.unwrap().timestamp(),
-        old.refresh_token_expires_at.unwrap().timestamp()
+        saved.refresh_token_expires_at.unwrap().as_second(),
+        old.refresh_token_expires_at.unwrap().as_second()
     );
     assert_eq!(a.get_access_token().await.unwrap(), "new_access");
     assert_eq!(b.get_access_token().await.unwrap(), "new_access");
@@ -1305,14 +1307,14 @@ async fn readiness_counts_a_baseline_past_its_age_to_the_millisecond() {
         .reconcile_snapshot(
             "A",
             1,
-            reconciled_at.timestamp_millis(),
+            reconciled_at.as_millisecond(),
             serde_json::json!({"securitiesAccount": {"positions": []}}),
             vec![],
         )
         .await
         .unwrap();
     for (age_ms, unreconciled) in [(-1, 1), (0, 0), (5_000, 0), (5_001, 1)] {
-        clock.set(reconciled_at + chrono::TimeDelta::milliseconds(age_ms));
+        clock.set(reconciled_at + jiff::SignedDuration::from_millis(age_ms));
         let readiness = client.readiness(&["A".into()], 5_000).await.unwrap();
         assert_eq!(readiness.unreconciled_accounts, unreconciled, "{age_ms} ms");
         assert_eq!(readiness.oldest_baseline_age_ms, Some(age_ms.max(0)));
@@ -1326,7 +1328,7 @@ async fn a_reconciliation_pass_starts_at_the_clients_clock() {
     use rustyschwab::clock::{Clock, ManualClock};
     let server = MockServer::start().await;
     let clock = std::sync::Arc::new(ManualClock::new(
-        chrono::DateTime::from_timestamp_millis(1_767_628_800_123).unwrap(),
+        jiff::Timestamp::from_millisecond(1_767_628_800_123).unwrap(),
     ));
     let (client, _dir, _) =
         common::mock_client_with(&server, false, |config| config.client.clock = clock.clone());
@@ -1342,14 +1344,14 @@ async fn a_reconciliation_pass_starts_at_the_clients_clock() {
         .await;
     let report = client.reconcile_account("hash", 1).await.unwrap();
     assert!(report.reconciled);
-    assert_eq!(report.started_at, clock.now().timestamp_millis());
+    assert_eq!(report.started_at, clock.now().as_millisecond());
     let state = client
         .execution_store()
         .account_state("hash")
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(state.observed_at, clock.now().timestamp_millis());
+    assert_eq!(state.observed_at, clock.now().as_millisecond());
 }
 
 /// After a complete pass, the order list covers only the time since it (less
@@ -1384,7 +1386,7 @@ async fn incremental_reconciliation_narrows_the_window_and_skips_listed_targets(
         .expect(1)
         .mount(&server)
         .await;
-    let since = chrono::Utc::now() - chrono::Duration::hours(1);
+    let since = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
     let report = client
         .reconcile_account_with_options(
             "hash",
@@ -1397,7 +1399,7 @@ async fn incremental_reconciliation_narrows_the_window_and_skips_listed_targets(
         .await
         .unwrap();
     assert!(report.reconciled);
-    assert!(report.started_at >= since.timestamp_millis());
+    assert!(report.started_at >= since.as_millisecond());
     let list = server
         .received_requests()
         .await
@@ -1412,10 +1414,10 @@ async fn incremental_reconciliation_narrows_the_window_and_skips_listed_targets(
         .unwrap()
         .1
         .into_owned();
-    let from = chrono::DateTime::parse_from_rfc3339(&from).unwrap();
+    let from = from.parse::<jiff::Timestamp>().unwrap();
     let expected = since - SINCE_OVERLAP;
     assert!(
-        (from.timestamp_millis() - expected.timestamp_millis()).abs() < 1000,
+        (from.as_millisecond() - expected.as_millisecond()).abs() < 1000,
         "window starts {from}, expected {expected}"
     );
     server.verify().await;
@@ -1468,7 +1470,7 @@ async fn the_daily_loss_limit_refuses_orders_until_transfers_can_be_read() {
         .respond_with(ResponseTemplate::new(500))
         .mount_as_scoped(&server)
         .await;
-    let since = Some(chrono::Utc::now() - chrono::Duration::hours(1));
+    let since = Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1));
     let options = || ReconciliationOptions {
         since,
         ..Default::default()

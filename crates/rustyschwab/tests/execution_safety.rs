@@ -4,7 +4,7 @@
 //! they can actually do.
 mod common;
 
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 use rustyschwab::{
     clock::Clock,
     coordination::Coordinator,
@@ -786,7 +786,7 @@ async fn a_baseline_is_trusted_for_exactly_its_age_limit() {
     let reconciled_at = clock.now();
     journal
         .database()
-        .reconcile_snapshot("A", 1, reconciled_at.timestamp_millis(), funded(), vec![])
+        .reconcile_snapshot("A", 1, reconciled_at.as_millisecond(), funded(), vec![])
         .await
         .unwrap();
     common::common_stock(journal.database(), &["AAPL"]);
@@ -805,7 +805,7 @@ async fn a_baseline_is_trusted_for_exactly_its_age_limit() {
         (5_000, true),
         (5_001, false),
     ] {
-        clock.set(reconciled_at + TimeDelta::milliseconds(age_ms));
+        clock.set(reconciled_at + SignedDuration::from_millis(age_ms));
         let judged = risk.check("A", &buy, None).await;
         if trusted {
             assert!(judged.is_ok(), "{age_ms} ms: {judged:?}");
@@ -829,17 +829,17 @@ async fn a_screened_instrument_type_is_kept_for_exactly_an_hour() {
     let screened_at = clock.now();
     journal
         .database()
-        .reconcile_snapshot("A", 1, screened_at.timestamp_millis(), funded(), vec![])
+        .reconcile_snapshot("A", 1, screened_at.as_millisecond(), funded(), vec![])
         .await
         .unwrap();
     common::common_stock(journal.database(), &["AAPL"]);
     let risk = risk(&journal, limits());
     let buy = order("BUY", "AAPL", 1, "10");
     for (after_ms, kept) in [(3_599_999, true), (3_600_000, true), (3_600_001, false)] {
-        clock.set(screened_at + TimeDelta::milliseconds(after_ms));
+        clock.set(screened_at + SignedDuration::from_millis(after_ms));
         journal
             .database()
-            .reconcile_snapshot("A", 1, clock.now().timestamp_millis(), funded(), vec![])
+            .reconcile_snapshot("A", 1, clock.now().as_millisecond(), funded(), vec![])
             .await
             .unwrap();
         let judged = risk.check("A", &buy, None).await;
@@ -1546,7 +1546,7 @@ async fn a_clock_step_back_delays_requests_by_a_window_at_most() {
         Duration::from_secs(1),
         "the full burst is still counted, for one second from now"
     );
-    clock.advance(TimeDelta::from_std(wait).unwrap());
+    clock.advance(SignedDuration::try_from(wait).unwrap());
     assert_eq!(db.quota("credential", 2, 2).await.unwrap(), Duration::ZERO);
 }
 
@@ -1679,7 +1679,7 @@ async fn only_a_lapsed_approval_can_be_granted_again() {
     let dir = tempfile::tempdir().unwrap();
     let journal = common::stopped_journal(dir.path().join("audit.json"));
     let digest = "a".repeat(64);
-    let later = || journal.database().clock().now().timestamp() + 600;
+    let later = || journal.database().clock().now().as_second() + 600;
     journal
         .approve("desk", &digest, "operator", later())
         .await
@@ -1718,7 +1718,7 @@ async fn an_approval_names_the_operator_who_granted_it() {
     let dir = tempfile::tempdir().unwrap();
     let journal = common::stopped_journal(dir.path().join("audit.json"));
     let digest = "c".repeat(64);
-    let later = || journal.database().clock().now().timestamp() + 600;
+    let later = || journal.database().clock().now().as_second() + 600;
     assert_eq!(journal.approval_operator(&digest).await.unwrap(), None);
     journal
         .approve("desk", &digest, "alice", later())
@@ -1757,7 +1757,7 @@ async fn an_approval_needs_another_operator_a_digest_and_an_expiry_within_the_ho
     let journal = common::stopped_journal(dir.path().join("audit.json"));
     let digest = "d".repeat(64);
     let (short, long, not_hex) = ("d".repeat(63), "d".repeat(65), "g".repeat(64));
-    let now = journal.database().clock().now().timestamp();
+    let now = journal.database().clock().now().as_second();
     for (case, (operator, digest, expires_at)) in [
         ("desk", &digest, now + 600),
         (" ", &digest, now + 600),
@@ -1824,7 +1824,7 @@ async fn intents_awaiting_approval_are_recorded_with_their_state() {
             "desk",
             &digest,
             "operator",
-            journal.database().clock().now().timestamp() + 600,
+            journal.database().clock().now().as_second() + 600,
         )
         .await
         .unwrap();
@@ -1866,7 +1866,7 @@ async fn an_intent_reads_as_lapsed_or_revoked() {
             .await
             .unwrap();
     }
-    let later = journal.database().clock().now().timestamp() + 600;
+    let later = journal.database().clock().now().as_second() + 600;
     for digest in [&lapsed, &spent] {
         journal
             .approve("desk", digest, "operator", later)
@@ -2448,7 +2448,7 @@ async fn a_state_file_that_cannot_take_a_write_is_unhealthy() {
 async fn approval_digest_validation_and_refund_hardening() {
     let dir = tempfile::tempdir().unwrap();
     let journal = common::stopped_journal(dir.path().join("orders.json"));
-    let expires = journal.database().clock().now().timestamp() + 60;
+    let expires = journal.database().clock().now().as_second() + 60;
     let upper = "A".repeat(64);
     let lower = "a".repeat(64);
     // approve() and revoke_approval() reject uppercase hex and arbitrary strings.

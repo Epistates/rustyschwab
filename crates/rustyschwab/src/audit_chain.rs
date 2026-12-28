@@ -25,6 +25,7 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Separates this hash from any other use of SHA-256 over the same bytes;
 /// bump the suffix if the encoding ever changes.
@@ -64,7 +65,7 @@ fn row_hash(
     subject: &str,
     payload: &str,
 ) -> String {
-    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut context = Sha256::new();
     for field in [
         DOMAIN,
         prev_hash.as_bytes(),
@@ -74,10 +75,10 @@ fn row_hash(
         subject.as_bytes(),
         payload.as_bytes(),
     ] {
-        context.update(&(field.len() as u64).to_be_bytes());
+        context.update((field.len() as u64).to_be_bytes());
         context.update(field);
     }
-    hex(context.finish().as_ref())
+    hex(&context.finalize())
 }
 
 /// The hash the next row builds on: the newest row's, else the anchor's,

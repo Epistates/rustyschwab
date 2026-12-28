@@ -141,7 +141,7 @@ impl EncryptedToken {
 ///
 /// # Security
 ///
-/// Uses `ring::rand::SystemRandom` (OS-provided CSPRNG)
+/// Uses the OS-provided CSPRNG (`getrandom`)
 ///
 /// # Returns
 ///
@@ -152,11 +152,8 @@ impl EncryptedToken {
 /// Returns `AuthError::EncryptionFailed` if the cryptographic RNG is unavailable,
 /// which may indicate a compromised or misconfigured system.
 pub fn generate_random_key() -> Result<Zeroizing<[u8; KEY_SIZE]>> {
-    use ring::rand::{SecureRandom, SystemRandom};
-
-    let rng = SystemRandom::new();
     let mut key = Zeroizing::new([0u8; KEY_SIZE]);
-    rng.fill(&mut *key).map_err(|_| {
+    getrandom::fill(&mut *key).map_err(|_| {
         Error::Auth(AuthError::EncryptionFailed(
             "Cryptographic RNG unavailable - system may be compromised".to_string(),
         ))

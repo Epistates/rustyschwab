@@ -241,7 +241,7 @@ fn save_order(c: &Connection, order: &PaperOrder) -> Result<()> {
 }
 fn effective_clock(mut clock: Clock, config: &PaperConfig) -> Result<Clock> {
     if config.clock == PaperClockMode::Wall {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         if now < clock.at_ms {
             return Err(corrupt("Wall clock moved backwards"));
         }
@@ -784,7 +784,7 @@ impl PaperBroker {
                 let tx = c
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(sql)?;
-                let now = this.journal.database().clock().now().timestamp_millis();
+                let now = this.journal.database().clock().now().as_millisecond();
                 check_admission(&tx, fence.as_ref(), this.is_draining(), now)?;
                 let mut clock = effective_clock(get(&tx, "paper_clock")?, &this.config)?;
                 let tag = request
@@ -1307,13 +1307,12 @@ impl PaperBroker {
     }
     /// The venue's time: the wall clock in wall mode, the replayed clock in
     /// replay mode (a backtest lives in its own past).
-    pub async fn venue_time(&self) -> Result<chrono::DateTime<chrono::Utc>> {
+    pub async fn venue_time(&self) -> Result<jiff::Timestamp> {
         let config = self.config.clone();
         let at_ms = self
             .db_read(move |c| Ok(effective_clock(get(c, "paper_clock")?, &config)?.at_ms))
             .await?;
-        chrono::DateTime::from_timestamp_millis(at_ms)
-            .ok_or_else(|| corrupt("Venue clock out of range"))
+        jiff::Timestamp::from_millisecond(at_ms).map_err(|_| corrupt("Venue clock out of range"))
     }
     pub async fn market_session(&self) -> Result<(String, bool)> {
         self.db_read(|c| {
@@ -1466,7 +1465,7 @@ fn apply_in(
             .checked_add(1)
             .filter(|n| *n <= i64::MAX as u64)
             .ok_or_else(|| corrupt("Event sequence exhausted"))?;
-        event.at_ms = chrono::Utc::now().timestamp_millis();
+        event.at_ms = jiff::Timestamp::now().as_millisecond();
     }
     let payload = encode(&canonical_json(&serde_json::to_value(&event)?))?;
     let prior: Option<(String, String)> = tx
@@ -1488,7 +1487,7 @@ fn apply_in(
         return Ok(result);
     }
     if config.clock == PaperClockMode::Wall {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         if event.at_ms > now || now - event.at_ms > config.quote_max_age_ms {
             return Err(invalid("Live paper event is stale or future dated"));
         }
@@ -1534,8 +1533,8 @@ fn apply_in(
             if *source_at_ms < 0
                 || *source_at_ms > clock.at_ms
                 || (config.clock == PaperClockMode::Wall
-                    && chrono::Utc::now()
-                        .timestamp_millis()
+                    && jiff::Timestamp::now()
+                        .as_millisecond()
                         .checked_sub(*source_at_ms)
                         .is_none_or(|age| age < 0 || age > config.quote_max_age_ms))
                 || !clock.open

@@ -17,7 +17,7 @@
 
 use crate::error::{AuthError, Error};
 use crate::security::{EncryptedToken, generate_random_key, read_private_file, secure_file_write};
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::path::PathBuf;
@@ -129,14 +129,14 @@ pub struct TokenSet {
     pub expires_in: i64,
     pub scope: String,
 
-    #[serde(with = "chrono::serde::ts_seconds")]
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "jiff::fmt::serde::timestamp::second::required")]
+    pub expires_at: Timestamp,
 
-    #[serde(with = "chrono::serde::ts_seconds")]
-    pub issued_at: DateTime<Utc>,
+    #[serde(with = "jiff::fmt::serde::timestamp::second::required")]
+    pub issued_at: Timestamp,
 
-    #[serde(with = "chrono::serde::ts_seconds_option", default)]
-    pub refresh_token_expires_at: Option<DateTime<Utc>>,
+    #[serde(with = "jiff::fmt::serde::timestamp::second::optional", default)]
+    pub refresh_token_expires_at: Option<Timestamp>,
 }
 
 impl TokenSet {
@@ -148,7 +148,7 @@ impl TokenSet {
         token_type: String,
         expires_in: i64,
         scope: String,
-        issued_at: DateTime<Utc>,
+        issued_at: Timestamp,
     ) -> Self {
         Self::from_secrets(
             SecretString::from(access_token),
@@ -170,13 +170,13 @@ impl TokenSet {
         token_type: String,
         expires_in: i64,
         scope: String,
-        issued_at: DateTime<Utc>,
+        issued_at: Timestamp,
     ) -> Self {
-        // `chrono` panics on a duration or sum out of range, and the lifetime
-        // comes from the token endpoint: bound it. Schwab's is 30 minutes.
+        // Bound the lifetime that comes from the token endpoint so date
+        // arithmetic never overflows. Schwab's is 30 minutes.
         // Normalize `issued_at` to whole seconds so in-memory equality checks
-        // never drift against `ts_seconds`-persisted copies.
-        let issued_at = DateTime::from_timestamp(issued_at.timestamp(), 0).unwrap_or(issued_at);
+        // never drift against second-precision persisted copies.
+        let issued_at = Timestamp::from_second(issued_at.as_second()).unwrap_or(issued_at);
         let expires_in = expires_in.clamp(0, MAX_ACCESS_TOKEN_LIFETIME_SECS);
         Self {
             access_token: Some(access_token),
@@ -185,9 +185,9 @@ impl TokenSet {
             token_type,
             expires_in,
             scope,
-            expires_at: issued_at + chrono::Duration::seconds(expires_in),
+            expires_at: issued_at + SignedDuration::from_secs(expires_in),
             issued_at,
-            refresh_token_expires_at: Some(issued_at + chrono::Duration::days(7)),
+            refresh_token_expires_at: Some(issued_at + SignedDuration::from_hours(7 * 24)),
         }
     }
 
@@ -219,12 +219,12 @@ impl TokenSet {
     }
 
     pub fn is_valid(&self) -> bool {
-        self.is_valid_at(Utc::now())
+        self.is_valid_at(Timestamp::now())
     }
 
     /// Check if token is valid at a specific time, with clock skew tolerance.
-    pub fn is_valid_at(&self, now: DateTime<Utc>) -> bool {
-        let tolerance = chrono::Duration::seconds(CLOCK_SKEW_TOLERANCE_SECS);
+    pub fn is_valid_at(&self, now: Timestamp) -> bool {
+        let tolerance = SignedDuration::from_secs(CLOCK_SKEW_TOLERANCE_SECS);
         now < (self.expires_at + tolerance)
     }
 
@@ -249,19 +249,19 @@ impl TokenSet {
             return true;
         }
         let clamped = buffer_seconds.max(0);
-        let refresh_time = self.expires_at - chrono::Duration::seconds(clamped);
-        Utc::now() >= refresh_time
+        let refresh_time = self.expires_at - SignedDuration::from_secs(clamped);
+        Timestamp::now() >= refresh_time
     }
 
     /// When the refresh token expires: the recorded time, or seven days after
     /// issue for token sets written before it was recorded.
-    pub fn refresh_expiry(&self) -> DateTime<Utc> {
+    pub fn refresh_expiry(&self) -> Timestamp {
         self.refresh_token_expires_at
-            .unwrap_or(self.issued_at + chrono::Duration::days(7))
+            .unwrap_or(self.issued_at + SignedDuration::from_hours(7 * 24))
     }
 
     pub fn refresh_token_expired(&self) -> bool {
-        Utc::now() >= self.refresh_expiry()
+        Timestamp::now() >= self.refresh_expiry()
     }
 }
 
@@ -695,7 +695,7 @@ mod tests {
                 "Bearer".into(),
                 expires_in,
                 String::new(),
-                Utc::now(),
+                Timestamp::now(),
             );
             assert_eq!(tokens.expires_in, MAX_ACCESS_TOKEN_LIFETIME_SECS);
             assert!(tokens.is_valid());
@@ -707,7 +707,7 @@ mod tests {
             "Bearer".into(),
             1800,
             String::new(),
-            Utc::now(),
+            Timestamp::now(),
         );
         assert_eq!(ordinary.expires_in, 1800);
 
@@ -718,7 +718,7 @@ mod tests {
             "Bearer".into(),
             -50,
             String::new(),
-            Utc::now(),
+            Timestamp::now(),
         );
         assert_eq!(negative.expires_in, 0);
         assert!(negative.needs_refresh(i64::MAX));
@@ -794,7 +794,7 @@ mod tests {
             "Bearer".to_string(),
             1800,
             "api".to_string(),
-            Utc::now(),
+            Timestamp::now(),
         )
     }
 

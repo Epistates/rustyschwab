@@ -18,12 +18,11 @@ pub use headers::{create_basic_header, create_bearer_header};
 
 use crate::error::AuthError;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL};
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use parking_lot::RwLock;
-use ring::rand::SecureRandom;
-use ring::{digest, rand as ring_rand};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -50,7 +49,7 @@ pub enum TokenNotification {
 }
 
 /// A token set's issue time and why the token endpoint refused it.
-type Refused = (DateTime<Utc>, String);
+type Refused = (Timestamp, String);
 
 /// A started authorization's state as another process can check it.
 #[derive(Serialize, Deserialize)]
@@ -59,8 +58,7 @@ struct PendingState {
     created_at: i64,
 }
 fn state_digest(state: &str) -> String {
-    digest::digest(&digest::SHA256, state.as_bytes())
-        .as_ref()
+    Sha256::digest(state.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -300,7 +298,7 @@ fn seconds<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::
 }
 
 impl TokenResponse {
-    fn into_token_set(self, issued_at: DateTime<Utc>) -> TokenSet {
+    fn into_token_set(self, issued_at: Timestamp) -> TokenSet {
         TokenSet::from_secrets(
             self.access_token,
             self.refresh_token.unwrap_or_else(|| SecretString::from("")),
@@ -704,7 +702,7 @@ impl AuthManager {
             let mut current = self.tokens.write();
             if current
                 .as_ref()
-                .is_none_or(|t| stored.issued_at.timestamp() > t.issued_at.timestamp())
+                .is_none_or(|t| stored.issued_at.as_second() > t.issued_at.as_second())
             {
                 *current = Some(stored);
             }
@@ -726,11 +724,11 @@ impl AuthManager {
         } else if old.is_valid() && !old.needs_refresh(self.config.refresh_buffer_seconds) {
             return Ok(());
         }
-        let remaining = (old
+        let remaining = old
             .refresh_token_expires_at
-            .unwrap_or(old.issued_at + Duration::days(7))
-            - Utc::now())
-        .num_seconds();
+            .unwrap_or(old.issued_at + SignedDuration::from_hours(7 * 24))
+            .duration_since(Timestamp::now())
+            .as_secs();
         // A refresh token in its last hour still refreshes: refusing it would
         // fail every call from the moment the access token lapses until the
         // refresh token does. `TokenNotification::RefreshTokenExpiring` is the
@@ -756,7 +754,7 @@ impl AuthManager {
         // seven-day lifetime, even if the returned credential string changes.
         new_tokens.refresh_token_expires_at = Some(
             old.refresh_token_expires_at
-                .unwrap_or(old.issued_at + Duration::days(7)),
+                .unwrap_or(old.issued_at + SignedDuration::from_hours(7 * 24)),
         );
         // The tokens are live the moment Schwab issues them: use them now and
         // persist second. A store that fails (a locked keychain, a full disk)
@@ -798,7 +796,7 @@ impl AuthManager {
         // process sharing this token file is still checked against it.
         let pending = serde_json::to_vec(&PendingState {
             state_sha256: state_digest(&state),
-            created_at: Utc::now().timestamp_millis(),
+            created_at: Timestamp::now().as_millisecond(),
         })
         .map_err(|e| AuthError::OAuthFlow(e.to_string()))?;
         let path = self.pending_state_path();
@@ -912,7 +910,7 @@ impl AuthManager {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .ok_or_else(refused)?;
-        let age = Utc::now().timestamp_millis() - stored.created_at;
+        let age = Timestamp::now().as_millisecond() - stored.created_at;
         if stored.state_sha256 != state_digest(supplied)
             || !(0..AUTHORIZATION_TTL.as_millis() as i64).contains(&age)
         {
@@ -1021,7 +1019,7 @@ impl AuthManager {
         let client = self.client.read().clone();
         // Lifetimes count from the request, not the reply: a slow or retried
         // exchange must not make the tokens look longer-lived than they are.
-        let requested_at = Utc::now();
+        let requested_at = Timestamp::now();
         let token_response =
             post_oauth_token(&client, &self.config, &form_params, OAuthGrant::AuthCode).await?;
 
@@ -1041,7 +1039,7 @@ impl AuthManager {
         debug!("Refreshing access token");
 
         let client = self.client.read().clone();
-        let requested_at = Utc::now();
+        let requested_at = Timestamp::now();
         let mut token_response = post_oauth_token(
             &client,
             &self.config,
@@ -1085,7 +1083,7 @@ impl AuthManager {
                     .read()
                     .as_ref()
                     .and_then(|t| t.refresh_token_expires_at)
-                    .map(|t| (t - Utc::now()).num_seconds());
+                    .map(|t| t.duration_since(Timestamp::now()).as_secs());
                 if let Some(remaining) = remaining {
                     // Each hour of the last twelve notifies once; expiry is
                     // its own bucket, so the last hour's notice does not
@@ -1418,9 +1416,8 @@ impl AuthManager {
 
     fn generate_code_verifier() -> AuthResult<String> {
         // 43-128 chars, use 32 bytes random then base64url encode without padding
-        let rng = ring_rand::SystemRandom::new();
         let mut bytes = [0u8; 32];
-        rng.fill(&mut bytes).map_err(|_| {
+        getrandom::fill(&mut bytes).map_err(|_| {
             AuthError::OAuthFlow(
                 "Failed to generate PKCE verifier - cryptographic RNG unavailable".to_string(),
             )
@@ -1429,8 +1426,8 @@ impl AuthManager {
     }
 
     fn code_challenge_s256(verifier: &str) -> String {
-        let digest = digest::digest(&digest::SHA256, verifier.as_bytes());
-        BASE64_URL.encode(digest.as_ref())
+        let digest = Sha256::digest(verifier.as_bytes());
+        BASE64_URL.encode(digest)
     }
 }
 
@@ -1501,7 +1498,7 @@ mod tests {
             "Bearer".into(),
             1800,
             "".into(),
-            Utc::now(),
+            Timestamp::now(),
         );
         FileTokenStore::new(config.tokens_file.clone())
             .save(&fresh)

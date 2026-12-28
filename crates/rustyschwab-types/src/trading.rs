@@ -46,7 +46,7 @@
 
 use crate::common::{AccountsInstrument, AssetType, PutCall};
 use crate::validation::{ValidationError, ValidationError as VE, ValidationErrorKind as K};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use std::collections::HashMap;
@@ -698,10 +698,18 @@ pub struct OrderSubmitResponse {
 pub struct OrdersParams {
     /// No orders entered before this instant are returned.
     #[serde(serialize_with = "crate::common::serialize_timestamp")]
-    pub from_entered_time: DateTime<Utc>,
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "crate::common::jiff_schema::TimestampSchema")
+    )]
+    pub from_entered_time: Timestamp,
     /// No orders entered after this instant are returned.
     #[serde(serialize_with = "crate::common::serialize_timestamp")]
-    pub to_entered_time: DateTime<Utc>,
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "crate::common::jiff_schema::TimestampSchema")
+    )]
+    pub to_entered_time: Timestamp,
     /// Page size (≥ 1); Schwab's default is 3000.
     pub max_results: Option<u32>,
     /// Only orders in this status.
@@ -710,7 +718,7 @@ pub struct OrdersParams {
 
 impl OrdersParams {
     /// Every order entered in the window, in Schwab's default page size.
-    pub fn new(from_entered_time: DateTime<Utc>, to_entered_time: DateTime<Utc>) -> Self {
+    pub fn new(from_entered_time: Timestamp, to_entered_time: Timestamp) -> Self {
         Self {
             from_entered_time,
             to_entered_time,
@@ -1010,10 +1018,18 @@ pub struct TransactionInstrument {
 pub struct TransactionsParams {
     /// No transactions before this instant are returned.
     #[serde(serialize_with = "crate::common::serialize_timestamp")]
-    pub start_date: DateTime<Utc>,
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "crate::common::jiff_schema::TimestampSchema")
+    )]
+    pub start_date: Timestamp,
     /// No transactions after this instant are returned.
     #[serde(serialize_with = "crate::common::serialize_timestamp")]
-    pub end_date: DateTime<Utc>,
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "crate::common::jiff_schema::TimestampSchema")
+    )]
+    pub end_date: Timestamp,
     /// Transaction categories to include (at least one). Serializes as the
     /// comma-joined list the query string takes; deserializes from that or
     /// from a JSON array.
@@ -1029,8 +1045,8 @@ pub struct TransactionsParams {
 impl TransactionsParams {
     /// Every transaction of the given types in the window.
     pub fn new(
-        start_date: DateTime<Utc>,
-        end_date: DateTime<Utc>,
+        start_date: Timestamp,
+        end_date: Timestamp,
         types: impl IntoIterator<Item = TransactionType>,
     ) -> Self {
         Self {
@@ -1178,14 +1194,22 @@ pub struct OrderRequest {
         deserialize_with = "crate::common::deserialize_optional_timestamp",
         serialize_with = "crate::common::serialize_optional_timestamp"
     )]
-    pub release_time: Option<DateTime<Utc>>,
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::common::jiff_schema::TimestampSchema>")
+    )]
+    pub release_time: Option<Timestamp>,
     /// Cancel the order at this time if it has not filled.
     #[serde(
         default,
         deserialize_with = "crate::common::deserialize_optional_timestamp",
         serialize_with = "crate::common::serialize_optional_timestamp"
     )]
-    pub cancel_time: Option<DateTime<Utc>>,
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::common::jiff_schema::TimestampSchema>")
+    )]
+    pub cancel_time: Option<Timestamp>,
     /// The price at which a conditional order activates.
     #[serde(
         default,
@@ -1296,18 +1320,17 @@ impl TryFrom<&Order> for OrderRequest {
                     .map_err(|e| e.within(&format!("childOrderStrategies[{i}]")))?,
             );
         }
-        let time = |field: &str,
-                    value: &Option<String>|
-         -> Result<Option<DateTime<Utc>>, ValidationError> {
-            value
-                .as_deref()
-                .map(|t| {
-                    crate::common::parse_schwab_time(t).map_err(|e| {
-                        VE::new(K::Structure, Some(field), format!("Invalid {field}: {e}"))
+        let time =
+            |field: &str, value: &Option<String>| -> Result<Option<Timestamp>, ValidationError> {
+                value
+                    .as_deref()
+                    .map(|t| {
+                        crate::common::parse_schwab_time(t).map_err(|e| {
+                            VE::new(K::Structure, Some(field), format!("Invalid {field}: {e}"))
+                        })
                     })
-                })
-                .transpose()
-        };
+                    .transpose()
+            };
         Ok(Self {
             session: order.session,
             duration: order.duration,

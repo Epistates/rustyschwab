@@ -21,7 +21,7 @@
 
 mod common;
 
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rustyschwab::types::accounts::{Account, AccountNumberHash, UserPreferences};
 use rustyschwab::types::common::schwab_timestamp as iso;
 use rustyschwab::types::market_data::{
@@ -389,9 +389,9 @@ fn market_data_endpoints() -> Vec<Endpoint> {
 /// Endpoints that need an account hash; `orders` / `transactions` also
 /// seed the single-item lookups when the account has any.
 fn account_endpoints(hash: &str) -> Vec<Endpoint> {
-    let now = Utc::now();
-    let orders_from = iso(now - Duration::days(60));
-    let tx_from = iso(now - Duration::days(30));
+    let now = Timestamp::now();
+    let orders_from = iso(now - SignedDuration::from_hours(60 * 24));
+    let tx_from = iso(now - SignedDuration::from_hours(30 * 24));
     let to = iso(now);
     vec![
         endpoint(
@@ -654,7 +654,7 @@ async fn live_shapes_match_fixtures() {
     };
 
     let report = Report {
-        generated_at: iso(Utc::now()),
+        generated_at: iso(Timestamp::now()),
         mode: match mode {
             Mode::Check => "check",
             Mode::Record => "record",

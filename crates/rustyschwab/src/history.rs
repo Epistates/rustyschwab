@@ -25,10 +25,10 @@
 //! # Ok(()) }
 //! ```
 use crate::client::SchwabClient;
+use crate::clock::new_york;
 use crate::error::{Error, Result};
 use crate::storage::sql;
-use chrono::{TimeZone, Utc};
-use chrono_tz::America::New_York;
+use jiff::{Timestamp, ToSpan};
 use rusqlite::{Connection, OptionalExtension, params};
 use rustyschwab_types::market_data::{
     Candle, FrequencyType, PeriodType, PriceHistoryParams, PriceHistoryResponse,
@@ -301,7 +301,7 @@ impl HistoryStore {
         source: &dyn HistorySource,
         request: &HistoryRequest,
     ) -> Result<PriceHistoryResponse> {
-        self.load_at(source, request, Utc::now().timestamp_millis())
+        self.load_at(source, request, Timestamp::now().as_millisecond())
             .await
     }
 
@@ -610,20 +610,18 @@ fn initialize(path: &Path) -> Result<Connection> {
 /// Midnight in New York on the date `at_ms` falls on, in epoch milliseconds.
 #[cfg(test)]
 fn new_york_midnight(at_ms: i64) -> Result<i64> {
-    let date = New_York
-        .timestamp_millis_opt(at_ms)
-        .single()
-        .ok_or_else(|| Error::InvalidParameter(format!("time {at_ms} is out of range")))?
-        .date_naive();
+    let date = Timestamp::from_millisecond(at_ms)
+        .map_err(|_| Error::InvalidParameter(format!("time {at_ms} is out of range")))?
+        .to_zoned_datetime(new_york().clone())
+        .date();
     midnight_of(date)
 }
 
-fn midnight_of(date: chrono::NaiveDate) -> Result<i64> {
-    New_York
-        .from_local_datetime(&date.and_time(chrono::NaiveTime::MIN))
-        .earliest()
-        .map(|midnight| midnight.timestamp_millis())
-        .ok_or_else(|| Error::InvalidParameter(format!("no New York midnight on {date}")))
+fn midnight_of(date: jiff::civil::Date) -> Result<i64> {
+    date.at(0, 0, 0, 0)
+        .to_zoned_datetime(new_york().clone())
+        .map(|midnight| midnight.timestamp().as_millisecond())
+        .map_err(|_| Error::InvalidParameter(format!("no New York midnight on {date}")))
 }
 
 /// The instant before which `bars` are final at `now_ms`: the start of the
@@ -631,17 +629,15 @@ fn midnight_of(date: chrono::NaiveDate) -> Result<i64> {
 /// month for weekly and monthly ones, since a weekly or monthly bar that
 /// began before today is still accumulating.
 fn settled_before(bars: BarSize, now_ms: i64) -> Result<i64> {
-    use chrono::Datelike;
-    let today = New_York
-        .timestamp_millis_opt(now_ms)
-        .single()
-        .ok_or_else(|| Error::InvalidParameter(format!("time {now_ms} is out of range")))?
-        .date_naive();
+    let today = Timestamp::from_millisecond(now_ms)
+        .map_err(|_| Error::InvalidParameter(format!("time {now_ms} is out of range")))?
+        .to_zoned_datetime(new_york().clone())
+        .date();
     let first_open_day = match bars.frequency_type {
-        FrequencyType::Weekly => {
-            today - chrono::Duration::days(i64::from(today.weekday().num_days_from_monday()))
-        }
-        FrequencyType::Monthly => today.with_day(1).unwrap_or(today),
+        FrequencyType::Weekly => today
+            .checked_sub(i64::from(today.weekday().to_monday_zero_offset()).days())
+            .map_err(|_| Error::InvalidParameter(format!("date {today} is out of range")))?,
+        FrequencyType::Monthly => today.first_of_month(),
         _ => today,
     };
     midnight_of(first_open_day)

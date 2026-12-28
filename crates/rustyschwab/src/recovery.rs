@@ -1,6 +1,6 @@
 //! Restartable account recovery worker. Consumers can subscribe to readiness.
 use crate::{SchwabClient, error::Result, reconciliation::ReconciliationOptions};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -54,8 +54,8 @@ impl RecoveryWorker {
         });
         let task = tokio::spawn(async move {
             // Start of each account's last complete scan, and of its last full one.
-            let mut since: HashMap<String, DateTime<Utc>> = HashMap::new();
-            let mut full: HashMap<String, DateTime<Utc>> = HashMap::new();
+            let mut since: HashMap<String, Timestamp> = HashMap::new();
+            let mut full: HashMap<String, Timestamp> = HashMap::new();
             loop {
                 let mut pending = Vec::new();
                 for account in &accounts {
@@ -67,7 +67,8 @@ impl RecoveryWorker {
                         .flatten()
                         .map_or(generation, |s| s.generation.max(generation));
                     let rescan = full.get(account).is_none_or(|at| {
-                        (client.clock().now() - *at).to_std().unwrap_or_default()
+                        std::time::Duration::try_from(client.clock().now().duration_since(*at))
+                            .unwrap_or_default()
                             >= FULL_RESCAN_EVERY
                     });
                     let options = ReconciliationOptions {
@@ -99,8 +100,8 @@ impl RecoveryWorker {
                         // The scan completed, so the window may advance even
                         // if intents remain unresolved: they widen it anyway.
                         Ok(report) => {
-                            let started = DateTime::from_timestamp_millis(report.started_at)
-                                .unwrap_or_else(|| client.clock().now());
+                            let started = Timestamp::from_millisecond(report.started_at)
+                                .unwrap_or_else(|_| client.clock().now());
                             since.insert(account.clone(), started);
                             if rescan {
                                 full.insert(account.clone(), started);
@@ -131,7 +132,7 @@ impl RecoveryWorker {
                     s.ready = ready;
                     s.pending_accounts = pending;
                     if ready {
-                        s.last_success = Some(client.clock().now().timestamp_millis());
+                        s.last_success = Some(client.clock().now().as_millisecond());
                     }
                 });
                 metrics::gauge!(crate::metrics::RECOVERY_READY).set(if ready { 1.0 } else { 0.0 });

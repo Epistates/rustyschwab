@@ -2,6 +2,7 @@
 //! Polling does not model every exchange tick. Each side must carry a fresh
 //! timestamp; old snapshots cannot replenish simulated liquidity.
 use super::{PaperBroker, PaperClockMode, PaperEventKind, PaperEventSource};
+use crate::clock::new_york;
 use crate::{
     Error, Result, SchwabClient,
     types::{
@@ -9,7 +10,7 @@ use crate::{
         market_data::{Market, MarketHours, QuoteItem, equity_hours},
     },
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
@@ -20,21 +21,16 @@ const FEED_DEADLINE: Duration = Duration::from_secs(10);
 /// The US equity trading day `now` falls in: New York's calendar date. The
 /// UTC date turns over at 8 pm Eastern (7 pm in winter), which would open
 /// the next day's session hours early.
-pub fn trading_date(now: DateTime<Utc>) -> chrono::NaiveDate {
-    now.with_timezone(&chrono_tz::America::New_York)
-        .date_naive()
+pub fn trading_date(now: Timestamp) -> jiff::civil::Date {
+    now.to_zoned_datetime(new_york().clone()).date()
 }
 
 /// When the trading day `now` falls in began: midnight in New York.
-pub fn trading_day_start(now: DateTime<Utc>) -> DateTime<Utc> {
+pub fn trading_day_start(now: Timestamp) -> Timestamp {
     trading_date(now)
-        .and_hms_opt(0, 0, 0)
-        .and_then(|midnight| {
-            midnight
-                .and_local_timezone(chrono_tz::America::New_York)
-                .earliest()
-        })
-        .map_or(now, |midnight| midnight.with_timezone(&Utc))
+        .at(0, 0, 0, 0)
+        .to_zoned_datetime(new_york().clone())
+        .map_or(now, |midnight| midnight.timestamp())
 }
 
 fn deadline_exceeded() -> Error {
@@ -63,12 +59,20 @@ pub fn regular_session_open(hours: &MarketHours, date: &str, at_ms: i64) -> Resu
     let mut open = false;
     let mut last_end = None;
     for session in sessions {
-        let start = DateTime::parse_from_rfc3339(session.start.as_deref().ok_or_else(deny)?)
+        let start = session
+            .start
+            .as_deref()
+            .ok_or_else(deny)?
+            .parse::<Timestamp>()
             .map_err(|_| deny())?
-            .timestamp_millis();
-        let end = DateTime::parse_from_rfc3339(session.end.as_deref().ok_or_else(deny)?)
+            .as_millisecond();
+        let end = session
+            .end
+            .as_deref()
+            .ok_or_else(deny)?
+            .parse::<Timestamp>()
             .map_err(|_| deny())?
-            .timestamp_millis();
+            .as_millisecond();
         if start >= end || last_end.is_some_and(|last| start < last) {
             return Err(deny());
         }
@@ -197,8 +201,8 @@ impl SchwabPaperFeed {
             .await
     }
     async fn poll(&self) -> Result<()> {
-        let today = trading_date(Utc::now());
-        let date = today.format("%Y-%m-%d").to_string();
+        let today = trading_date(Timestamp::now());
+        let date = today.to_string();
         // Do not cancel database mutations: blocking SQLite work may outlive a
         // dropped future and otherwise commit after the disconnect event.
         let hours = tokio::time::timeout(
@@ -212,7 +216,7 @@ impl SchwabPaperFeed {
         // holiday and weekend into a feed error and a disconnect.
         let hours = equity_hours(&hours)
             .ok_or_else(|| Error::InvalidParameter("Equity calendar absent".into()))?;
-        let open = regular_session_open(hours, &date, Utc::now().timestamp_millis())?;
+        let open = regular_session_open(hours, &date, Timestamp::now().as_millisecond())?;
         if self.paper.market_session().await? != (date.clone(), open) {
             self.publish(PaperEventKind::Session {
                 session_id: date.clone(),
@@ -229,7 +233,7 @@ impl SchwabPaperFeed {
         let quotes = tokio::time::timeout(FEED_DEADLINE, self.market_data.get_quotes(&symbols))
             .await
             .map_err(|_| deadline_exceeded())??;
-        if !regular_session_open(hours, &date, Utc::now().timestamp_millis())? {
+        if !regular_session_open(hours, &date, Timestamp::now().as_millisecond())? {
             self.publish(PaperEventKind::Session {
                 session_id: date,
                 open: false,
@@ -276,18 +280,25 @@ impl SchwabPaperFeed {
 #[cfg(test)]
 mod tests {
     use super::trading_date;
-    use chrono::{NaiveDate, TimeZone, Utc};
+    use jiff::civil::date;
+    use jiff::tz::TimeZone;
 
     #[test]
     fn the_trading_day_is_new_yorks_date() {
-        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        let utc = |y, m, d, h, mi, s| {
+            date(y, m, d)
+                .at(h, mi, s, 0)
+                .to_zoned_datetime(TimeZone::UTC)
+                .unwrap()
+                .timestamp()
+        };
         // 21:30 EDT on the 16th is already the 17th in UTC.
-        let evening = Utc.with_ymd_and_hms(2024, 5, 17, 1, 30, 0).unwrap();
-        assert_eq!(trading_date(evening), day(2024, 5, 16));
+        let evening = utc(2024, 5, 17, 1, 30, 0);
+        assert_eq!(trading_date(evening), date(2024, 5, 16));
         // 19:30 EST on the 16th, winter offset.
-        let winter = Utc.with_ymd_and_hms(2024, 1, 17, 0, 30, 0).unwrap();
-        assert_eq!(trading_date(winter), day(2024, 1, 16));
-        let open = Utc.with_ymd_and_hms(2024, 5, 17, 13, 30, 0).unwrap();
-        assert_eq!(trading_date(open), day(2024, 5, 17));
+        let winter = utc(2024, 1, 17, 0, 30, 0);
+        assert_eq!(trading_date(winter), date(2024, 1, 16));
+        let open = utc(2024, 5, 17, 13, 30, 0);
+        assert_eq!(trading_date(open), date(2024, 5, 17));
     }
 }

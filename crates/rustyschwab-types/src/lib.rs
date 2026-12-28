@@ -74,3 +74,6 @@ pub use validation::{ValidationError, ValidationErrorKind};
 /// The exact-decimal type prices and quantities use, so callers do not need
 /// their own `rust_decimal` dependency to build orders.
 pub use rust_decimal::Decimal;
+
+/// Re-exported date/time crate used in public request and response types.
+pub use jiff;

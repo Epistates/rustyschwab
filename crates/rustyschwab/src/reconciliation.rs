@@ -63,7 +63,7 @@ const RELEASE_ORPHANED_RESERVATIONS: &str = "UPDATE reservations SET state='rele
 /// that began it has either armed it or given up. Arming is conditional on
 /// the intent being unresolved, so even a late dispatcher cannot send what
 /// recovery resolved.
-pub const NEVER_DISPATCHED_AFTER: chrono::Duration = chrono::Duration::minutes(10);
+pub const NEVER_DISPATCHED_AFTER: jiff::SignedDuration = jiff::SignedDuration::from_secs(10 * 60);
 /// How far ahead of this store's clock a pass's start may be.
 const MAX_CLOCK_LEAD_MS: i64 = 5_000;
 /// Held reservations whose submission is linked to a broker order this store
@@ -241,7 +241,7 @@ impl StateDatabase {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(sql)?;
             // The pass's start becomes the baseline's age.
-            let started_at = baseline_observed_at(started_at, clock.now().timestamp_millis())?;
+            let started_at = baseline_observed_at(started_at, clock.now().as_millisecond())?;
             let current: Option<(i64, i64, bool)> = tx
                 .query_row(SELECT_ACCOUNT_GENERATION, [&account], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -300,7 +300,7 @@ impl StateDatabase {
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(sql)?
             };
-            let never_sent_before = started_at - NEVER_DISPATCHED_AFTER.num_milliseconds();
+            let never_sent_before = started_at - NEVER_DISPATCHED_AFTER.as_millis() as i64;
             for (id, request, unresolved, armed, created_at) in pending {
                 let request: Value = serde_json::from_str(&request)?;
                 let tag = request.get("tag").and_then(Value::as_str);
@@ -921,14 +921,12 @@ pub(crate) fn persist_order(
             .and_then(Value::as_array)
         {
             for item in items {
+                use sha2::Digest;
                 let body = serde_json::to_string(&crate::utils::canonical_json(item))?;
-                let hash = ring::digest::digest(&ring::digest::SHA256, body.as_bytes());
+                let hash = sha2::Sha256::digest(body.as_bytes());
                 let key = format!(
                     "{id}:{}",
-                    hash.as_ref()
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
+                    hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
                 );
                 // Deduplicated observations, not synthetic broker execution IDs.
                 *activities += c
@@ -956,22 +954,22 @@ pub struct ReconciliationOptions {
     /// by one as targets, and an older unresolved intent still widens the
     /// window. `None` scans the full lookback.
     #[serde(default)]
-    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    pub since: Option<jiff::Timestamp>,
 }
 /// Margin on an incremental window, for clock skew between this host and
 /// Schwab's `enteredTime`.
-pub const SINCE_OVERLAP: chrono::Duration = chrono::Duration::minutes(5);
+pub const SINCE_OVERLAP: jiff::SignedDuration = jiff::SignedDuration::from_secs(5 * 60);
 /// An account's net cash transfers into it on one trading day, as read.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DayTransfers {
-    date: chrono::NaiveDate,
+    date: jiff::civil::Date,
     read_at: tokio::time::Instant,
     net: rust_decimal::Decimal,
 }
 impl DayTransfers {
     /// The net transfers read, while the reading is of trading day `today`
     /// and younger than [`DAY_TRANSFERS_TTL`].
-    fn current(&self, today: chrono::NaiveDate) -> Option<rust_decimal::Decimal> {
+    fn current(&self, today: jiff::civil::Date) -> Option<rust_decimal::Decimal> {
         (self.date == today && self.read_at.elapsed() < DAY_TRANSFERS_TTL).then_some(self.net)
     }
 }
@@ -1122,16 +1120,17 @@ impl SchwabClient {
         }
         let started = self.clock().now();
         let run = async {
-            let lookback = started - chrono::Duration::days(i64::from(options.lookback_days));
+            let lookback =
+                started - jiff::SignedDuration::from_hours(i64::from(options.lookback_days) * 24);
             let mut from = options
                 .since
                 .map_or(lookback, |since| (since - SINCE_OVERLAP).max(lookback));
             // An ambiguous older intent extends the history scan. Limits still
             // apply; we never silently drop an old unresolved submission.
             for record in database.unresolved_records(account).await? {
-                let at = chrono::DateTime::from_timestamp_millis(record.created_at)
-                    .ok_or_else(|| Error::Storage("Invalid intent timestamp".into()))?;
-                from = from.min(at - chrono::Duration::seconds(1));
+                let at = jiff::Timestamp::from_millisecond(record.created_at)
+                    .map_err(|_| Error::Storage("Invalid intent timestamp".into()))?;
+                from = from.min(at - jiff::SignedDuration::from_secs(1));
             }
             let mut windows = vec![(from, started)];
             let mut orders = std::collections::BTreeMap::new();
@@ -1148,7 +1147,7 @@ impl SchwabClient {
                 // One day inside Schwab's 60-day order list horizon. A wider
                 // window is answered with what it holds, so the rest of it is
                 // read next rather than silently missed.
-                let end = to.min(from + chrono::Duration::days(59));
+                let end = to.min(from + jiff::SignedDuration::from_hours(59 * 24));
                 if end < to {
                     windows.push((end, to));
                 }
@@ -1164,12 +1163,12 @@ impl SchwabClient {
                     )
                     .await?;
                 if page.len() >= 3000 {
-                    if (end - from).num_milliseconds() <= 1000 {
+                    if end.duration_since(from).as_millis() <= 1000 {
                         return Err(Error::Storage(
                             "Order history remains truncated at minimum interval".into(),
                         ));
                     }
-                    let mid = from + (end - from) / 2;
+                    let mid = from + end.duration_since(from) / 2;
                     windows.push((mid, end));
                     windows.push((from, mid));
                     continue;
@@ -1269,7 +1268,7 @@ impl SchwabClient {
                 .reconcile_snapshot(
                     account,
                     generation,
-                    started.timestamp_millis(),
+                    started.as_millisecond(),
                     snapshot,
                     orders.into_values().collect(),
                 )
@@ -1301,7 +1300,7 @@ impl SchwabClient {
             let stands = match &state {
                 Some(state) => match state.generation.cmp(&generation) {
                     Ordering::Greater => true,
-                    Ordering::Equal => state.observed_at > started.timestamp_millis(),
+                    Ordering::Equal => state.observed_at > started.as_millisecond(),
                     Ordering::Less => false,
                 },
                 None => false,
@@ -1536,14 +1535,14 @@ mod tests {
     /// the next day, it is read again.
     #[tokio::test(start_paused = true)]
     async fn a_transfers_reading_is_current_for_its_ttl_on_its_own_day() {
-        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let day = jiff::civil::date(2026, 11, 25);
         let reading = DayTransfers {
             date: day,
             read_at: tokio::time::Instant::now(),
             net: 7.into(),
         };
         assert_eq!(reading.current(day), Some(7.into()));
-        assert_eq!(reading.current(day.succ_opt().unwrap()), None);
+        assert_eq!(reading.current(day.tomorrow().unwrap()), None);
         let just_under = DAY_TRANSFERS_TTL - std::time::Duration::from_millis(1);
         tokio::time::advance(just_under).await;
         assert_eq!(reading.current(day), Some(7.into()));

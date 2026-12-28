@@ -80,7 +80,7 @@ async fn an_order_that_fits_without_our_tag_is_counted_for_an_operator() {
                 .reconcile_snapshot(
                     "A",
                     1,
-                    chrono::Utc::now().timestamp_millis(),
+                    jiff::Timestamp::now().as_millisecond(),
                     json!({}),
                     orders,
                 )

@@ -2,13 +2,13 @@
 //! encoding, and the guards that stop bad requests before any bytes are sent.
 mod common;
 
-use chrono::NaiveDate;
 use common::mock_client;
 use rustyschwab::Error;
 use rustyschwab::types::market_data::{
     Entitlement, FrequencyType, Market, MoverFrequency, MoverIndex, MoverSort, OptionChainParams,
     OptionType, PeriodType, PriceHistoryParams, QuoteField,
 };
+use rustyschwab_types::jiff::civil::date;
 use serde_json::json;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -137,7 +137,7 @@ async fn option_chain_sends_entitlement_option_type_and_dates() {
     let params = OptionChainParams {
         entitlement: Some(Entitlement::PayingPro),
         option_type: Some(OptionType::Standard),
-        from_date: NaiveDate::from_ymd_opt(2025, 1, 15),
+        from_date: Some(date(2025, 1, 15)),
         strike_count: Some(4),
         ..OptionChainParams::new("AAPL")
     };
@@ -315,7 +315,7 @@ async fn market_hours_use_lowercase_markets_and_iso_dates() {
         .mount(&server)
         .await;
 
-    let date = NaiveDate::from_ymd_opt(2025, 1, 15);
+    let date = Some(date(2025, 1, 15));
     let all = client
         .get_markets(&[Market::Equity, Market::Option], date)
         .await

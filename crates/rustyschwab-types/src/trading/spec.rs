@@ -10,7 +10,8 @@ use super::{
 };
 use crate::common::PutCall;
 use crate::validation::{ValidationError, ValidationErrorKind as K};
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::Timestamp;
+use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
@@ -235,7 +236,11 @@ pub enum InstrumentSpec {
         #[serde(default)]
         underlying: Option<String>,
         #[serde(default)]
-        expiration: Option<NaiveDate>,
+        #[cfg_attr(
+            feature = "schemars",
+            schemars(with = "Option<crate::common::jiff_schema::DateSchema>")
+        )]
+        expiration: Option<Date>,
         #[serde(default)]
         right: Option<PutCall>,
         #[serde(
@@ -268,9 +273,17 @@ pub struct OrderSettings {
     pub tax_lot_method: Option<TaxLotMethod>,
     pub stop_type: Option<StopType>,
     /// Hold the order until this RFC 3339 timestamp (`AWAITING_RELEASE_TIME`).
-    pub release_time: Option<DateTime<Utc>>,
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::common::jiff_schema::TimestampSchema>")
+    )]
+    pub release_time: Option<Timestamp>,
     /// Cancel the order at this RFC 3339 timestamp if it has not filled.
-    pub cancel_time: Option<DateTime<Utc>>,
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::common::jiff_schema::TimestampSchema>")
+    )]
+    pub cancel_time: Option<Timestamp>,
     #[serde(
         default,
         deserialize_with = "crate::common::exact_decimal::option::deserialize",
