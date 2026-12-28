@@ -47,9 +47,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Dependencies & Toolchains
 
-- Bumped `rust-toolchain.toml` to `1.101.0` (MSRV remains `1.95.0`).
-- Bumped `tokio` to `1.55`, `uuid` to `1.30`, and semver-compatible patches
-  across root, `crates/schwab-py`, and `fuzz` lockfiles.
+- **Breaking — migrated `chrono` / `chrono-tz` / `humantime-serde` → `jiff 1.1.1`**
+  (with `serde` and `tzdb-bundle-always`) across every crate, `crates/schwab-py`,
+  `examples/*`, and `fuzz`; cleared `[advisories] ignore = []` in `deny.toml`
+  and `fuzz/deny.toml` (zero ignored RustSec notices). Public APIs now use
+  `jiff::Timestamp` and `jiff::civil::Date`; `rustyschwab_types::jiff` is
+  re-exported, and `rustyschwab::clock::new_york()` returns the bundled
+  `America/New_York` time zone. Configuration durations now use
+  `jiff::fmt::serde::unsigned_duration::friendly::compact::required`.
+- **Migrated off `ring`:** replaced `ring` with pure-Rust `sha2 0.11.3` and
+  `getrandom 0.4.4`, and switched `rcgen 0.14` to `default-features = false,
+  features = ["aws_lc_rs", "pem"]` to match `rustls` and `jsonwebtoken`.
+- **Bumped `windows-sys` `0.61.2 → 0.101`** in `crates/rustyschwab` (verified
+  signature-compatible against all 82 Win32/WDK symbols and 25 functions used
+  in `security_windows.rs`).
+- Bumped `rust-toolchain.toml` to `1.101.0` (MSRV remains `1.95.0`),
+  `tokio` to `1.55`, `uuid` to `1.30`, and semver-compatible patches across
+  root, `crates/schwab-py`, and `fuzz` lockfiles.
+- Refreshed `crates/schwab-py/requirements/{ci,ci-nautilus,runtime}.txt` to
+  latest stable releases without cooldown (`maturin 1.17.1`, `mypy 2.5.0`,
+  `pyarrow 27.0.0`, `pygments 2.21.1`, `portion 2.6.4`, `tqdm 4.70.2`;
+  `nautilus-trader` held at `1.231.0`).
+- Bumped `taiki-e/install-action` to `v2.91.11` (all other pinned GitHub
+  Actions confirmed at latest stable tags).
 - `rusqlite` 0.44, `metrics` 0.25 with `metrics-exporter-prometheus` 0.19,
   `metrics-util` 0.21 and `metrics-opentelemetry` 0.25033, `rustls`
   0.23.49, and every semver-compatible update; the Python bindings' lock,
@@ -101,6 +121,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading
 
+- **Breaking (Rust, all crates):** `chrono::DateTime<Utc>` /
+  `DateTime<FixedOffset>` are now `jiff::Timestamp`, `chrono::NaiveDate` is now
+  `jiff::civil::Date`, and `Clock::now()` returns `jiff::Timestamp`.
 - **Breaking (Rust, `rustyschwab-types`):** `OrderSettings` has five new
   public fields (`release_time`, `cancel_time`, `activation_price`,
   `price_link_basis`, `price_link_type`). A struct literal that names every
