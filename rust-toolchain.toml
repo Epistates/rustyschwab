@@ -1,5 +1,6 @@
 # The toolchain releases and CI build with, so a release is reproducible.
 # The MSRV job overrides it (RUSTUP_TOOLCHAIN) to prove `rust-version`.
+# When bumping `channel`, also update `toolchain: "1.101.0"` in `.github/workflows/`.
 [toolchain]
 channel = "1.101.0"
 components = ["rustfmt", "clippy"]

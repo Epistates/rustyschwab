@@ -24,6 +24,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.101.0"
       - name: Versions agree
         run: |
           bindings=$(cargo metadata --format-version 1 --no-deps --manifest-path crates/schwab-py/Cargo.toml | jq -r '.packages[0].version')
