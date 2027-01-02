@@ -178,6 +178,12 @@ impl TokenSet {
         // never drift against second-precision persisted copies.
         let issued_at = Timestamp::from_second(issued_at.as_second()).unwrap_or(issued_at);
         let expires_in = expires_in.clamp(0, MAX_ACCESS_TOKEN_LIFETIME_SECS);
+        let expires_at = issued_at
+            .checked_add(SignedDuration::from_secs(expires_in))
+            .unwrap_or(issued_at);
+        let refresh_token_expires_at = issued_at
+            .checked_add(SignedDuration::from_hours(7 * 24))
+            .unwrap_or(issued_at);
         Self {
             access_token: Some(access_token),
             refresh_token: Some(refresh_token),
@@ -185,9 +191,9 @@ impl TokenSet {
             token_type,
             expires_in,
             scope,
-            expires_at: issued_at + SignedDuration::from_secs(expires_in),
+            expires_at,
             issued_at,
-            refresh_token_expires_at: Some(issued_at + SignedDuration::from_hours(7 * 24)),
+            refresh_token_expires_at: Some(refresh_token_expires_at),
         }
     }
 
@@ -223,9 +229,13 @@ impl TokenSet {
     }
 
     /// Check if token is valid at a specific time, with clock skew tolerance.
+    /// Subtracts tolerance so tokens nearing expiry are treated as expired
+    /// rather than accepted past `expires_at`.
     pub fn is_valid_at(&self, now: Timestamp) -> bool {
         let tolerance = SignedDuration::from_secs(CLOCK_SKEW_TOLERANCE_SECS);
-        now < (self.expires_at + tolerance)
+        self.expires_at
+            .checked_sub(tolerance)
+            .is_ok_and(|cutoff| now < cutoff)
     }
 
     pub fn needs_refresh(&self, buffer_seconds: i64) -> bool {
@@ -249,15 +259,23 @@ impl TokenSet {
             return true;
         }
         let clamped = buffer_seconds.max(0);
-        let refresh_time = self.expires_at - SignedDuration::from_secs(clamped);
-        Timestamp::now() >= refresh_time
+        match self
+            .expires_at
+            .checked_sub(SignedDuration::from_secs(clamped))
+        {
+            Ok(refresh_time) => Timestamp::now() >= refresh_time,
+            Err(_) => true,
+        }
     }
 
     /// When the refresh token expires: the recorded time, or seven days after
     /// issue for token sets written before it was recorded.
     pub fn refresh_expiry(&self) -> Timestamp {
-        self.refresh_token_expires_at
-            .unwrap_or(self.issued_at + SignedDuration::from_hours(7 * 24))
+        self.refresh_token_expires_at.unwrap_or_else(|| {
+            self.issued_at
+                .checked_add(SignedDuration::from_hours(7 * 24))
+                .unwrap_or(self.issued_at)
+        })
     }
 
     pub fn refresh_token_expired(&self) -> bool {
@@ -343,7 +361,13 @@ pub struct EncryptedFileTokenStore {
 
 impl EncryptedFileTokenStore {
     pub fn new(path: PathBuf) -> Self {
-        let key_path = path.with_extension("key");
+        let key_path = if path.extension().is_some_and(|ext| ext == "key") {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(".key");
+            PathBuf::from(name)
+        } else {
+            path.with_extension("key")
+        };
         Self { path, key_path }
     }
 
@@ -569,20 +593,84 @@ const REFRESH_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(12
 /// on the blocking pool (see `AuthManager::store_load`).
 const KEY_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The guard is held through reload, grant exchange, and persistence. OS locks
-/// release on crash; lock files contain no credentials and are never unlinked.
-pub(crate) async fn refresh_lock(path: &std::path::Path) -> AuthResult<std::fs::File> {
-    refresh_lock_within(path, REFRESH_LOCK_WAIT).await
+/// User-private runtime/cache directory for keychain-mode auxiliary files
+/// (`.refresh.lock`, `.oauth-state`).
+pub(crate) fn keychain_runtime_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("rustyschwab");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Caches")
+            .join("rustyschwab");
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return PathBuf::from(local).join("rustyschwab");
+    }
+    #[cfg(unix)]
+    {
+        std::env::temp_dir().join(format!(
+            "rustyschwab-{}",
+            rustix::process::geteuid().as_raw()
+        ))
+    }
+    #[cfg(not(unix))]
+    std::env::temp_dir().join("rustyschwab")
 }
 
+/// Auxiliary file path for a Keychain-backed manager, keyed by `sha256(app_key)`
+/// under [`keychain_runtime_dir`].
+pub(crate) fn keychain_aux_path(app_key: &str, suffix: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest: String = Sha256::digest(app_key.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    keychain_runtime_dir().join(format!("{digest}.{suffix}"))
+}
+
+/// Ensure the parent directory for a keychain-mode auxiliary file exists and
+/// is strictly private (never merely warned about).
+pub(crate) fn ensure_keychain_directory(path: &std::path::Path) -> AuthResult<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        to_auth_result(crate::security::ensure_private_directory(dir))?;
+    }
+    Ok(())
+}
+
+/// The guard is held through reload, grant exchange, and persistence. OS locks
+/// release on crash; lock files contain no credentials and are never unlinked.
+pub(crate) async fn refresh_lock_at(
+    lock_path: PathBuf,
+    private_dir: bool,
+) -> AuthResult<std::fs::File> {
+    refresh_lock_at_within(lock_path, private_dir, REFRESH_LOCK_WAIT).await
+}
+
+#[cfg(test)]
 async fn refresh_lock_within(
     path: &std::path::Path,
     wait: std::time::Duration,
 ) -> AuthResult<std::fs::File> {
-    let lock_path = path.with_extension("refresh.lock");
-    let file = tokio::task::spawn_blocking(move || open_lock_file(&lock_path))
-        .await
-        .map_err(|e| AuthError::TokenStorage(std::io::Error::other(e)))??;
+    refresh_lock_at_within(path.with_extension("refresh.lock"), false, wait).await
+}
+
+async fn refresh_lock_at_within(
+    lock_path: PathBuf,
+    private_dir: bool,
+    wait: std::time::Duration,
+) -> AuthResult<std::fs::File> {
+    let file = tokio::task::spawn_blocking(move || {
+        if private_dir {
+            ensure_keychain_directory(&lock_path)?;
+        }
+        open_lock_file(&lock_path)
+    })
+    .await
+    .map_err(|e| AuthError::TokenStorage(std::io::Error::other(e)))??;
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         match file.try_lock() {
@@ -892,5 +980,74 @@ mod tests {
             !key_path.exists(),
             "load() must not synthesize a fresh .key when decrypting"
         );
+    }
+
+    #[test]
+    fn is_valid_at_subtracts_clock_skew_tolerance() {
+        let issued = Timestamp::from_second(1_700_000_000).unwrap();
+        let tokens = TokenSet::new(
+            "a".into(),
+            "r".into(),
+            String::new(),
+            "Bearer".into(),
+            1800,
+            String::new(),
+            issued,
+        );
+        let expires = tokens.expires_at;
+        assert!(tokens.is_valid_at(expires - SignedDuration::from_secs(6)));
+        assert!(!tokens.is_valid_at(expires - SignedDuration::from_secs(5)));
+        assert!(!tokens.is_valid_at(expires));
+        assert!(!tokens.is_valid_at(expires + SignedDuration::from_secs(1)));
+    }
+
+    #[test]
+    fn token_expiry_helpers_use_checked_arithmetic() {
+        let mut legacy = TokenSet::new(
+            "a".into(),
+            "r".into(),
+            String::new(),
+            "Bearer".into(),
+            1800,
+            String::new(),
+            Timestamp::MAX,
+        );
+        legacy.refresh_token_expires_at = None;
+        assert_eq!(legacy.refresh_expiry(), legacy.issued_at);
+
+        let mut min_exp = create_test_tokens();
+        min_exp.expires_at = Timestamp::MIN;
+        assert!(!min_exp.is_valid_at(Timestamp::MIN));
+        assert!(min_exp.needs_refresh(60));
+    }
+
+    #[test]
+    fn encrypted_store_does_not_overwrite_key_extension_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens_path = dir.path().join("tokens.key");
+        let store = EncryptedFileTokenStore::new(tokens_path.clone());
+        assert_eq!(store.key_path, dir.path().join("tokens.key.key"));
+        let tokens = create_test_tokens();
+        store.save(&tokens).unwrap();
+        assert_ne!(tokens_path, store.key_path);
+        assert_eq!(
+            store.load().unwrap().access_token().unwrap(),
+            "access_token_12345"
+        );
+    }
+
+    #[test]
+    fn keychain_aux_paths_are_keyed_by_sha256_of_app_key() {
+        let a = keychain_aux_path("app-key-one", "refresh.lock");
+        let a_again = keychain_aux_path("app-key-one", "refresh.lock");
+        let b = keychain_aux_path("app-key-two", "refresh.lock");
+        let state = keychain_aux_path("app-key-one", "oauth-state");
+        assert_eq!(a, a_again);
+        assert_ne!(a, b);
+        assert_ne!(a, state);
+        let name = a.file_name().unwrap().to_string_lossy();
+        let (digest, suffix) = name.split_once('.').unwrap();
+        assert_eq!(digest.len(), 64);
+        assert_eq!(suffix, "refresh.lock");
     }
 }

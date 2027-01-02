@@ -376,23 +376,49 @@ pub const MAX_PRIVATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Read a private file (see [`open_private_file`]) whole, into a buffer
 /// sized to it and wiped on drop, up to [`MAX_PRIVATE_FILE_BYTES`].
+/// Never reallocates the buffer if the file grows mid-read.
 pub fn read_private_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    use std::io::Read;
     let file = open_private_file(path)?;
     let len = file.metadata()?.len();
+    read_private_exact_no_realloc(file, len)
+}
+
+fn read_private_exact_no_realloc(
+    mut file: impl std::io::Read,
+    len: u64,
+) -> Result<Zeroizing<Vec<u8>>> {
     if len > MAX_PRIVATE_FILE_BYTES {
         return Err(Error::Config(format!(
             "Private file exceeds {MAX_PRIVATE_FILE_BYTES} bytes"
         )));
     }
-    let mut contents = Zeroizing::new(Vec::with_capacity(usize::try_from(len).unwrap_or(0)));
-    // Bound the read even if the file grows after metadata was inspected.
-    file.take(MAX_PRIVATE_FILE_BYTES + 1)
-        .read_to_end(&mut contents)?;
-    if contents.len() as u64 > MAX_PRIVATE_FILE_BYTES {
-        return Err(Error::Config(format!(
-            "Private file exceeds {MAX_PRIVATE_FILE_BYTES} bytes"
-        )));
+    let expected = usize::try_from(len)
+        .map_err(|_| Error::Config("Private file size exceeds addressable memory".into()))?;
+    let mut contents = Zeroizing::new(vec![0u8; expected]);
+    let mut offset = 0usize;
+    while offset < expected {
+        match file.read(&mut contents[offset..]) {
+            Ok(0) => break,
+            Ok(n) => offset += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    contents.truncate(offset);
+    if offset == expected {
+        let mut extra = Zeroizing::new([0u8; 1]);
+        loop {
+            match file.read(&mut extra[..]) {
+                Ok(0) => break,
+                Ok(_) => {
+                    return Err(Error::Io(std::io::Error::other(
+                        "private file grew while being read",
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
     }
     Ok(contents)
 }
@@ -699,6 +725,20 @@ mod tests {
             read_private_file(&path),
             Err(Error::Config(msg)) if msg.contains("bytes")
         ));
+    }
+
+    #[test]
+    fn read_private_exact_rejects_growth_and_allows_shrink() {
+        assert_eq!(
+            &*read_private_exact_no_realloc(&b"abcd"[..], 4).unwrap(),
+            b"abcd"
+        );
+        assert_eq!(
+            &*read_private_exact_no_realloc(&b"ab"[..], 4).unwrap(),
+            b"ab"
+        );
+        let err = read_private_exact_no_realloc(&b"abcde"[..], 4).unwrap_err();
+        assert!(err.to_string().contains("grew"), "{err}");
     }
 }
 #[cfg(windows)]

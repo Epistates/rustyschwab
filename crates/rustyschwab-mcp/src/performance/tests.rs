@@ -389,3 +389,14 @@ fn a_quote_marks_by_mark_then_midpoint_then_last_and_a_stale_one_not_at_all() {
         None
     );
 }
+
+#[test]
+fn volume_checked_arithmetic_marks_overflow_unpriced_instead_of_panicking() {
+    let mut vol = Volume::default();
+    vol.add(Decimal::MAX, Some(Decimal::from(2)), Decimal::from(2));
+    assert!(vol.unpriced);
+    let mut other = Volume::default();
+    other.add(Decimal::ONE, Some(Decimal::from(10)), Decimal::ONE);
+    // Overflowed notional falls back to quantity share without panicking.
+    assert!(other.share_of(&vol).is_some());
+}

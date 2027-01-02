@@ -134,7 +134,13 @@ pub async fn evaluate(
                 .all(|r| r.code == crate::contract::FailureCode::ApprovalRequired);
             reasons.extend(review.denials);
             if passes
-                && let Err(error) = guardrails::check_collar(policy, backend.trading(), args).await
+                && let Err(error) = guardrails::check_collar(
+                    policy,
+                    backend.trading(),
+                    args,
+                    backend.clock().now().as_millisecond(),
+                )
+                .await
             {
                 reasons.push(error.into());
             }

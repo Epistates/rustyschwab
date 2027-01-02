@@ -356,9 +356,10 @@ def _dec(value: Any) -> Decimal | None:
     if value is None or isinstance(value, bool):
         return None
     try:
-        return Decimal(str(value))
+        parsed = Decimal(str(value))
     except ArithmeticError:
         return None
+    return parsed if parsed.is_finite() else None
 
 
 def side_of(instruction: str) -> OrderSide | None:
@@ -393,7 +394,9 @@ def parse_fills(order_id: str, activities: Any) -> tuple[SchwabFill, ...]:
             continue
         if activity.get("executionType", "FILL") != "FILL":
             continue
-        base = activity.get("activityId", index)
+        base = activity.get("activityId")
+        if base is None:
+            base = index
         legs = activity.get("executionLegs") or []
         for leg_index, leg in enumerate(legs):
             quantity, price = _dec(leg.get("quantity")), _dec(leg.get("price"))
@@ -438,7 +441,7 @@ def parse_order(order: Mapping[str, Any]) -> SchwabOrder | None:
     if (
         side is None
         or not isinstance(symbol, str)
-        or instrument.get("assetType") not in ("EQUITY", "OPTION")
+        or instrument.get("assetType") not in ("EQUITY", "COLLECTIVE_INVESTMENT", "OPTION")
         or order_type is None
         or status is None
     ):

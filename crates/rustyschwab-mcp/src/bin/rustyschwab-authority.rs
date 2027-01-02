@@ -111,6 +111,7 @@ async fn main() -> anyhow::Result<()> {
         client = live;
     }
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
+    let active_attempts = authority.active_attempts().clone();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let serve = axum::serve(listener, rustyschwab_mcp::authority::router(authority))
         .with_graceful_shutdown(async {
@@ -123,8 +124,18 @@ async fn main() -> anyhow::Result<()> {
         _ = rustyschwab_mcp::shutdown_signal() => {
             client.begin_drain();
             let _ = stop.send(());
-            if let Ok(result) = tokio::time::timeout(Duration::from_secs(30), &mut serving).await {
+            let grace = Duration::from_secs(30);
+            if let Ok(result) = tokio::time::timeout(grace, &mut serving).await {
                 result?;
+            }
+            if tokio::time::timeout(grace, active_attempts.wait_drained())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    in_flight = active_attempts.len(),
+                    "timed out waiting for detached gateway dispatch tasks to finish"
+                );
             }
         }
     }

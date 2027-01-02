@@ -392,3 +392,77 @@ async def test_session_run_cleans_up_temp_dir_on_setup_failure(
         await session.run()
     assert len(created) == 1
     assert not created[0].exists()
+
+
+def test_quote_feed_guards_zero_quote_time() -> None:
+    from rustyschwab.trader._session import _QuoteFeed
+
+    feed = _QuoteFeed(Decimal(1))
+    quote_msg = feed.update(
+        "AAPL",
+        1_700_000_000_500,
+        {"bidPrice": 100.0, "askPrice": 100.1, "bidSize": 5, "askSize": 5, "quoteTime": 0},
+    )
+    assert quote_msg is not None
+    assert quote_msg["source_at_ms"] == 1_700_000_000_500
+
+
+async def test_session_handle_state_gap_clears_quote_cache_and_disconnects_paper(
+    client: rustyschwab.Client, tmp_path: Path
+) -> None:
+    from rustyschwab.trader._context import Context
+    from rustyschwab.trader._engine import PaperVenue, Runner
+    from rustyschwab.trader._session import _QuoteFeed
+
+    sent_events: list[dict[str, Any]] = []
+
+    class FakeBroker:
+        config = {"clock": "replay"}
+
+        async def append_live(self, event: dict[str, Any]) -> dict[str, Any]:
+            sent_events.append(event)
+            return {"fills": []}
+
+    session = Trader(client, cache=tmp_path / "gap.sqlite3").paper(BuyOnFirstCandle(), ["AAPL"])
+    tc = Context("paper", ("AAPL",), Decimal(1000))
+    venue = PaperVenue(FakeBroker(), "paper-strategy")  # type: ignore[arg-type]
+    runner = Runner(BuyOnFirstCandle(), tc, venue)
+    feed = _QuoteFeed(Decimal(1))
+    feed.update("AAPL", 1_700_000_000_500, {"bidPrice": 100.0, "askPrice": 100.1, "bidSize": 5, "askSize": 5})
+    assert "AAPL" in feed.book
+    lock = asyncio.Lock()
+
+    await session._handle(
+        {"type": "state", "ready": True, "generation": 1, "lost_messages": 0},
+        tc, runner, venue, venue.broker, feed, lock,  # type: ignore[arg-type]
+    )
+    assert "AAPL" in feed.book and sent_events == []
+
+    await session._handle(
+        {"type": "state", "ready": True, "generation": 2, "lost_messages": 3},
+        tc, runner, venue, venue.broker, feed, lock,  # type: ignore[arg-type]
+    )
+    assert feed.book == {}
+    assert sent_events == [{"kind": "disconnect"}]
+
+
+async def test_paper_venue_cancel_schedules_clock_in_wall_mode() -> None:
+    from rustyschwab.trader._engine import PaperVenue
+
+    events: list[dict[str, Any]] = []
+
+    class FakeBroker:
+        config = {"clock": "wall", "cancel_latency_ms": 10}
+
+        async def cancel_order(self, _account: str, _order_id: str) -> None:
+            return None
+
+        async def append_live(self, event: dict[str, Any]) -> dict[str, Any]:
+            events.append(event)
+            return {"fills": []}
+
+    venue = PaperVenue(FakeBroker(), "paper-test")  # type: ignore[arg-type]
+    await venue.cancel("1")
+    await asyncio.sleep(0.05)
+    assert events == [{"kind": "clock"}]
+    await venue.close()

@@ -59,6 +59,8 @@ pub const CATALOG: &[Metric] = &[
 pub fn describe() {
     rustyschwab::metrics::describe();
     rustyschwab::metrics::describe_all(CATALOG);
+    metrics::counter!(DEAD_MAN_FIRINGS_TOTAL, "outcome" => "canceled").absolute(0);
+    metrics::counter!(DEAD_MAN_FIRINGS_TOTAL, "outcome" => "failed").absolute(0);
 }
 
 /// Scope guard that records a tool-call metric on drop.

@@ -22,7 +22,19 @@ impl SchwabClient {
         let circuit_open = self.circuit_state() == crate::CircuitState::Open;
         let has_accounts = !accounts.is_empty();
         let store = self.execution_store();
-        store.healthcheck().await?;
+        if store.healthcheck().await.is_err() {
+            metrics::gauge!(crate::metrics::TRADING_READY).set(0.0);
+            return Ok(Readiness {
+                reads_ready: false,
+                trading_ready: false,
+                tokens_valid,
+                storage_healthy: false,
+                pending_submissions: 0,
+                unreconciled_accounts: accounts.len(),
+                oldest_baseline_age_ms: None,
+                circuit_open,
+            });
+        }
         // Only these accounts' unresolved intents block their trading; one
         // stuck account must not report the others unready.
         let pending = store.pending_count_for(accounts).await?;

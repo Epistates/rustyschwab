@@ -514,21 +514,61 @@ pub async fn collect(
     }
     let mut warnings: Vec<ToolFailure> = Vec::new();
     // Note: `cancel_order` rows are stored under `"{principal}:cancel:{uuid}"`
-    // so they can run concurrently with a pending submission audit; filtering
-    // `audit.records()` keeps both submissions and cancellations while scoping
-    // strictly to `principal` even if a journal is shared.
+    // so they can run concurrently with a pending submission audit. Query SQL
+    // directly with exact prefix match (`substr`) and time/account filters so
+    // the full submissions table is never loaded into RAM.
+    let principal_owned = principal.to_owned();
     let cancel_prefix = format!("{principal}:cancel:");
+    let since_ms = since.as_millisecond();
+    let account_hash = request.account_hash.clone();
     let records: Vec<SubmissionRecord> = audit
-        .records()
-        .await
-        .map_err(|e| ToolFailure::internal("Audit journal unavailable", e))?
-        .into_iter()
-        .filter(|record| {
-            (record.account == principal || record.account.starts_with(&cancel_prefix))
-                && record.created_at >= since.as_millisecond()
-                && record.request["arguments"]["account_hash"] == request.account_hash
+        .database()
+        .run(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id,account,operation,created_at,request,outcome,dedup_key,armed \
+                     FROM submissions \
+                     WHERE created_at >= ?3 \
+                       AND (account = ?1 OR substr(account, 1, length(?2)) = ?2) \
+                       AND json_extract(request, '$.arguments.account_hash') = ?4 \
+                     ORDER BY created_at, id",
+                )
+                .map_err(|e| rustyschwab::Error::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![principal_owned, cancel_prefix, since_ms, account_hash],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                            r.get::<_, bool>(7)?,
+                        ))
+                    },
+                )
+                .map_err(|e| rustyschwab::Error::Storage(e.to_string()))?;
+            rows.map(|row| {
+                let (attempt_id, account, operation, created_at, req, outcome, dedup_key, armed) =
+                    row.map_err(|e| rustyschwab::Error::Storage(e.to_string()))?;
+                Ok(SubmissionRecord {
+                    attempt_id,
+                    account,
+                    operation,
+                    created_at,
+                    request: serde_json::from_str(&req)?,
+                    outcome: outcome.map(|s| serde_json::from_str(&s)).transpose()?,
+                    dedup_key,
+                    armed,
+                })
+            })
+            .collect()
         })
-        .collect();
+        .await
+        .map_err(|e| ToolFailure::internal("Audit journal unavailable", e))?;
     // The audit window may reach further back than the venue lists.
     let venue_since = since.max(now - SignedDuration::from_hours(ORDER_LOOKBACK_DAYS * 24));
     let venue = if records.is_empty() {
@@ -855,5 +895,103 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn collect_filters_submissions_in_sql_without_like_wildcard_leakage() {
+        use rustyschwab::clock::ManualClock;
+        let now = Timestamp::from_millisecond(1_800_000_000_000).unwrap();
+        let clock = Arc::new(ManualClock::new(now));
+        let dir = tempfile::tempdir().unwrap();
+        let audit = OrderJournal::with_clock(dir.path().join("desk.json"), clock.clone());
+
+        let old = now - SignedDuration::from_hours(48);
+        clock.set(old);
+        let old_id = audit
+            .begin_once(
+                "desk_a",
+                "place_order",
+                json!({"arguments": {"account_hash": "ACCT1", "order": {"tag": "old"}}}),
+                None,
+            )
+            .await
+            .unwrap();
+        audit
+            .finish(&old_id, SubmissionOutcome::Rejected)
+            .await
+            .unwrap();
+        clock.set(now);
+        let keep_sub = audit
+            .begin_once(
+                "desk_a",
+                "place_order",
+                json!({"arguments": {"account_hash": "ACCT1", "order": {"tag": "sub"}}}),
+                None,
+            )
+            .await
+            .unwrap();
+        audit
+            .finish(&keep_sub, SubmissionOutcome::Rejected)
+            .await
+            .unwrap();
+        let keep_cancel = audit
+            .begin_once(
+                "desk_a:cancel:1111",
+                "cancel_order",
+                json!({"arguments": {"account_hash": "ACCT1", "order_id": "99"}}),
+                None,
+            )
+            .await
+            .unwrap();
+        // Wildcard neighbor `deskXa` must NOT match `desk_a`.
+        let _other_principal = audit
+            .begin_once(
+                "deskXa:cancel:2222",
+                "cancel_order",
+                json!({"arguments": {"account_hash": "ACCT1", "order_id": "88"}}),
+                None,
+            )
+            .await
+            .unwrap();
+        let _other_acct = audit
+            .begin_once(
+                "desk_a:cancel:3333",
+                "cancel_order",
+                json!({"arguments": {"account_hash": "ACCT2", "order_id": "77"}}),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let client = rustyschwab::SchwabClient::new(
+            rustyschwab::config::ConfigBuilder::new()
+                .oauth(rustyschwab::OAuthConfig {
+                    app_key: "k".repeat(32),
+                    app_secret: "s".repeat(16),
+                    tokens_file: dir.path().join("tokens.json"),
+                    ..Default::default()
+                })
+                .client({
+                    let mut c = rustyschwab::ClientConfig::default();
+                    c.clock = clock;
+                    c
+                })
+                .streaming(None)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        let backend = Backend::Live(Arc::new(client));
+        let req = Request {
+            account_hash: "ACCT1".into(),
+            since: Some(FlexibleTime::EpochMillis(now.as_millisecond() - 1000)),
+            limit: Some(50),
+            cursor: None,
+        };
+        let page = collect(&audit, &backend, "desk_a", req).await.unwrap();
+        let ids: Vec<&str> = page.rows.iter().filter_map(|r| r[17].as_str()).collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert!(ids.contains(&keep_sub.as_str()));
+        assert!(ids.contains(&keep_cancel.as_str()));
     }
 }

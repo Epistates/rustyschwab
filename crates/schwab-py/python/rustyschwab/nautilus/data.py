@@ -124,6 +124,7 @@ class SchwabDataClient(LiveMarketDataClient):
         self._stream_seq = 0
         self._reader: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
+        self._rebaseline_task: asyncio.Task[None] | None = None
         self._stream_lock = asyncio.Lock()
         self._ops_lock = asyncio.Lock()
         self._closing = False
@@ -153,9 +154,13 @@ class SchwabDataClient(LiveMarketDataClient):
             self._closing = True
             reconnect, self._reconnect_task = self._reconnect_task, None
             reader, self._reader = self._reader, None
+            rebaseline, self._rebaseline_task = self._rebaseline_task, None
             stream, self._stream = self._stream, None
+            self._generation = None
+            self._lost = 0
+            self._ended_reason = None
         current = asyncio.current_task()
-        tasks = [t for t in (reconnect, reader) if t is not None and t is not current]
+        tasks = [t for t in (reconnect, reader, rebaseline) if t is not None and t is not current]
         for task in tasks:
             task.cancel()
         if stream is not None:
@@ -375,7 +380,24 @@ class SchwabDataClient(LiveMarketDataClient):
             )
             for decoder in self._decoders.values():
                 decoder.reset()
-            self.create_task(self._rebaseline(), log_msg="schwab rebaseline")
+            self._schedule_rebaseline()
+
+    def _schedule_rebaseline(self) -> None:
+        if self._closing:
+            return
+        previous = self._rebaseline_task
+        if previous is not None and not previous.done():
+            previous.cancel()
+        task = self._loop.create_task(self._rebaseline(), name="schwab-rebaseline")
+        self._rebaseline_task = task
+
+        def _done(finished: asyncio.Task[None]) -> None:
+            if self._rebaseline_task is finished:
+                self._rebaseline_task = None
+            if not finished.cancelled() and finished.exception() is not None:
+                self._log.error(f"Rebaseline task failed: {finished.exception()!r}")
+
+        task.add_done_callback(_done)
 
     async def _rebaseline(self) -> None:
         """Re-read each subscribed instrument's quote over REST after a gap.
@@ -392,10 +414,32 @@ class SchwabDataClient(LiveMarketDataClient):
         quotes: dict[str, Any] = {}
         for start in range(0, len(symbol_list), 100):
             batch = symbol_list[start : start + 100]
-            quotes.update(await self._client.quotes(batch, fields=["quote"]))
+            for attempt in range(3):
+                if self._closing:
+                    return
+                try:
+                    quotes.update(await self._client.quotes(batch, fields=["quote"]))
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except SchwabError as error:
+                    if not error.retryable or attempt == 2:
+                        self._log.error(f"Rebaseline quote read failed: {error}")
+                        break
+                    delay = 0.5 * (2**attempt)
+                    self._log.warning(
+                        f"Rebaseline quote read failed ({error}); retrying in {delay}s"
+                    )
+                    await asyncio.sleep(delay)
+        if self._closing:
+            return
         ts_init = self._clock.timestamp_ns()
         for symbol, decoder in symbols.items():
+            if self._decoders.get(decoder.instrument.id) is not decoder:
+                continue
             snapshot = (quotes.get(symbol) or {}).get("quote") or {}
+            if not snapshot:
+                continue
             tick = decoder.seed(snapshot, ts_init)
             if tick is not None and "quotes" in self._wants.get(decoder.instrument.id, ()):
                 self._handle_data(tick)
@@ -476,6 +520,10 @@ class SchwabDataClient(LiveMarketDataClient):
                     reader.cancel()
                 await stream.close()
                 raise
+        previous = self._rebaseline_task
+        if previous is not None and not previous.done():
+            previous.cancel()
+            self._rebaseline_task = None
         await self._rebaseline()
         return True
 
@@ -497,23 +545,50 @@ class SchwabDataClient(LiveMarketDataClient):
             start_ns = datetime_to_ns(request.start)
         else:
             start_ns = end_ns - _DEFAULT_LOOKBACK_DAYS[frequency_type] * _DAY_NS
-        history = await self._client.price_history(
-            {
-                "symbol": instrument.raw_symbol.value,
-                "frequencyType": frequency_type,
-                "frequency": frequency,
-                "startDate": start_ns // 1_000_000,
-                "endDate": end_ns // 1_000_000,
-                "needExtendedHoursData": self._config.bars_extended_hours,
-            }
-        )
+        period_type = "day" if frequency_type == "minute" else "year"
+        chunk_ns = 10 * _DAY_NS if frequency_type == "minute" else max(end_ns - start_ns, 1)
+        candles: list[Mapping[str, Any]] = []
+        cursor_ns = start_ns
+        try:
+            while True:
+                chunk_end_ns = min(cursor_ns + chunk_ns, end_ns)
+                history = await self._client.price_history(
+                    {
+                        "symbol": instrument.raw_symbol.value,
+                        "periodType": period_type,
+                        "frequencyType": frequency_type,
+                        "frequency": frequency,
+                        "startDate": cursor_ns // 1_000_000,
+                        "endDate": chunk_end_ns // 1_000_000,
+                        "needExtendedHoursData": self._config.bars_extended_hours,
+                    }
+                )
+                candles.extend(history.get("candles") or [])
+                if chunk_end_ns >= end_ns:
+                    break
+                cursor_ns = chunk_end_ns
+        except SchwabError as error:
+            self._log.error(f"Could not fetch {bar_type} bars: {error}")
+            self._handle_bars(bar_type, [], request.id, request.start, request.end, request.params)
+            return
+        seen_ts: set[Any] = set()
+        unique_candles: list[Mapping[str, Any]] = []
+        for candle in candles:
+            stamp = candle.get("datetime")
+            if stamp in seen_ts:
+                continue
+            seen_ts.add(stamp)
+            unique_candles.append(candle)
+        ts_init = self._clock.timestamp_ns()
         bars = parse_candles(
             bar_type,
-            history.get("candles") or [],
+            unique_candles,
             instrument,
-            self._clock.timestamp_ns(),
+            ts_init,
             on_close=self._config.bars_timestamp_on_close,
         )
+        if self._config.bars_timestamp_on_close and request.end is None:
+            bars = [bar for bar in bars if bar.ts_event <= ts_init]
         if request.limit and len(bars) > request.limit:
             bars = bars[-request.limit :]
         if not bars:

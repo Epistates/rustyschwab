@@ -202,8 +202,8 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 /// Map a non-2xx response to an [`Error`].
 ///
 /// 429 becomes [`Error::RateLimit`] carrying the server's `Retry-After`
-/// value (default 60 s when absent/unparseable) so the retry policy can
-/// honor the server-directed delay instead of blind exponential backoff.
+/// value (`secs.max(1).min(MAX_RETRY_AFTER_SECS)` when present and parseable,
+/// or `0` when absent/unparseable so the retry policy falls back to backoff).
 async fn error_from_response(response: Response) -> Error {
     let status = response.status();
 
@@ -213,8 +213,8 @@ async fn error_from_response(response: Response) -> Error {
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(parse_retry_after)
-            .unwrap_or(60)
-            .min(MAX_RETRY_AFTER_SECS);
+            .map(|secs| secs.clamp(1, MAX_RETRY_AFTER_SECS))
+            .unwrap_or(0);
         return Error::RateLimit { retry_after };
     }
 
@@ -254,7 +254,7 @@ async fn read_capped(mut response: Response, limit: usize) -> Result<Option<Vec<
     Ok(Some(body))
 }
 
-fn parse_retry_after(value: &str) -> Option<u64> {
+pub(crate) fn parse_retry_after(value: &str) -> Option<u64> {
     value.parse().ok().or_else(|| {
         jiff::fmt::rfc2822::parse(value).ok().map(|date| {
             date.timestamp()

@@ -72,9 +72,10 @@ def _decimal(value: Any) -> Decimal | None:
     if value is None or isinstance(value, bool):
         return None
     try:
-        return Decimal(str(value))
+        parsed = Decimal(str(value))
     except ArithmeticError:
         return None
+    return parsed if parsed.is_finite() else None
 
 
 def decimals_of(value: Decimal) -> int:
@@ -206,7 +207,7 @@ def parse_quote_instruments(
             continue
         kind = item.get("assetMainType")
         instrument: Instrument | None = None
-        if kind == "EQUITY":
+        if kind in ("EQUITY", "ETF"):
             instrument = parse_equity(item, ts_init)
         elif kind == "OPTION":
             instrument = parse_option(item, ts_init)
@@ -295,6 +296,7 @@ class LevelOneDecoder:
     ) -> tuple[QuoteTick | None, TradeTick | None]:
         """Merge one delta and return the ticks it completes."""
         previous_volume = self._state.get("totalVolume")
+        previous_trade_time = self._state.get("tradeTime")
         bad_volume = False
         for key, value in content.items():
             if key == "key" or value is None:
@@ -310,8 +312,12 @@ class LevelOneDecoder:
         if any(k in content for k in ("bidPrice", "askPrice", "bidSize", "askSize")):
             quote = self._quote(content, message_ms, ts_init)
         trade = None
-        if not bad_volume and ("lastPrice" in content or "lastSize" in content):
-            trade = self._trade(content, previous_volume, message_ms, ts_init)
+        if not bad_volume and any(
+            k in content for k in ("lastPrice", "lastSize", "tradeTime", "totalVolume")
+        ):
+            trade = self._trade(
+                content, previous_volume, previous_trade_time, message_ms, ts_init
+            )
         return quote, trade
 
     def _quote(
@@ -356,6 +362,7 @@ class LevelOneDecoder:
         self,
         content: Mapping[str, Any],
         previous_volume: Any,
+        previous_trade_time: Any,
         message_ms: int | None,
         ts_init: int,
     ) -> TradeTick | None:
@@ -365,12 +372,12 @@ class LevelOneDecoder:
         )
         if price is None or size is None:
             return None
-        # A delta that carries a last price but neither a new trade time nor a
-        # new volume is a restatement, not a trade.
+        # A delta that carries neither a new trade time nor a new volume is a
+        # restatement, not a trade.
         volume = state.get("totalVolume")
-        if "tradeTime" not in content and (
-            "totalVolume" not in content or volume == previous_volume
-        ):
+        new_trade_time = "tradeTime" in content and state.get("tradeTime") != previous_trade_time
+        new_volume = "totalVolume" in content and volume != previous_volume
+        if not new_trade_time and not new_volume:
             return None
         traded_ms = _decimal(content.get("tradeTime"))
         ts_event = _ms_to_ns(traded_ms) or (message_ms * _MS if message_ms else None) or ts_init

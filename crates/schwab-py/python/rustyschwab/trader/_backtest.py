@@ -361,6 +361,7 @@ async def run_backtest(
                 end_ms,
                 frequency_type=frequency_type,
                 frequency=freq,
+                extended_hours=not simulation.regular_hours_only,
             )
         else:
             candles = await store.candles(
@@ -369,6 +370,7 @@ async def run_backtest(
                 end_ms,
                 frequency_type=frequency_type,
                 frequency=freq,
+                extended_hours=not simulation.regular_hours_only,
             )
             history = {"symbol": symbol, "empty": not candles, "candles": candles}
         histories.append(history)
@@ -414,7 +416,7 @@ async def run_backtest(
         broker = await PaperBroker.open(
             directory / "venue.sqlite3",
             simulation.paper_config(
-                cash, clock="replay", quote_max_age_ms=min(60_000, candle_ms), limits=limits
+                cash, clock="replay", quote_max_age_ms=max(60_000, candle_ms), limits=limits
             ),
         )
         tc = Context("backtest", symbols, cash, max_candles=max_candles)
@@ -426,7 +428,9 @@ async def run_backtest(
         sent = True
         for index, at in enumerate(times):
             # A bar's quotes run from its open up to the next bar's; the
-            # strategy sees the candle once they have all printed.
+            # strategy sees intra-bar quotes/books/fills chronologically first,
+            # then the completed candle once they have all printed.
+            due = set(venue._carried_day_orders)
             boundary = _bar_end_ms(at, frequency_type, freq, candle_ms)
             if index + 1 < len(times):
                 boundary = min(boundary, times[index + 1])
@@ -439,13 +443,18 @@ async def run_backtest(
             cursor = batch_end
             # The account changes only through fills, sessions (expiries and
             # settlement) and the orders the strategy sent or still has open.
-            if sent or filled or session_changed or runner.open:
+            if sent or filled or session_changed or runner.open or due:
                 await venue.sync(tc, runner)
-            wake: list[Event] = list(bars[at])
+            if due:
+                await venue.expire_carried(due, runner)
+            intra: list[Event] = []
             while extra_cursor < len(extra) and extra[extra_cursor]["time"] < boundary:
-                wake.append(extra[extra_cursor])
+                intra.append(extra[extra_cursor])
                 extra_cursor += 1
-            sent = await runner.wake(wake)
+            sent = False
+            if intra:
+                sent = await runner.wake(intra)
+            sent = await runner.wake(list(bars[at])) or sent
             runner.mark_equity()
 
         await _apply(venue, runner, events[cursor:])

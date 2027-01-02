@@ -9,7 +9,9 @@
 use crate::errors::Failure;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PyString, PyTuple,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Number, Value};
@@ -79,7 +81,35 @@ pub fn to_json(obj: &Bound<'_, PyAny>) -> Result<Value, Failure> {
     json_at(obj, "", 0)
 }
 
+fn mapping_to_json<'py>(
+    iter: impl Iterator<Item = Result<(Bound<'py, PyAny>, Bound<'py, PyAny>), Failure>>,
+    path: &str,
+    depth: usize,
+) -> Result<Value, Failure> {
+    let fail = |message: String| Failure::field(path, message);
+    let mut map = Map::new();
+    for pair in iter {
+        let (key, value) = pair?;
+        let key: String = key.extract().map_err(|_| {
+            fail(format!(
+                "{} has a {} key; keys must be strings",
+                at(path),
+                type_name(&key)
+            ))
+        })?;
+        let child = if path.is_empty() {
+            key.clone()
+        } else {
+            format!("{path}.{key}")
+        };
+        map.insert(key, json_at(&value, &child, depth + 1)?);
+    }
+    Ok(Value::Object(map))
+}
+
 fn json_at(obj: &Bound<'_, PyAny>, path: &str, depth: usize) -> Result<Value, Failure> {
+    static MAPPING: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static SEQUENCE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     let fail = |message: String| Failure::field(path, message);
     let python = |error: PyErr| Failure::field(path, error.to_string());
     if depth > MAX_DEPTH {
@@ -113,25 +143,45 @@ fn json_at(obj: &Bound<'_, PyAny>, path: &str, depth: usize) -> Result<Value, Fa
         return Ok(Value::String(obj.extract().map_err(python)?));
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut map = Map::with_capacity(dict.len());
-        for (key, value) in dict.iter() {
-            let key: String = key.extract().map_err(|_| {
-                fail(format!(
-                    "{} has a {} key; keys must be strings",
-                    at(path),
-                    type_name(&key)
-                ))
-            })?;
-            let child = if path.is_empty() {
-                key.clone()
-            } else {
-                format!("{path}.{key}")
-            };
-            map.insert(key, json_at(&value, &child, depth + 1)?);
-        }
-        return Ok(Value::Object(map));
+        return mapping_to_json(dict.iter().map(Ok), path, depth);
     }
     if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
+        let items = obj
+            .try_iter()
+            .map_err(python)?
+            .enumerate()
+            .map(|(index, item)| {
+                json_at(
+                    &item.map_err(python)?,
+                    &format!("{path}[{index}]"),
+                    depth + 1,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Value::Array(items));
+    }
+    if is_instance(&MAPPING, obj, "collections.abc", "Mapping").map_err(python)? {
+        let items = obj.call_method0("items").map_err(python)?;
+        let iter = items.try_iter().map_err(python)?.map(|entry| {
+            let entry = entry.map_err(python)?;
+            let mut pair = entry.try_iter().map_err(python)?;
+            let key = pair
+                .next()
+                .ok_or_else(|| fail(format!("{} mapping item missing key", at(path))))?
+                .map_err(python)?;
+            let value = pair
+                .next()
+                .ok_or_else(|| fail(format!("{} mapping item missing value", at(path))))?
+                .map_err(python)?;
+            Ok((key, value))
+        });
+        return mapping_to_json(iter, path, depth);
+    }
+    if !(obj.is_instance_of::<PyBytes>()
+        || obj.is_instance_of::<PyByteArray>()
+        || obj.is_instance_of::<PyMemoryView>())
+        && is_instance(&SEQUENCE, obj, "collections.abc", "Sequence").map_err(python)?
+    {
         let items = obj
             .try_iter()
             .map_err(python)?
@@ -419,6 +469,43 @@ dec_huge = decimal.Decimal('1E100000000')
                 Some(&scope),
             )?;
             for name in ["deep", "cycle", "null_tz", "dec_nan", "dec_inf", "dec_huge"] {
+                let obj = scope.get_item(name)?.expect(name);
+                assert!(to_json(&obj).is_err(), "{name} should be rejected");
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn generic_mappings_and_sequences_are_accepted_while_byte_types_are_rejected() {
+        run(|py| {
+            let scope = PyDict::new(py);
+            py.run(
+                cr#"
+import collections, collections.abc, types
+
+class CustomSeq(collections.abc.Sequence):
+    def __init__(self, data): self._data = data
+    def __getitem__(self, i): return self._data[i]
+    def __len__(self): return len(self._data)
+
+value = {
+    'proxy': types.MappingProxyType({'a': 1}),
+    'user': collections.UserDict({'b': CustomSeq([2, 3])}),
+}
+bad_bytes = b'abc'
+bad_bytearray = bytearray(b'abc')
+bad_memoryview = memoryview(b'abc')
+"#,
+                Some(&scope),
+                Some(&scope),
+            )?;
+            let value = scope.get_item("value")?.expect("value");
+            assert_eq!(
+                to_json(&value).unwrap(),
+                json!({"proxy": {"a": 1}, "user": {"b": [2, 3]}})
+            );
+            for name in ["bad_bytes", "bad_bytearray", "bad_memoryview"] {
                 let obj = scope.get_item(name)?.expect(name);
                 assert!(to_json(&obj).is_err(), "{name} should be rejected");
             }

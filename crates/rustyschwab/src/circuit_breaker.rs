@@ -119,12 +119,21 @@ impl CircuitBreaker {
         }
     }
     pub fn state(&self) -> CircuitState {
-        self.state.lock().kind
+        let s = self.state.lock();
+        if self.config.enabled
+            && s.kind == CircuitState::Open
+            && s.opened
+                .is_some_and(|t| t.elapsed() >= self.config.open_duration)
+        {
+            CircuitState::HalfOpen
+        } else {
+            s.kind
+        }
     }
     pub fn failure_count(&self) -> u32 {
         self.state.lock().failures
     }
-    fn transition(s: &mut State, next: CircuitState) {
+    fn transition(s: &mut State, next: CircuitState) -> Option<(CircuitState, CircuitState)> {
         let from = s.kind;
         s.kind = next;
         s.generation = s.generation.wrapping_add(1);
@@ -138,48 +147,95 @@ impl CircuitBreaker {
         if next == CircuitState::Closed {
             s.failures = 0;
         }
-        if from != next {
-            record_transition(from, next);
-        }
+        (from != next).then_some((from, next))
     }
-    fn ready(&self, s: &mut State) -> bool {
+    fn ready(&self, s: &mut State) -> (bool, Option<(CircuitState, CircuitState)>) {
         if !self.config.enabled {
-            return true;
+            return (true, None);
         }
+        let mut transitioned = None;
         if s.kind == CircuitState::Open
             && s.opened
                 .is_some_and(|t| t.elapsed() >= self.config.open_duration)
         {
-            Self::transition(s, CircuitState::HalfOpen);
+            transitioned = Self::transition(s, CircuitState::HalfOpen);
         }
-        s.kind == CircuitState::Closed
+        let allowed = s.kind == CircuitState::Closed
             || (s.kind == CircuitState::HalfOpen
-                && s.probes < self.config.half_open_max_requests.max(1))
+                && s.probes < self.config.half_open_max_requests.max(1));
+        (allowed, transitioned)
     }
     /// Advisory check; does not consume a probe. `call` atomically reserves it.
     pub fn is_allowed(&self) -> bool {
-        self.ready(&mut self.state.lock())
+        let (allowed, transitioned) = {
+            let mut s = self.state.lock();
+            self.ready(&mut s)
+        };
+        if let Some((from, to)) = transitioned {
+            record_transition(from, to);
+        }
+        allowed
     }
     pub async fn call<F, Fut, T>(&self, f: F) -> Result<T>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let permit = {
+        self.call_inner(None, f).await
+    }
+    /// Like [`call`](Self::call), storing the acquired generation into
+    /// `gen_slot` right after `ready()` transitions and acquires the permit.
+    #[allow(dead_code)] // Wired in Wave 2 by `client.rs`.
+    pub(crate) async fn call_with_generation<F, Fut, T>(
+        &self,
+        gen_slot: &std::sync::atomic::AtomicU64,
+        f: F,
+    ) -> Result<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        self.call_inner(Some(gen_slot), f).await
+    }
+    async fn call_inner<F, Fut, T>(
+        &self,
+        gen_slot: Option<&std::sync::atomic::AtomicU64>,
+        f: F,
+    ) -> Result<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let (permit, transitioned) = {
             let mut s = self.state.lock();
-            if !self.ready(&mut s) {
+            let (allowed, transitioned) = self.ready(&mut s);
+            if !allowed {
+                drop(s);
+                if let Some((from, to)) = transitioned {
+                    record_transition(from, to);
+                }
                 return Err(Error::CircuitOpen);
             }
             let probe = self.config.enabled && s.kind == CircuitState::HalfOpen;
             if probe {
                 s.probes += 1;
             }
-            Permit {
-                breaker: self,
-                generation: s.generation,
-                probe,
+            let generation = s.generation;
+            if let Some(slot) = gen_slot {
+                slot.store(generation, std::sync::atomic::Ordering::Release);
             }
+            (
+                Permit {
+                    breaker: self,
+                    generation,
+                    probe,
+                },
+                transitioned,
+            )
         };
+        if let Some((from, to)) = transitioned {
+            record_transition(from, to);
+        }
         let result = f().await;
         self.record(permit.generation, responded(&result), unhealthy(&result));
         result
@@ -199,26 +255,38 @@ impl CircuitBreaker {
         if !self.config.enabled {
             return;
         }
-        let mut s = self.state.lock();
-        if s.generation != generation {
-            return;
-        }
-        match s.kind {
-            CircuitState::Closed if failure => {
-                s.failures += 1;
-                if s.failures >= self.config.failure_threshold.max(1) {
-                    Self::transition(&mut s, CircuitState::Open);
-                }
+        let transitioned = {
+            let mut s = self.state.lock();
+            if s.generation != generation {
+                return;
             }
-            CircuitState::Closed if success => s.failures = 0,
-            CircuitState::HalfOpen if failure => Self::transition(&mut s, CircuitState::Open),
-            CircuitState::HalfOpen if success => {
-                s.successes += 1;
-                if s.successes >= self.config.success_threshold.max(1) {
-                    Self::transition(&mut s, CircuitState::Closed);
+            match s.kind {
+                CircuitState::Closed if failure => {
+                    s.failures += 1;
+                    if s.failures >= self.config.failure_threshold.max(1) {
+                        Self::transition(&mut s, CircuitState::Open)
+                    } else {
+                        None
+                    }
                 }
+                CircuitState::Closed if success => {
+                    s.failures = 0;
+                    None
+                }
+                CircuitState::HalfOpen if failure => Self::transition(&mut s, CircuitState::Open),
+                CircuitState::HalfOpen if success => {
+                    s.successes += 1;
+                    if s.successes >= self.config.success_threshold.max(1) {
+                        Self::transition(&mut s, CircuitState::Closed)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
             }
-            _ => {}
+        };
+        if let Some((from, to)) = transitioned {
+            record_transition(from, to);
         }
     }
     #[cfg(test)]
@@ -232,7 +300,10 @@ impl CircuitBreaker {
         self.record(g, true, false);
     }
     pub fn reset(&self) {
-        Self::transition(&mut self.state.lock(), CircuitState::Closed);
+        let transitioned = Self::transition(&mut self.state.lock(), CircuitState::Closed);
+        if let Some((from, to)) = transitioned {
+            record_transition(from, to);
+        }
     }
 }
 
@@ -470,5 +541,35 @@ mod tests {
         let current_gen = breaker.generation();
         breaker.record_unanswered(current_gen);
         assert_eq!(breaker.state(), CircuitState::Open);
+    }
+
+    #[tokio::test]
+    async fn state_reports_half_open_after_elapsed_and_call_with_generation_records_it() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let config = CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 1,
+            open_duration: Duration::from_millis(30),
+            ..Default::default()
+        };
+        let breaker = CircuitBreaker::new(config);
+        breaker.record_failure();
+        let open_gen = breaker.generation();
+        assert_eq!(breaker.state(), CircuitState::Open);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            breaker.state(),
+            CircuitState::HalfOpen,
+            "state() must reflect elapsed open_duration without waiting for is_allowed()"
+        );
+
+        let slot = AtomicU64::new(0);
+        let res = breaker
+            .call_with_generation(&slot, || async { Ok(7) })
+            .await;
+        assert_eq!(res.unwrap(), 7);
+        assert_ne!(slot.load(Ordering::Acquire), open_gen);
+        assert_eq!(breaker.state(), CircuitState::Closed);
     }
 }

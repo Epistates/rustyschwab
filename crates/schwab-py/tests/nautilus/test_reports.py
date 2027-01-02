@@ -137,3 +137,42 @@ def test_balances_without_a_value_are_an_error_not_a_zero() -> None:
     account["securitiesAccount"]["currentBalances"] = {"cashBalance": 1.0}
     with pytest.raises(ValueError, match="lack"):
         account_balances(account, "MARGIN")
+
+
+def test_etf_and_sub_share_drip_positions_and_non_finite_quantities() -> None:
+    from rustyschwab.nautilus.reports import _quantity
+
+    for bad in ("NaN", "Infinity", "-Infinity", Decimal("NaN"), True, None):
+        assert _quantity(bad) == Decimal(0)
+
+    account = account_json(
+        positions=[
+            position_json(
+                "SPY", long=5, averageLongPrice=500.0,
+                instrument={"assetType": "COLLECTIVE_INVESTMENT", "symbol": "SPY"},
+            ),
+            position_json("DRIP", long=0.45, averageLongPrice=100.0),
+            position_json("SHORTDRIP", short=0.25, averageShortPrice=50.0),
+        ]
+    )
+    reports = position_reports(account, account_id=ACCOUNT, ts_init=5)
+    by_id = {str(r.instrument_id): r for r in reports}
+    assert list(by_id) == ["SPY.SCHWAB"]
+    assert by_id["SPY.SCHWAB"].position_side == PositionSide.LONG
+    assert int(by_id["SPY.SCHWAB"].quantity) == 5
+
+
+def test_account_balances_preserve_rounding_invariant_for_sub_cent_values() -> None:
+    account = account_json()
+    balances = account["securitiesAccount"]["currentBalances"]
+    balances["liquidationValue"] = "100.004"
+    balances["availableFunds"] = "100.004"
+    (balance,), _ = account_balances(account, "MARGIN")
+    assert balance.total.as_decimal() == Decimal("100.00")
+    assert balance.free.as_decimal() == Decimal("100.00")
+    assert balance.locked.as_decimal() == Decimal("0.00")
+
+    balances["liquidationValue"] = "100.006"
+    balances["availableFunds"] = "100.004"
+    (balance,), _ = account_balances(account, "MARGIN")
+    assert balance.total.as_decimal() == balance.free.as_decimal() + balance.locked.as_decimal()

@@ -556,7 +556,7 @@ async fn denials_are_structured_tool_results() {
     assert_eq!(awaiting[0].digest, intent_digest("place_order", &args));
     assert!(
         crate::approvals::describe(&awaiting[0].tool, &awaiting[0].arguments)
-            .contains("BUY 2 AAPL LIMIT @ 50")
+            .contains("BUY 2 AAPL (EQUITY) LIMIT @ 50")
     );
     // Arguments the macro cannot extract are normalized into the contract.
     let malformed = error(
@@ -888,4 +888,23 @@ async fn ungranted_tools_are_refused_on_the_wire() {
         panic!("expected a response");
     };
     assert_eq!(reply.error.map(|e| e.code), Some(-32602));
+}
+
+#[tokio::test(start_paused = true)]
+async fn detached_write_holds_dead_man_in_flight_guard_past_caller_timeout() {
+    let (_dir, mut server) = writing_desk(Stalls {
+        write: Duration::from_secs(30),
+        ..Stalls::default()
+    });
+    server = server.with_dead_man_window(Duration::from_secs(60));
+    let beacon = server.dead_man.clone().unwrap();
+    let (late, took) = cancel(&server).await;
+    assert_eq!(took, Duration::from_secs(10));
+    assert_eq!(late["error"]["code"], "reconciliation_required", "{late}");
+    // Caller returned on timeout, but detached write MUST keep beacon in_flight > 0.
+    assert_eq!(beacon.status().seconds_left, 60);
+    // Advance past the 30s detached write stall so it finishes and drops its guard.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let records = server.audit.records().await.unwrap();
+    assert!(records[0].outcome.is_some());
 }

@@ -704,10 +704,11 @@ impl StreamCache {
         }
     }
     pub fn remove(&self, service: &str, keys: &[String]) {
-        self.inner
-            .write()
-            .snapshots
-            .retain(|(svc, key), _| svc != service || !keys.contains(key));
+        let mut cache = self.inner.write();
+        let drop_key = |(svc, key): &(String, String)| svc == service && keys.contains(key);
+        cache.snapshots.retain(|k, _| !drop_key(k));
+        cache.baselines.retain(|k, _| !drop_key(k));
+        cache.baseline_missing.retain(|k| !drop_key(k));
     }
     pub fn clear(&self) {
         {
@@ -720,6 +721,28 @@ impl StreamCache {
             cache.least_lag = None;
         }
         self.notify();
+    }
+    /// Clear all cached stream data, including account-activity events,
+    /// dedup digests, and eviction count. Used on disconnect, reconnect
+    /// setup, shutdown, and streaming-owner changes.
+    pub fn clear_all(&self) {
+        {
+            let mut cache = self.inner.write();
+            cache.snapshots.clear();
+            cache.status.ready = false;
+            cache.baselines.clear();
+            cache.baseline_missing.clear();
+            cache.reconciled_generation = None;
+            cache.least_lag = None;
+            cache.events.clear();
+            cache.event_digests.clear();
+            cache.events_evicted = 0;
+        }
+        self.notify();
+    }
+    #[cfg(test)]
+    pub(crate) fn record_test_event(&self, value: Value) {
+        self.put("ACCT_ACTIVITY".into(), "Account Activity".into(), value, 1);
     }
 }
 /// Feeds deltas continuously while REST recovery runs independently. A new
@@ -779,6 +802,7 @@ pub fn spawn_recovering_cache_feeder_with_policy(
                         task.abort();
                     }
                     cache.update_status(status.clone());
+                    metrics::gauge!(crate::metrics::STREAM_RECOVERY_READY).set(0.0);
                     if status.ready {
                         let cache = cache.clone();
                         let client = client.clone();
@@ -831,6 +855,7 @@ pub fn spawn_recovering_cache_feeder_with_policy(
         // The stream ended (its last `State` says why) or its client is
         // gone: nothing cached is current any more.
         cache.clear();
+        metrics::gauge!(crate::metrics::STREAM_RECOVERY_READY).set(0.0);
     })
 }
 
@@ -1597,5 +1622,69 @@ mod tests {
         assert!(!timed_out);
         assert_eq!(waited["truncated"], true);
         assert!(waited.to_string().len() < crate::contract::MAX_RESPONSE_BYTES);
+    }
+
+    #[test]
+    fn remove_clears_baselines_and_baseline_missing_and_clear_all_wipes_events() {
+        let cache = StreamCache::new();
+        cache.update_status(StreamStatus {
+            ready: true,
+            generation: 1,
+            ..Default::default()
+        });
+        let now = jiff::Timestamp::now().as_millisecond();
+        assert!(cache.apply_baseline(
+            1,
+            "LEVELONE_EQUITIES",
+            "AAPL",
+            json!({"quote": {"bidPrice": 100.0, "askPrice": 101.0, "quoteTime": now}})
+        ));
+        cache.baseline_unavailable(1, "LEVELONE_EQUITIES", "MISS");
+        assert!(
+            cache
+                .inner
+                .read()
+                .baselines
+                .contains_key(&("LEVELONE_EQUITIES".into(), "AAPL".into()))
+        );
+        assert!(
+            cache
+                .inner
+                .read()
+                .baseline_missing
+                .contains(&("LEVELONE_EQUITIES".into(), "MISS".into()))
+        );
+
+        cache.remove("LEVELONE_EQUITIES", &["AAPL".into(), "MISS".into()]);
+        assert!(
+            !cache
+                .inner
+                .read()
+                .baselines
+                .contains_key(&("LEVELONE_EQUITIES".into(), "AAPL".into()))
+        );
+        assert!(
+            !cache
+                .inner
+                .read()
+                .baseline_missing
+                .contains(&("LEVELONE_EQUITIES".into(), "MISS".into()))
+        );
+
+        for i in 0..1025 {
+            cache.put(
+                "ACCT_ACTIVITY".into(),
+                "Account Activity".into(),
+                json!({"id": i}),
+                i,
+            );
+        }
+        assert_eq!(cache.events()["evicted"], 1);
+        cache.clear_all();
+        let ev = cache.events();
+        assert!(ev["events"].as_array().unwrap().is_empty());
+        assert_eq!(ev["evicted"], 0);
+        assert!(cache.inner.read().event_digests.is_empty());
+        assert!(cache.inner.read().snapshots.is_empty());
     }
 }

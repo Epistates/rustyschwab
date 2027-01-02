@@ -103,3 +103,30 @@ async fn deadline_expired_during_429_wait_does_not_open_circuit_breaker() {
         rustyschwab::circuit_breaker::CircuitState::Closed
     );
 }
+
+#[tokio::test]
+async fn headerless_429_reports_zero_and_explicit_zero_reports_one() {
+    let server = MockServer::start().await;
+    let (client, _dir, _) = mock_client_with(&server, false, |config| {
+        config.client.retry.max_retries = 0;
+    });
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    match client.get_quotes(&["AAPL"]).await.unwrap_err() {
+        Error::RateLimit { retry_after } => assert_eq!(retry_after, 0),
+        other => panic!("expected Error::RateLimit {{ retry_after: 0 }}, got {other:?}"),
+    }
+    match client.get_quotes(&["AAPL"]).await.unwrap_err() {
+        Error::RateLimit { retry_after } => assert_eq!(retry_after, 1),
+        other => panic!("expected Error::RateLimit {{ retry_after: 1 }}, got {other:?}"),
+    }
+}

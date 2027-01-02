@@ -1130,3 +1130,35 @@ async fn partial_fills_shrink_held_reservations() {
     // Four remain held, so six more fit the ten-share cap.
     risk.reserve("A", "next", &order(6)).await.unwrap();
 }
+
+#[tokio::test]
+async fn readiness_reports_unhealthy_storage_instead_of_returning_err() {
+    use rustyschwab::{SchwabClient, auth::TokenStoreKind, config::SchwabConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = SchwabConfig::default();
+    cfg.oauth.app_key = "k".repeat(32);
+    cfg.oauth.app_secret = "s".repeat(16);
+    cfg.oauth.token_store_kind = TokenStoreKind::File;
+    cfg.oauth.tokens_file = dir.path().join("tokens.json");
+    cfg.oauth.auto_refresh = false;
+    cfg.streaming = None;
+    let client = SchwabClient::new(cfg).unwrap();
+    // Break schema version so `store.healthcheck()` returns an error.
+    client
+        .order_journal()
+        .database()
+        .run(|c| {
+            c.execute("UPDATE meta SET value='99' WHERE key='schema'", [])
+                .map(|_| ())
+                .map_err(|e| rustyschwab::Error::Storage(e.to_string()))
+        })
+        .await
+        .unwrap();
+    let status = client
+        .readiness(&["A".to_string()], 60_000)
+        .await
+        .expect("readiness must catch healthcheck failure instead of propagating Err");
+    assert!(!status.storage_healthy);
+    assert!(!status.reads_ready);
+    assert!(!status.trading_ready);
+}

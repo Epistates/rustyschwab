@@ -138,7 +138,8 @@ pub(super) async fn teardown_stream_slots(
     if let Some(handle) = feeder.write().await.take() {
         handle.abort();
     }
-    cache.clear();
+    cache.clear_all();
+    metrics::gauge!(crate::metrics::STREAM_RECOVERY_READY).set(0.0);
     existed
 }
 

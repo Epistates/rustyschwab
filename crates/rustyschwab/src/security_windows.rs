@@ -829,23 +829,34 @@ fn open_directory(path: &Path) -> Result<Option<File>> {
 /// creates in it are private at creation. An existing one must be a real
 /// directory (not a reparse point) that passes the same policy as a private
 /// file and passes its access on to the files created in it.
-pub fn ensure_private_directory(path: &Path) -> Result<()> {
-    if !path.exists() {
-        if let Some(parent) = path.parent()
-            && !parent.exists()
-        {
-            std::fs::create_dir_all(parent)?;
+fn create_private_dir_all(path: &Path, descriptor: &Local) -> Result<()> {
+    let mut missing = Vec::new();
+    let mut current = path;
+    while !current.as_os_str().is_empty() && !current.exists() {
+        missing.push(current);
+        match current.parent() {
+            Some(parent) if parent != current => current = parent,
+            _ => break,
         }
-        let descriptor = private_descriptor(true)?;
+    }
+    for dir in missing.into_iter().rev() {
         // SAFETY: the path is NUL-terminated, and `descriptor` outlives the
         // call, which copies the security attributes.
-        if unsafe { CreateDirectoryW(wide(path).as_ptr(), &attributes(&descriptor)) } == 0 {
+        if unsafe { CreateDirectoryW(wide(dir).as_ptr(), &attributes(descriptor)) } == 0 {
             let error = last_error();
-            // Another process may have created it first; it is checked below.
-            if !path.exists() {
+            // Another process may have created it first; leaf is checked below.
+            if !dir.exists() {
                 return Err(error);
             }
         }
+    }
+    Ok(())
+}
+
+pub fn ensure_private_directory(path: &Path) -> Result<()> {
+    if !path.exists() {
+        let descriptor = private_descriptor(true)?;
+        create_private_dir_all(path, &descriptor)?;
     }
     // Opened without following a reparse point and checked through the
     // handle, after creation: a link planted between the existence check

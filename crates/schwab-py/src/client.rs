@@ -9,7 +9,7 @@
 use crate::config::{Base, schwab_config, stream_config};
 use crate::convert::{Json, from_py, from_value, name_of, to_json};
 use crate::errors::Failure;
-use crate::runtime::{awaitable, enter};
+use crate::runtime::{awaitable, check_runtime_is_ours, enter};
 use crate::stream::Stream;
 use crate::submission::{answer_timeout, settle, tagged};
 use jiff::civil::Date;
@@ -32,6 +32,14 @@ pub(crate) struct Shared {
     initialized: tokio::sync::OnceCell<()>,
 }
 
+fn remaining_timeout(timeout: Duration, elapsed: Duration) -> Result<Duration, Failure> {
+    let remaining = timeout.saturating_sub(elapsed);
+    if remaining.is_zero() {
+        return Err(Error::timeout(timeout.as_secs().max(1)).into());
+    }
+    Ok(remaining)
+}
+
 impl Shared {
     /// The SDK client, once its token store is loaded. Every call starts
     /// here, so `Client` works without an explicit `init()`.
@@ -51,10 +59,12 @@ impl Shared {
             return Ok((self.ready().await?, None));
         };
         let started = tokio::time::Instant::now();
+        let secs = timeout.as_secs().max(1);
         let sdk = tokio::time::timeout(timeout, self.ready())
             .await
-            .map_err(|_| Error::timeout(timeout.as_secs()))??;
-        Ok((sdk, Some(timeout.saturating_sub(started.elapsed()))))
+            .map_err(|_| Error::timeout(secs))??;
+        let remaining = remaining_timeout(timeout, started.elapsed())?;
+        Ok((sdk, Some(remaining)))
     }
 }
 
@@ -71,6 +81,7 @@ pub struct Client {
 
 impl Client {
     fn build(py: Python<'_>, base: Base, config: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        check_runtime_is_ours()?;
         let config = schwab_config(base, config).map_err(|f| crate::errors::to_pyerr(py, f))?;
         let streaming = config.streaming.clone();
         let sdk = py
@@ -701,5 +712,31 @@ impl Client {
             let sdk = shared.ready().await?;
             Stream::connect(sdk, config, named_fields).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remaining_timeout_rejects_elapsed_and_rounds_subsecond_up() {
+        let err =
+            remaining_timeout(Duration::from_millis(500), Duration::from_millis(500)).unwrap_err();
+        let Failure::Sdk(Error::Timeout { duration, .. }) = err else {
+            panic!("expected timeout failure, got {err:?}");
+        };
+        assert_eq!(duration, 1);
+
+        let err = remaining_timeout(Duration::from_secs(3), Duration::from_secs(4)).unwrap_err();
+        let Failure::Sdk(Error::Timeout { duration, .. }) = err else {
+            panic!("expected timeout failure, got {err:?}");
+        };
+        assert_eq!(duration, 3);
+
+        assert_eq!(
+            remaining_timeout(Duration::from_secs(3), Duration::from_secs(1)).unwrap(),
+            Duration::from_secs(2)
+        );
     }
 }

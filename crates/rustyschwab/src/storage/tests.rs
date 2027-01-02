@@ -886,3 +886,94 @@ fn import_legacy_ignores_duplicate_order_tags() {
         .unwrap();
     assert_eq!(count, 1);
 }
+
+#[tokio::test]
+async fn quota_db_is_decoupled_from_state_write_lock() {
+    use crate::coordination::Coordinator;
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDatabase::new(dir.path().join("decoupled.json"));
+    db.open().unwrap();
+    let quota_path = db.quota_db_path();
+    assert_eq!(
+        quota_path,
+        db.path().parent().unwrap().join("quota.sqlite3")
+    );
+    // First call records `(10, 10)` in `quota.sqlite3` without touching `state.write.lock`.
+    let held = hold_write_lock(&db);
+    tokio::time::timeout(Duration::from_secs(2), db.quota("cred", 10, 10))
+        .await
+        .expect("quota must not wait on state.write.lock")
+        .unwrap()
+        .is_zero()
+        .then_some(())
+        .expect("first quota admitted immediately");
+    tokio::time::timeout(Duration::from_secs(2), db.quota("cred", 10, 10))
+        .await
+        .expect("steady-state quota must not wait on state.write.lock")
+        .unwrap();
+    held.unlock().unwrap();
+    let conn = Connection::open(&quota_path).unwrap();
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert!(mode.eq_ignore_ascii_case("wal"));
+}
+
+#[test]
+fn single_component_relative_sqlite3_path_uses_dot_parent() {
+    let db = StateDatabase::new(PathBuf::from("state.sqlite3"));
+    assert_eq!(db.quota_db_path(), Path::new(".").join("quota.sqlite3"));
+}
+
+#[tokio::test]
+async fn backup_switches_to_delete_journal_mode_and_restore_uses_immutable_uri() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDatabase::new(dir.path().join("src/state.json"));
+    db.write(|c| insert(c, "marker")).await.unwrap();
+    let backup = dir.path().join("backups/state.sqlite3");
+    db.backup(backup.clone()).await.unwrap();
+    let header = std::fs::read(&backup).unwrap();
+    assert_eq!(
+        header[18..20],
+        [1, 1],
+        "backup must use DELETE journal mode, not WAL"
+    );
+    assert!(!sidecar(&backup, "-wal").exists());
+    assert!(!sidecar(&backup, "-shm").exists());
+    let restored = StateDatabase::restore(backup, dir.path().join("restored/state.sqlite3"))
+        .await
+        .unwrap();
+    assert!(restored.run(|c| meta::exists(c, "marker")).await.unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn import_legacy_rejects_insecure_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("legacy.json");
+    std::fs::write(&legacy, b"{}").unwrap();
+    std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut conn = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    migrate(&mut conn).unwrap();
+    assert!(import_legacy(&mut conn, &legacy).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wedged_init_lock_does_not_stall_write_lock_waiters() {
+    let dir = tempfile::tempdir().unwrap();
+    let behind = one_release_behind(dir.path(), "isolated.json");
+    let held_init = hold_init_lock(&behind);
+    let waiter = {
+        let behind = behind.clone();
+        tokio::spawn(async move { behind.run(|_| Ok(())).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Meanwhile, a second handle on the same file opens write.lock without stalling.
+    let sibling = StateDatabase::new(dir.path().join("other/state.sqlite3"));
+    sibling.write(|c| insert(c, "ok")).await.unwrap();
+    // And behind's own lock_thread is never occupied by init.lock.
+    assert!(behind.inner.locker.lock().is_none());
+    waiter.abort();
+    held_init.unlock().unwrap();
+}

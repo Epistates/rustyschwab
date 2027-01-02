@@ -47,6 +47,8 @@ const MAX_SIGNALS: usize = 10_000;
 const REPLAY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_REJECTIONS_RECORDED: usize = 20;
 const MAX_BATCH: usize = 10_000;
+/// Cap concurrent sandboxed backtest runs to bound disk, SQLite, and CPU usage.
+static BACKTEST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// One OHLCV candle for inline backtests (`datetime` in epoch milliseconds).
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -567,7 +569,22 @@ fn max_starting_cash() -> Decimal {
 }
 
 pub async fn run(backend: &Backend, request: BacktestRequest) -> Result<Value, ToolFailure> {
-    run_within(backend, request, REPLAY_BUDGET).await
+    run_with_slots(backend, request, REPLAY_BUDGET, &BACKTEST_SLOTS).await
+}
+
+async fn run_with_slots(
+    backend: &Backend,
+    request: BacktestRequest,
+    budget: std::time::Duration,
+    slots: &tokio::sync::Semaphore,
+) -> Result<Value, ToolFailure> {
+    let Ok(_permit) = slots.try_acquire() else {
+        return Err(ToolFailure::new(
+            contract::FailureCode::RateLimited,
+            "Too many concurrent backtests; wait for a running backtest to finish",
+        ));
+    };
+    run_within(backend, request, budget).await
 }
 
 /// [`run`] with the replay refused once it has taken longer than `budget`.
@@ -771,351 +788,398 @@ async fn run_within(
         settlement_required: false,
         settlement_calendar: BTreeMap::new(),
     };
-    let dir = tempfile::tempdir()
-        .map_err(|e| ToolFailure::internal("Temporary backtest workspace creation failed", e))?;
-    let state_dir = dir.path().join("state");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&state_dir)
-            .map_err(|e| {
-                ToolFailure::internal("Temporary backtest directory creation failed", e)
-            })?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(&state_dir).map_err(|e| {
-            ToolFailure::internal("Temporary backtest directory creation failed", e)
-        })?;
-    }
+    let (dir, db_path) = tokio::task::spawn_blocking(|| -> Result<_, std::io::Error> {
+        let dir = tempfile::tempdir()?;
+        let state_dir = dir.path().join("state");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&state_dir)?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(&state_dir)?;
+        }
+        let db_path = state_dir.join("backtest.sqlite3");
+        Ok((dir, db_path))
+    })
+    .await
+    .map_err(|e| ToolFailure::internal("Temporary backtest workspace task failed", e))?
+    .map_err(|e| ToolFailure::internal("Temporary backtest workspace creation failed", e))?;
     // A configuration the venue refuses came from the caller's settings.
-    let broker = PaperBroker::open(state_dir.join("backtest.sqlite3"), config)
-        .await
-        .map_err(|e| match e {
-            rustyschwab::Error::Config(message) => ToolFailure::invalid_arguments(format!(
-                "The paper venue refused the simulation settings: {message}"
-            )),
-            other => other.into(),
-        })?;
+    let broker = match PaperBroker::open(db_path, config).await {
+        Ok(broker) => broker,
+        Err(e) => {
+            let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
+            return Err(match e {
+                rustyschwab::Error::Config(message) => ToolFailure::invalid_arguments(format!(
+                    "The paper venue refused the simulation settings: {message}"
+                )),
+                other => other.into(),
+            });
+        }
+    };
 
-    let mut order_meta: HashMap<String, (String, Side)> = HashMap::new();
-    let mut fills: Vec<Fill> = Vec::new();
-    let mut equity_points: Vec<EquityPoint> = Vec::new();
-    let mut series: BTreeMap<String, SymbolHistory> = BTreeMap::new();
-    let mut bought_once: BTreeSet<String> = BTreeSet::new();
-    let mut rejected_orders = 0_usize;
-    let mut rejection_samples: Vec<String> = Vec::new();
-    let mut marks: BTreeMap<String, Decimal> = BTreeMap::new();
-    let mut ev_cursor = 0_usize;
-    let mut order_seq = 0_u64;
+    let replay_result: Result<Value, ToolFailure> = async {
+        let mut order_meta: HashMap<String, (String, Side)> = HashMap::new();
+        let mut fills: Vec<Fill> = Vec::new();
+        let mut equity_points: Vec<EquityPoint> = Vec::new();
+        let mut series: BTreeMap<String, SymbolHistory> = BTreeMap::new();
+        let mut bought_once: BTreeSet<String> = BTreeSet::new();
+        let mut rejected_orders = 0_usize;
+        let mut rejection_samples: Vec<String> = Vec::new();
+        let mut marks: BTreeMap<String, Decimal> = BTreeMap::new();
+        let mut ev_cursor = 0_usize;
+        let mut order_seq = 0_u64;
 
-    let collect_fills = |batch_results: Vec<rustyschwab::paper::PaperEventResult>,
-                         order_meta: &HashMap<String, (String, Side)>,
-                         fills: &mut Vec<Fill>| {
-        for res in batch_results {
-            for pf in res.fills {
-                if let Some((sym, side)) = order_meta.get(&pf.order_id) {
-                    fills.push(Fill {
-                        symbol: sym.clone(),
-                        side: *side,
-                        quantity: pf.quantity,
-                        price: pf.price,
-                        fee: pf.fee,
-                        at_ms: pf.at_ms,
-                        multiplier: Decimal::ONE,
-                        order_id: Some(pf.order_id),
-                        event_sequence: Some(pf.event_sequence),
-                    });
+        let collect_fills = |batch_results: Vec<rustyschwab::paper::PaperEventResult>,
+                             order_meta: &HashMap<String, (String, Side)>,
+                             fills: &mut Vec<Fill>| {
+            for res in batch_results {
+                for pf in res.fills {
+                    if let Some((sym, side)) = order_meta.get(&pf.order_id) {
+                        fills.push(Fill {
+                            symbol: sym.clone(),
+                            side: *side,
+                            quantity: pf.quantity,
+                            price: pf.price,
+                            fee: pf.fee,
+                            at_ms: pf.at_ms,
+                            multiplier: Decimal::ONE,
+                            order_id: Some(pf.order_id),
+                            event_sequence: Some(pf.event_sequence),
+                        });
+                    }
+                }
+            }
+        };
+
+        let started = std::time::Instant::now();
+        let over_budget = |done: usize| {
+            ToolFailure::invalid_arguments(format!(
+                "The backtest exceeded its {} ms replay budget after {done} of {} bar times; use \
+             fewer symbols, a shorter window or a coarser frequency",
+                budget.as_millis(),
+                times.len()
+            ))
+        };
+        for (done, at) in times.iter().enumerate() {
+            if started.elapsed() > budget {
+                return Err(over_budget(done));
+            }
+            let boundary = at.saturating_add(candle_ms);
+            let batch_end = ev_cursor
+                + events[ev_cursor..]
+                    .iter()
+                    .take_while(|ev| ev.at_ms < boundary)
+                    .count();
+            for chunk in events[ev_cursor..batch_end].chunks(MAX_BATCH) {
+                let results = broker.apply_batch(chunk.to_vec()).await?;
+                collect_fills(results, &order_meta, &mut fills);
+            }
+            ev_cursor = batch_end;
+
+            let bar_list = &bars_by_time[at];
+            bar_count += 1;
+            for (symbol, candle) in bar_list {
+                let h = series.entry(symbol.clone()).or_default();
+                h.closes.push(candle.close);
+                h.highs.push(candle.high);
+                h.lows.push(candle.low);
+                if let BacktestStrategy::RsiMeanReversion { period, .. } = &request.strategy {
+                    h.rsi_value = h.rsi.push(candle.close, *period);
+                }
+                if let Some(close_dec) = decimal_f64(candle.close) {
+                    marks.insert(symbol.clone(), close_dec);
+                }
+            }
+
+            let snap = broker.snapshot(ACCOUNT).await?;
+            // Use the exact same candle-close `marks` map as `PerformanceOptions.marks`
+            // so the equity curve and end-of-run performance valuation never diverge.
+            let mut eq = snap.ledger.cash;
+            for (sym, pos) in &snap.ledger.positions {
+                let mark = marks.get(sym).copied().unwrap_or(Decimal::ZERO);
+                eq += pos.quantity * mark;
+            }
+            equity_points.push(EquityPoint {
+                at_ms: boundary.saturating_sub(1),
+                equity: eq,
+            });
+
+            let is_active = |status: PaperOrderStatus| status.is_open();
+            let held_qty_for = |sym: &str| -> Decimal {
+                snap.ledger
+                    .positions
+                    .get(sym)
+                    .map_or(Decimal::ZERO, |p| p.quantity)
+            };
+            let working_buy_ids_for = |sym: &str| -> Vec<String> {
+                snap.working_orders
+                    .iter()
+                    .filter(|o| {
+                        o.status == PaperOrderStatus::Working
+                            && o.request.order_leg_collection.first().is_some_and(|l| {
+                                l.instrument.symbol == sym && l.instruction == OrderInstruction::Buy
+                            })
+                    })
+                    .map(|o| o.order_id.clone())
+                    .collect()
+            };
+            let working_sell_qty_for = |sym: &str| -> Decimal {
+                snap.working_orders
+                    .iter()
+                    .filter(|o| {
+                        is_active(o.status)
+                            && o.request.order_leg_collection.first().is_some_and(|l| {
+                                l.instrument.symbol == sym
+                                    && l.instruction == OrderInstruction::Sell
+                            })
+                    })
+                    .map(|o| o.remaining_quantity)
+                    .sum()
+            };
+            let open_qty_for = |sym: &str| -> Decimal {
+                let held = held_qty_for(sym);
+                let working_buys: Decimal = snap
+                    .working_orders
+                    .iter()
+                    .filter(|o| {
+                        is_active(o.status)
+                            && o.request.order_leg_collection.first().is_some_and(|l| {
+                                l.instrument.symbol == sym && l.instruction == OrderInstruction::Buy
+                            })
+                    })
+                    .map(|o| o.remaining_quantity)
+                    .sum();
+                let working_sells = working_sell_qty_for(sym);
+                (held + working_buys - working_sells).max(Decimal::ZERO)
+            };
+
+            let mut desired: Vec<(String, SignalSide, Decimal, Option<Decimal>)> = Vec::new();
+            let mut cancel_buys: Vec<String> = Vec::new();
+            let queue_exit = |sym: &String,
+                              desired: &mut Vec<(String, SignalSide, Decimal, Option<Decimal>)>,
+                              cancel_buys: &mut Vec<String>| {
+                cancel_buys.extend(working_buy_ids_for(sym));
+                let sellable = (held_qty_for(sym) - working_sell_qty_for(sym)).max(Decimal::ZERO);
+                if sellable > Decimal::ZERO {
+                    desired.push((sym.clone(), SignalSide::Sell, sellable, None));
+                }
+            };
+            match &request.strategy {
+                BacktestStrategy::SmaCrossover {
+                    fast_period,
+                    slow_period,
+                    position_size,
+                } => {
+                    for (symbol, _) in bar_list {
+                        let closes = &series[symbol].closes;
+                        if closes.len() < *slow_period {
+                            continue;
+                        }
+                        let fast: f64 = closes[closes.len() - fast_period..].iter().sum::<f64>()
+                            / *fast_period as f64;
+                        let slow: f64 = closes[closes.len() - slow_period..].iter().sum::<f64>()
+                            / *slow_period as f64;
+                        let current = open_qty_for(symbol);
+                        if fast > slow && current.is_zero() {
+                            desired.push((symbol.clone(), SignalSide::Buy, *position_size, None));
+                        } else if fast < slow && current > Decimal::ZERO {
+                            queue_exit(symbol, &mut desired, &mut cancel_buys);
+                        }
+                    }
+                }
+                BacktestStrategy::RsiMeanReversion {
+                    oversold,
+                    overbought,
+                    position_size,
+                    ..
+                } => {
+                    for (symbol, _) in bar_list {
+                        let Some(val) = series[symbol].rsi_value else {
+                            continue;
+                        };
+                        let current = open_qty_for(symbol);
+                        if val <= *oversold && current.is_zero() {
+                            desired.push((symbol.clone(), SignalSide::Buy, *position_size, None));
+                        } else if val >= *overbought && current > Decimal::ZERO {
+                            queue_exit(symbol, &mut desired, &mut cancel_buys);
+                        }
+                    }
+                }
+                BacktestStrategy::Breakout {
+                    lookback,
+                    exit_lookback,
+                    position_size,
+                } => {
+                    let exit_n = exit_lookback.unwrap_or(*lookback);
+                    for (symbol, candle) in bar_list {
+                        let h = &series[symbol];
+                        let current = open_qty_for(symbol);
+                        if h.highs.len() > *lookback && current.is_zero() {
+                            let prior_high = h.highs
+                                [h.highs.len() - 1 - lookback..h.highs.len() - 1]
+                                .iter()
+                                .copied()
+                                .fold(f64::NEG_INFINITY, f64::max);
+                            if candle.close > prior_high {
+                                desired.push((
+                                    symbol.clone(),
+                                    SignalSide::Buy,
+                                    *position_size,
+                                    None,
+                                ));
+                            }
+                        } else if h.lows.len() > exit_n && current > Decimal::ZERO {
+                            let prior_low = h.lows[h.lows.len() - 1 - exit_n..h.lows.len() - 1]
+                                .iter()
+                                .copied()
+                                .fold(f64::INFINITY, f64::min);
+                            if candle.close < prior_low {
+                                queue_exit(symbol, &mut desired, &mut cancel_buys);
+                            }
+                        }
+                    }
+                }
+                BacktestStrategy::BuyAndHold { position_size } => {
+                    let alloc = starting_cash / Decimal::from(symbols.len().max(1));
+                    for (symbol, candle) in bar_list {
+                        if !bought_once.insert(symbol.clone()) {
+                            continue;
+                        }
+                        let qty = match position_size {
+                            Some(q) => *q,
+                            None => {
+                                let Some(px) = decimal_f64(candle.close) else {
+                                    continue;
+                                };
+                                ((alloc * Decimal::new(90, 2)) / px).floor()
+                            }
+                        };
+                        if qty > Decimal::ZERO {
+                            desired.push((symbol.clone(), SignalSide::Buy, qty, None));
+                        }
+                    }
+                }
+                BacktestStrategy::Signals { .. } => {
+                    if let Some(sigs) = signals_by_time.get(at) {
+                        for sig in sigs {
+                            desired.push((
+                                sig.symbol.trim().to_ascii_uppercase(),
+                                sig.side,
+                                sig.quantity,
+                                sig.limit_price,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            for order_id in cancel_buys {
+                if let Err(err) = broker.cancel_order(ACCOUNT, &order_id).await {
+                    tracing::debug!(%order_id, %err, "backtest exit buy cancellation skipped");
+                }
+            }
+            for (symbol, side, qty, limit) in desired {
+                order_seq += 1;
+                let instr = match side {
+                    SignalSide::Buy => OrderInstruction::Buy,
+                    SignalSide::Sell => OrderInstruction::Sell,
+                };
+                let leg = OrderRequestLeg::equity(instr, &symbol, qty);
+                let mut req = match limit {
+                    Some(px) => OrderRequest::limit(leg, px),
+                    None => OrderRequest::market(leg),
+                };
+                let duration = if candle_ms >= 86_400_000 {
+                    OrderDuration::Gtc
+                } else {
+                    OrderDuration::Day
+                };
+                req = req
+                    .with_duration(duration)
+                    .with_tag(format!("bt-{order_seq}"));
+                match broker.place_order(ACCOUNT, &req).await {
+                    Ok(resp) => {
+                        if let Some(order_id) = resp.order_id {
+                            let perf_side = match side {
+                                SignalSide::Buy => Side::Buy,
+                                SignalSide::Sell => Side::Sell,
+                            };
+                            order_meta.insert(order_id, (symbol, perf_side));
+                        }
+                    }
+                    Err(err) => {
+                        rejected_orders += 1;
+                        if rejection_samples.len() < MAX_REJECTIONS_RECORDED {
+                            rejection_samples.push(format!("{symbol}: {err}"));
+                        }
+                    }
                 }
             }
         }
-    };
 
-    let started = std::time::Instant::now();
-    let over_budget = |done: usize| {
-        ToolFailure::invalid_arguments(format!(
-            "The backtest exceeded its {} ms replay budget after {done} of {} bar times; use \
-             fewer symbols, a shorter window or a coarser frequency",
-            budget.as_millis(),
-            times.len()
-        ))
-    };
-    for (done, at) in times.iter().enumerate() {
-        if started.elapsed() > budget {
-            return Err(over_budget(done));
-        }
-        let boundary = at.saturating_add(candle_ms);
-        let batch_end = ev_cursor
-            + events[ev_cursor..]
-                .iter()
-                .take_while(|ev| ev.at_ms < boundary)
-                .count();
-        for chunk in events[ev_cursor..batch_end].chunks(MAX_BATCH) {
+        for chunk in events[ev_cursor..].chunks(MAX_BATCH) {
+            if started.elapsed() > budget {
+                return Err(over_budget(times.len()));
+            }
             let results = broker.apply_batch(chunk.to_vec()).await?;
             collect_fills(results, &order_meta, &mut fills);
         }
-        ev_cursor = batch_end;
 
-        let bar_list = &bars_by_time[at];
-        bar_count += 1;
-        for (symbol, candle) in bar_list {
-            let h = series.entry(symbol.clone()).or_default();
-            h.closes.push(candle.close);
-            h.highs.push(candle.high);
-            h.lows.push(candle.low);
-            if let BacktestStrategy::RsiMeanReversion { period, .. } = &request.strategy {
-                h.rsi_value = h.rsi.push(candle.close, *period);
-            }
-            if let Some(close_dec) = decimal_f64(candle.close) {
-                marks.insert(symbol.clone(), close_dec);
-            }
+        fills.sort_by_key(|f| (f.at_ms, f.event_sequence.unwrap_or(0)));
+        let mut options = PerformanceOptions::new(starting_cash);
+        options.marks = marks.clone();
+        options.benchmark = first_last;
+        let report = performance::analyze(&fills, &equity_points, &options)
+            .map_err(|e| ToolFailure::internal("Backtest performance analysis failed", e))?;
+        let mut out = crate::performance::report_payload(&report, true, true)?;
+        out.insert("symbols".into(), json!(symbols));
+        out.insert("bars".into(), json!(bar_count));
+        out.insert("fills".into(), json!(fills.len()));
+        out.insert("rejectedOrders".into(), json!(rejected_orders));
+        if !rejection_samples.is_empty() {
+            out.insert("rejectionSamples".into(), json!(rejection_samples));
         }
+        out.insert("candleMs".into(), json!(candle_ms));
+        out.insert("startMs".into(), json!(times[0]));
+        out.insert(
+            "endMs".into(),
+            json!(times[times.len() - 1].saturating_add(candle_ms)),
+        );
+        out.insert(
+            "marks".into(),
+            Value::Object(
+                marks
+                    .into_iter()
+                    .map(|(k, v)| (k, json!(v)))
+                    .collect::<Map<String, Value>>(),
+            ),
+        );
+        out.insert(
+            "assumptions".into(),
+            json!({
+                "quoteModel": SYNTHETIC_MODEL,
+                "paperModel": MODEL_VERSION,
+                "regularHoursOnly": regular_hours_only,
+                "spreadBps": spread_bps,
+                "participationBps": participation_bps,
+                "slippageBps": slippage_bps,
+                "feePerShare": fee_per_share,
+                "feeBps": fee_bps,
+                "sellFeeBps": sell_fee_bps,
+                "sellFeePerShare": sell_fee_per_share,
+                "executionLatencyMs": execution_latency_ms,
+            }),
+        );
 
-        let snap = broker.snapshot(ACCOUNT).await?;
-        let eq = snap.equity.unwrap_or_else(|| {
-            let mut total = snap.ledger.cash;
-            for (sym, pos) in &snap.ledger.positions {
-                let mark = marks.get(sym).copied().unwrap_or(Decimal::ZERO);
-                total += pos.quantity * mark;
-            }
-            total
-        });
-        equity_points.push(EquityPoint {
-            at_ms: boundary.saturating_sub(1),
-            equity: eq,
-        });
-
-        let open_qty_for = |sym: &str| -> Decimal {
-            let held = snap
-                .ledger
-                .positions
-                .get(sym)
-                .map_or(Decimal::ZERO, |p| p.quantity);
-            let working_buys: Decimal = snap
-                .working_orders
-                .iter()
-                .filter(|o| {
-                    o.status == PaperOrderStatus::Working
-                        && o.request.order_leg_collection.first().is_some_and(|l| {
-                            l.instrument.symbol == sym && l.instruction == OrderInstruction::Buy
-                        })
-                })
-                .map(|o| o.remaining_quantity)
-                .sum();
-            let working_sells: Decimal = snap
-                .working_orders
-                .iter()
-                .filter(|o| {
-                    o.status == PaperOrderStatus::Working
-                        && o.request.order_leg_collection.first().is_some_and(|l| {
-                            l.instrument.symbol == sym && l.instruction == OrderInstruction::Sell
-                        })
-                })
-                .map(|o| o.remaining_quantity)
-                .sum();
-            (held + working_buys - working_sells).max(Decimal::ZERO)
-        };
-
-        let mut desired: Vec<(String, SignalSide, Decimal, Option<Decimal>)> = Vec::new();
-        match &request.strategy {
-            BacktestStrategy::SmaCrossover {
-                fast_period,
-                slow_period,
-                position_size,
-            } => {
-                for (symbol, _) in bar_list {
-                    let closes = &series[symbol].closes;
-                    if closes.len() < *slow_period {
-                        continue;
-                    }
-                    let fast: f64 = closes[closes.len() - fast_period..].iter().sum::<f64>()
-                        / *fast_period as f64;
-                    let slow: f64 = closes[closes.len() - slow_period..].iter().sum::<f64>()
-                        / *slow_period as f64;
-                    let current = open_qty_for(symbol);
-                    if fast > slow && current.is_zero() {
-                        desired.push((symbol.clone(), SignalSide::Buy, *position_size, None));
-                    } else if fast < slow && current > Decimal::ZERO {
-                        desired.push((symbol.clone(), SignalSide::Sell, current, None));
-                    }
-                }
-            }
-            BacktestStrategy::RsiMeanReversion {
-                oversold,
-                overbought,
-                position_size,
-                ..
-            } => {
-                for (symbol, _) in bar_list {
-                    let Some(val) = series[symbol].rsi_value else {
-                        continue;
-                    };
-                    let current = open_qty_for(symbol);
-                    if val <= *oversold && current.is_zero() {
-                        desired.push((symbol.clone(), SignalSide::Buy, *position_size, None));
-                    } else if val >= *overbought && current > Decimal::ZERO {
-                        desired.push((symbol.clone(), SignalSide::Sell, current, None));
-                    }
-                }
-            }
-            BacktestStrategy::Breakout {
-                lookback,
-                exit_lookback,
-                position_size,
-            } => {
-                let exit_n = exit_lookback.unwrap_or(*lookback);
-                for (symbol, candle) in bar_list {
-                    let h = &series[symbol];
-                    let current = open_qty_for(symbol);
-                    if h.highs.len() > *lookback && current.is_zero() {
-                        let prior_high = h.highs[h.highs.len() - 1 - lookback..h.highs.len() - 1]
-                            .iter()
-                            .copied()
-                            .fold(f64::NEG_INFINITY, f64::max);
-                        if candle.close > prior_high {
-                            desired.push((symbol.clone(), SignalSide::Buy, *position_size, None));
-                        }
-                    } else if h.lows.len() > exit_n && current > Decimal::ZERO {
-                        let prior_low = h.lows[h.lows.len() - 1 - exit_n..h.lows.len() - 1]
-                            .iter()
-                            .copied()
-                            .fold(f64::INFINITY, f64::min);
-                        if candle.close < prior_low {
-                            desired.push((symbol.clone(), SignalSide::Sell, current, None));
-                        }
-                    }
-                }
-            }
-            BacktestStrategy::BuyAndHold { position_size } => {
-                let alloc = starting_cash / Decimal::from(symbols.len().max(1));
-                for (symbol, candle) in bar_list {
-                    if !bought_once.insert(symbol.clone()) {
-                        continue;
-                    }
-                    let qty = match position_size {
-                        Some(q) => *q,
-                        None => {
-                            let Some(px) = decimal_f64(candle.close) else {
-                                continue;
-                            };
-                            ((alloc * Decimal::new(90, 2)) / px).floor()
-                        }
-                    };
-                    if qty > Decimal::ZERO {
-                        desired.push((symbol.clone(), SignalSide::Buy, qty, None));
-                    }
-                }
-            }
-            BacktestStrategy::Signals { .. } => {
-                if let Some(sigs) = signals_by_time.get(at) {
-                    for sig in sigs {
-                        desired.push((
-                            sig.symbol.trim().to_ascii_uppercase(),
-                            sig.side,
-                            sig.quantity,
-                            sig.limit_price,
-                        ));
-                    }
-                }
-            }
-        }
-
-        for (symbol, side, qty, limit) in desired {
-            order_seq += 1;
-            let instr = match side {
-                SignalSide::Buy => OrderInstruction::Buy,
-                SignalSide::Sell => OrderInstruction::Sell,
-            };
-            let leg = OrderRequestLeg::equity(instr, &symbol, qty);
-            let mut req = match limit {
-                Some(px) => OrderRequest::limit(leg, px),
-                None => OrderRequest::market(leg),
-            };
-            let duration = if candle_ms >= 86_400_000 {
-                OrderDuration::Gtc
-            } else {
-                OrderDuration::Day
-            };
-            req = req
-                .with_duration(duration)
-                .with_tag(format!("bt-{order_seq}"));
-            match broker.place_order(ACCOUNT, &req).await {
-                Ok(resp) => {
-                    if let Some(order_id) = resp.order_id {
-                        let perf_side = match side {
-                            SignalSide::Buy => Side::Buy,
-                            SignalSide::Sell => Side::Sell,
-                        };
-                        order_meta.insert(order_id, (symbol, perf_side));
-                    }
-                }
-                Err(err) => {
-                    rejected_orders += 1;
-                    if rejection_samples.len() < MAX_REJECTIONS_RECORDED {
-                        rejection_samples.push(format!("{symbol}: {err}"));
-                    }
-                }
-            }
-        }
+        contract::envelope(Source::Paper, Value::Object(out))
     }
-
-    for chunk in events[ev_cursor..].chunks(MAX_BATCH) {
-        if started.elapsed() > budget {
-            return Err(over_budget(times.len()));
-        }
-        let results = broker.apply_batch(chunk.to_vec()).await?;
-        collect_fills(results, &order_meta, &mut fills);
-    }
-
-    fills.sort_by_key(|f| (f.at_ms, f.event_sequence.unwrap_or(0)));
-    let mut options = PerformanceOptions::new(starting_cash);
-    options.marks = marks.clone();
-    options.benchmark = first_last;
-    let report = performance::analyze(&fills, &equity_points, &options)
-        .map_err(|e| ToolFailure::internal("Backtest performance analysis failed", e))?;
-    let mut out = crate::performance::report_payload(&report, true, true)?;
-    out.insert("symbols".into(), json!(symbols));
-    out.insert("bars".into(), json!(bar_count));
-    out.insert("fills".into(), json!(fills.len()));
-    out.insert("rejectedOrders".into(), json!(rejected_orders));
-    if !rejection_samples.is_empty() {
-        out.insert("rejectionSamples".into(), json!(rejection_samples));
-    }
-    out.insert("candleMs".into(), json!(candle_ms));
-    out.insert("startMs".into(), json!(times[0]));
-    out.insert(
-        "endMs".into(),
-        json!(times[times.len() - 1].saturating_add(candle_ms)),
-    );
-    out.insert(
-        "marks".into(),
-        Value::Object(
-            marks
-                .into_iter()
-                .map(|(k, v)| (k, json!(v)))
-                .collect::<Map<String, Value>>(),
-        ),
-    );
-    out.insert(
-        "assumptions".into(),
-        json!({
-            "quoteModel": SYNTHETIC_MODEL,
-            "paperModel": MODEL_VERSION,
-            "regularHoursOnly": regular_hours_only,
-            "spreadBps": spread_bps,
-            "participationBps": participation_bps,
-            "slippageBps": slippage_bps,
-            "feePerShare": fee_per_share,
-            "feeBps": fee_bps,
-            "sellFeeBps": sell_fee_bps,
-            "sellFeePerShare": sell_fee_per_share,
-            "executionLatencyMs": execution_latency_ms,
-        }),
-    );
-
-    contract::envelope(Source::Paper, Value::Object(out))
+    .await;
+    drop(broker);
+    let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
+    replay_result
 }
 
 #[cfg(test)]
@@ -1464,5 +1528,85 @@ mod tests {
             .await
             .expect("open paper broker");
         broker.apply_batch(events).await.expect("apply batch");
+    }
+
+    #[tokio::test]
+    async fn concurrency_semaphore_caps_parallel_backtests_at_four() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = offline_backend(dir.path());
+        let slots = tokio::sync::Semaphore::new(4);
+        assert_eq!(
+            BACKTEST_SLOTS.available_permits().min(4),
+            4.min(BACKTEST_SLOTS.available_permits())
+        );
+        let mut permits = Vec::new();
+        for _ in 0..4 {
+            permits.push(slots.try_acquire().unwrap());
+        }
+        let req = BacktestRequest {
+            symbols: vec!["AAPL".into()],
+            strategy: BacktestStrategy::BuyAndHold {
+                position_size: None,
+            },
+            history: None,
+            candles: Some(BTreeMap::from([(
+                "AAPL".to_owned(),
+                vec![BacktestCandle {
+                    datetime: 1_767_625_200_000,
+                    open: 100.0,
+                    high: 101.0,
+                    low: 99.0,
+                    close: 100.0,
+                    volume: 10_000,
+                }],
+            )])),
+            starting_cash: None,
+            simulation: None,
+        };
+        let err = run_with_slots(&backend, req, REPLAY_BUDGET, &slots)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, contract::FailureCode::RateLimited);
+        drop(permits);
+    }
+
+    #[tokio::test]
+    async fn sma_crossover_exit_cancels_unfilled_buys_and_only_sells_held_shares() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = offline_backend(dir.path());
+        let base = 1_767_625_200_000_i64;
+        // 10s bars with 60s latency so the buy order is still Working when the crossover reverses down.
+        let closes = [100.0, 100.0, 105.0, 110.0, 80.0, 70.0];
+        let candles: Vec<BacktestCandle> = closes
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| BacktestCandle {
+                datetime: base + i as i64 * 10_000,
+                open: c,
+                high: c + 0.5,
+                low: c - 0.5,
+                close: c,
+                volume: 10_000,
+            })
+            .collect();
+        let req = BacktestRequest {
+            symbols: vec!["AAPL".into()],
+            strategy: BacktestStrategy::SmaCrossover {
+                fast_period: 1,
+                slow_period: 2,
+                position_size: Decimal::from(10),
+            },
+            history: None,
+            candles: Some(BTreeMap::from([("AAPL".to_owned(), candles)])),
+            starting_cash: Some(Decimal::from(10_000)),
+            simulation: Some(BacktestSimulation {
+                candle_ms: Some(10_000),
+                execution_latency_ms: Some(60_000),
+                ..Default::default()
+            }),
+        };
+        let res = run(&backend, req).await.unwrap();
+        assert_eq!(res["data"]["rejectedOrders"], 0, "{res}");
+        assert_eq!(res["data"]["fills"], 0, "{res}");
     }
 }

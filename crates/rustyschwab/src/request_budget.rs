@@ -165,6 +165,16 @@ impl RequestBudget {
             recent.remove(index);
         }
     }
+    /// Replace a reservation timestamp with the actual admission instant so
+    /// trailing-minute usage measures committed admissions rather than waits.
+    fn restamp(&self, old: Instant, new: Instant) {
+        let mut recent = self.recent.lock();
+        if let Some(index) = recent.iter().rposition(|&t| t == old) {
+            recent.remove(index);
+        }
+        let pos = recent.partition_point(|&t| t <= new);
+        recent.insert(pos, new);
+    }
     #[cfg(test)]
     async fn acquire(&self, priority: Priority) {
         let at = self.reserve_window(priority).await;
@@ -185,7 +195,9 @@ struct Reservation<'a> {
 }
 impl Reservation<'_> {
     fn keep(mut self) {
-        self.at = None;
+        if let Some(old) = self.at.take() {
+            self.budget.restamp(old, Instant::now());
+        }
     }
 }
 impl Drop for Reservation<'_> {
@@ -333,5 +345,52 @@ mod tests {
         tokio::time::timeout(short, budget.acquire(Priority::Critical))
             .await
             .expect("writes still go");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admit_restamps_timestamp_when_coordinator_commits() {
+        #[derive(Debug)]
+        struct Delayed;
+        #[async_trait::async_trait]
+        impl crate::coordination::Coordinator for Delayed {
+            async fn quota(&self, _: &str, _: u32, _: u32) -> Result<Duration> {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(Duration::ZERO)
+            }
+            async fn acquire(
+                &self,
+                _: &str,
+                _: &str,
+                _: Duration,
+            ) -> Result<crate::coordination::Lease> {
+                unreachable!()
+            }
+            async fn renew(
+                &self,
+                _: &crate::coordination::Lease,
+                _: Duration,
+            ) -> Result<crate::coordination::Lease> {
+                unreachable!()
+            }
+            async fn release(&self, _: &crate::coordination::Lease) -> Result<()> {
+                unreachable!()
+            }
+            async fn valid(&self, _: &crate::coordination::Lease) -> Result<bool> {
+                unreachable!()
+            }
+        }
+        let config = RateLimitConfig {
+            requests_per_second: 1,
+            burst_size: 1,
+            ..Default::default()
+        };
+        let budget = RequestBudget::shared(uuid::Uuid::new_v4().to_string(), &config).unwrap();
+        let before = Instant::now();
+        budget.admit(&Delayed, Priority::Critical).await.unwrap();
+        let stamped = *budget.recent.lock().back().unwrap();
+        assert!(
+            stamped.duration_since(before) >= Duration::from_secs(5),
+            "expected restamped instant >= 5s after start"
+        );
     }
 }

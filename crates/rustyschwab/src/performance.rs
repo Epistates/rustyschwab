@@ -400,6 +400,9 @@ fn validate(
         if fill.symbol.trim().is_empty() {
             return Err(at("symbol must not be empty"));
         }
+        if fill.symbol.trim() != fill.symbol {
+            return Err(at("symbol must not have leading or trailing whitespace"));
+        }
         if fill.quantity <= Decimal::ZERO {
             return Err(at("quantity must be positive"));
         }
@@ -807,7 +810,7 @@ fn ratios(
     }
     let downside =
         (excess.iter().map(|r| r.min(0.0).powi(2)).sum::<f64>() / excess.len() as f64).sqrt();
-    if downside >= MIN_DEVIATION {
+    if downside.is_finite() && downside >= MIN_DEVIATION {
         let sortino = mean(&excess) / downside * annualize;
         result.sortino = sortino.is_finite().then_some(sortino);
     }
@@ -850,6 +853,13 @@ pub fn analyze(
     let matched = match_fills(fills, &multipliers)?;
     let start = options.starting_equity;
 
+    let mut trips_by_symbol: BTreeMap<&str, Vec<&RoundTrip>> = BTreeMap::new();
+    for trip in &matched.round_trips {
+        trips_by_symbol
+            .entry(trip.symbol.as_str())
+            .or_default()
+            .push(trip);
+    }
     let mut symbols = BTreeMap::new();
     let mut unrealized_pnl = Decimal::ZERO;
     for (symbol, lots) in &matched.open {
@@ -860,12 +870,11 @@ pub fn analyze(
             Some(mark) if !lots.is_empty() => value_open(lots, mark, multiplier)?,
             _ => (Decimal::ZERO, Decimal::ZERO),
         };
-        let trips: Vec<&RoundTrip> = matched
-            .round_trips
-            .iter()
-            .filter(|trip| &trip.symbol == symbol)
-            .collect();
-        let trades = trade_stats(&trips)?;
+        let trips = trips_by_symbol
+            .get(symbol.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let trades = trade_stats(trips)?;
         let fees = matched
             .symbol_fees
             .get(symbol)
@@ -916,7 +925,10 @@ pub fn analyze(
     let ratios = ratios(&returns, options, start, end_equity, daily.len())?;
     let max_drawdown = float(drawdown.fraction)?;
     let calmar = match ratios.annualized_return {
-        Some(annual) if max_drawdown > 0.0 => Some(annual / max_drawdown),
+        Some(annual) if max_drawdown > 0.0 => {
+            let value = annual / max_drawdown;
+            value.is_finite().then_some(value)
+        }
         _ => None,
     };
     let benchmark = benchmark_return(options)?;
@@ -1496,6 +1508,8 @@ mod tests {
         assert!(with(&|f| f.price = d("-1")).contains("price must be positive"));
         assert!(with(&|f| f.fee = d("-0.01")).contains("fee must not be negative"));
         assert!(with(&|f| f.symbol = " ".into()).contains("symbol must not be empty"));
+        assert!(with(&|f| f.symbol = " ABC".into()).contains("whitespace"));
+        assert!(with(&|f| f.symbol = "ABC ".into()).contains("whitespace"));
         assert!(with(&|f| f.multiplier = d("100")).contains("multiplier"));
         assert!(with(&|f| f.at_ms = i64::MAX).contains("out of range"));
 
@@ -1505,6 +1519,27 @@ mod tests {
             message.contains("equity[1]") && message.contains("time order"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn non_finite_calmar_and_sortino_return_none() {
+        let opts = PerformanceOptions {
+            starting_equity: d("1"),
+            risk_free_rate: 0.0,
+            periods_per_year: 252,
+            benchmark: BTreeMap::new(),
+            marks: BTreeMap::new(),
+        };
+        let curve = [
+            point(noon(0), "1000000"),
+            point(noon(1), "999999"),
+            point(noon(2), "1000000000000"),
+        ];
+        let report = analyze(&[], &curve, &opts).unwrap();
+        assert!(report.calmar.is_none_or(f64::is_finite));
+        assert!(report.sortino.is_none_or(f64::is_finite));
+        assert!(report.annualized_return.is_none_or(f64::is_finite));
+        assert_eq!(report.calmar, None);
     }
 
     #[test]

@@ -751,3 +751,25 @@ async def test_scheduler_bounds_start_stream_by_window_end() -> None:
         drain_timeout=0.1,
     )
     await asyncio.wait_for(scheduler.run_window(window), timeout=2.0)
+
+
+async def test_run_at_session_times_fires_when_trigger_equals_now() -> None:
+    # Start exactly at the market open (09:30 EDT on 2026-10-14).
+    harness = Harness("2026-10-14 09:30")
+    fired: list[datetime] = []
+
+    async def on_open(_c: Any, _w: SessionWindow) -> None:
+        fired.append(harness.clock())
+
+    sessions = await asyncio.wait_for(
+        schedule.run_at_session_times(
+            harness.client,
+            on_open=on_open,
+            clock=harness.clock,
+            sleep=harness.clock.sleep,
+            max_sessions=1,
+        ),
+        timeout=10,
+    )
+    assert sessions == 1
+    assert fired == [ny("2026-10-14 09:30")]

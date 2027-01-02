@@ -99,12 +99,13 @@ pub(crate) async fn check_collar(
     policy: &PrincipalPolicy,
     venue: &dyn TradingBackend,
     args: &Value,
+    now_ms: i64,
 ) -> Result<()> {
     let Some(bps) = policy.price_collar_bps else {
         return Ok(());
     };
     match policy::order_request(args) {
-        Ok(order) => collar(venue, &order, bps.get()).await,
+        Ok(order) => collar(venue, &order, bps.get(), now_ms).await,
         Err(_) => Ok(()),
     }
 }
@@ -114,12 +115,153 @@ pub(crate) async fn check_collar(
 /// against their own (possibly replayed) clock.
 const MAX_LIVE_COLLAR_QUOTE_AGE_MS: i64 = 60_000;
 
-/// Refuse a limit order in `order` priced more than `bps` basis points
-/// through the far side of the market, reading the quotes from `venue`.
-async fn collar(venue: &dyn TradingBackend, order: &OrderRequest, bps: u32) -> Result<()> {
+async fn checked_touch(
+    venue: &dyn TradingBackend,
+    symbol: &str,
+    buys: bool,
+    now_ms: i64,
+) -> Result<Decimal> {
+    let touch = venue.touch(symbol).await.inspect_err(|e| {
+        tracing::warn!(%symbol, error = %e, "the price collar could not read a quote");
+    })?;
+    let Some(touch) = touch else {
+        return Err(Error::RiskDenied(format!(
+            "The price collar has no market for {symbol} to judge the price against"
+        )));
+    };
+    if venue.mode() == "live" {
+        let Some(quote_time_ms) = touch.quote_time_ms else {
+            return Err(Error::RiskDenied(format!(
+                "The price collar refused a quote for {symbol} with no timestamp"
+            )));
+        };
+        let age_ms = now_ms.saturating_sub(quote_time_ms);
+        if age_ms > MAX_LIVE_COLLAR_QUOTE_AGE_MS {
+            return Err(Error::RiskDenied(format!(
+                "The price collar refused a stale quote for {symbol} \
+                 (age {age_ms} ms > {MAX_LIVE_COLLAR_QUOTE_AGE_MS} ms)"
+            )));
+        }
+    }
+    touch.reference(buys).ok_or_else(|| {
+        Error::RiskDenied(format!(
+            "The price collar has no market for {symbol} to judge the price against"
+        ))
+    })
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn spread_units(order: &OrderRequest) -> Result<Decimal> {
+    use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+    let mut g: u128 = 0;
+    for leg in &order.order_leg_collection {
+        if leg.quantity <= Decimal::ZERO || !leg.quantity.fract().is_zero() {
+            return Err(Error::RiskDenied(
+                "The price collar requires positive whole leg quantities for net-priced orders"
+                    .into(),
+            ));
+        }
+        let q = leg.quantity.trunc().to_u128().ok_or_else(|| {
+            Error::RiskDenied("The price collar overflowed computing spread units".into())
+        })?;
+        g = if g == 0 { q } else { gcd_u128(g, q) };
+    }
+    if g == 0 {
+        return Err(Error::RiskDenied(
+            "The price collar found no legs for net-priced order".into(),
+        ));
+    }
+    Decimal::from_u128(g).ok_or_else(|| {
+        Error::RiskDenied("The price collar overflowed computing spread units".into())
+    })
+}
+
+/// Refuse a limit or net-priced order in `order` priced more than `bps` basis
+/// points through the far side of the market, reading the quotes from `venue`.
+async fn collar(
+    venue: &dyn TradingBackend,
+    order: &OrderRequest,
+    bps: u32,
+    now_ms: i64,
+) -> Result<()> {
     // Basis points: ten thousandths.
     let band = Decimal::new(i64::from(bps), 4);
     for node in limit_orders(order) {
+        if matches!(
+            node.order_type,
+            Some(OrderType::NetDebit | OrderType::NetCredit)
+        ) {
+            let Some(price) = node.price else {
+                continue;
+            };
+            if node.order_leg_collection.is_empty() {
+                return Err(Error::RiskDenied(
+                    "The price collar found no legs for net-priced order".into(),
+                ));
+            }
+            let units = spread_units(node)?;
+            let is_debit = node.order_type == Some(OrderType::NetDebit);
+            let mut net_ref = Decimal::ZERO;
+            for leg in &node.order_leg_collection {
+                let Some(buys) = leg.instruction.buys() else {
+                    return Err(Error::RiskDenied(
+                        "The price collar cannot price a leg without a buy/sell instruction".into(),
+                    ));
+                };
+                let symbol = leg.instrument.symbol.as_str();
+                let leg_ref = checked_touch(venue, symbol, buys, now_ms).await?;
+                let ratio = leg.quantity.checked_div(units).ok_or_else(|| {
+                    Error::RiskDenied("The price collar overflowed computing leg ratio".into())
+                })?;
+                let leg_contrib = ratio.checked_mul(leg_ref).ok_or_else(|| {
+                    Error::RiskDenied("The price collar overflowed computing net quote".into())
+                })?;
+                net_ref = if is_debit == buys {
+                    net_ref.checked_add(leg_contrib)
+                } else {
+                    net_ref.checked_sub(leg_contrib)
+                }
+                .ok_or_else(|| {
+                    Error::RiskDenied("The price collar overflowed computing net quote".into())
+                })?;
+            }
+            let through = if is_debit {
+                let bound = if net_ref > Decimal::ZERO {
+                    net_ref.checked_mul(Decimal::ONE + band).ok_or_else(|| {
+                        Error::RiskDenied("The price collar overflowed computing bound".into())
+                    })?
+                } else {
+                    net_ref
+                };
+                (price > bound).then_some((bound, "at most", "NET_DEBIT"))
+            } else {
+                let bound = if net_ref > Decimal::ZERO {
+                    net_ref.checked_mul(Decimal::ONE - band).ok_or_else(|| {
+                        Error::RiskDenied("The price collar overflowed computing bound".into())
+                    })?
+                } else {
+                    net_ref
+                };
+                (price < bound).then_some((bound, "at least", "NET_CREDIT"))
+            };
+            if let Some((bound, limit, kind)) = through {
+                return Err(Error::RiskDenied(format!(
+                    "{kind} limit {price} is more than {bps} bps through the synthetic market \
+                     ({net_ref}); the collar allows {limit} {bound}",
+                    net_ref = net_ref.round_dp(4).normalize(),
+                    bound = bound.round_dp(4).normalize(),
+                )));
+            }
+            continue;
+        }
         let [leg] = node.order_leg_collection.as_slice() else {
             return Err(Error::RiskDenied(
                 "The price collar judges single-leg limit orders only".into(),
@@ -129,32 +271,7 @@ async fn collar(venue: &dyn TradingBackend, order: &OrderRequest, bps: u32) -> R
             continue;
         };
         let symbol = leg.instrument.symbol.as_str();
-        let touch = venue.touch(symbol).await.inspect_err(|e| {
-            tracing::warn!(%symbol, error = %e, "the price collar could not read a quote");
-        })?;
-        let Some(touch) = touch else {
-            return Err(Error::RiskDenied(format!(
-                "The price collar has no market for {symbol} to judge the price against"
-            )));
-        };
-        if venue.mode() == "live"
-            && let Some(quote_time_ms) = touch.quote_time_ms
-        {
-            let age_ms = jiff::Timestamp::now()
-                .as_millisecond()
-                .saturating_sub(quote_time_ms);
-            if age_ms > MAX_LIVE_COLLAR_QUOTE_AGE_MS {
-                return Err(Error::RiskDenied(format!(
-                    "The price collar refused a stale quote for {symbol} \
-                     (age {age_ms} ms > {MAX_LIVE_COLLAR_QUOTE_AGE_MS} ms)"
-                )));
-            }
-        }
-        let Some(reference) = touch.reference(buys) else {
-            return Err(Error::RiskDenied(format!(
-                "The price collar has no market for {symbol} to judge the price against"
-            )));
-        };
+        let reference = checked_touch(venue, symbol, buys, now_ms).await?;
         let (bound, is_sell_stop_limit) = if buys {
             (reference * (Decimal::ONE + band), false)
         } else {
@@ -192,7 +309,13 @@ fn limit_orders(order: &OrderRequest) -> Vec<&OrderRequest> {
     let mut found = Vec::new();
     if matches!(
         order.order_type,
-        Some(OrderType::Limit | OrderType::LimitOnClose | OrderType::StopLimit)
+        Some(
+            OrderType::Limit
+                | OrderType::LimitOnClose
+                | OrderType::StopLimit
+                | OrderType::NetDebit
+                | OrderType::NetCredit
+        )
     ) {
         found.push(order);
     }
@@ -606,38 +729,39 @@ mod tests {
         };
 
         // Marketable SELL STOP_LIMIT at $0.01/$0.01 on a $200 stock must be rejected.
-        let err = check_collar(&desk, &broker, &stop_limit("SELL", "0.01", "0.01"))
+        let now_ms = 1_767_625_200_000;
+        let err = check_collar(&desk, &broker, &stop_limit("SELL", "0.01", "0.01"), now_ms)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::RiskDenied(_)), "{err}");
         // Low limit price only -> rejected.
-        let err = check_collar(&desk, &broker, &stop_limit("SELL", "195", "0.01"))
+        let err = check_collar(&desk, &broker, &stop_limit("SELL", "195", "0.01"), now_ms)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::RiskDenied(_)), "{err}");
         // Low stop price only -> rejected.
-        let err = check_collar(&desk, &broker, &stop_limit("SELL", "0.01", "195"))
+        let err = check_collar(&desk, &broker, &stop_limit("SELL", "0.01", "195"), now_ms)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::RiskDenied(_)), "{err}");
         // Within 5% collar ($190 floor) -> allowed.
-        check_collar(&desk, &broker, &stop_limit("SELL", "195", "190"))
+        check_collar(&desk, &broker, &stop_limit("SELL", "195", "190"), now_ms)
             .await
             .unwrap();
         // BUY STOP_LIMIT checks limit price against ask ($210 ceiling).
-        let err = check_collar(&desk, &broker, &stop_limit("BUY", "205", "250"))
+        let err = check_collar(&desk, &broker, &stop_limit("BUY", "205", "250"), now_ms)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::RiskDenied(_)), "{err}");
-        check_collar(&desk, &broker, &stop_limit("BUY", "205", "210"))
+        check_collar(&desk, &broker, &stop_limit("BUY", "205", "210"), now_ms)
             .await
             .unwrap();
     }
 
     #[tokio::test]
-    async fn live_collar_rejects_stale_quotes_and_accepts_fresh_ones() {
+    async fn live_collar_rejects_stale_and_missing_timestamp_and_checks_net_spreads() {
         use rustyschwab::broker::Touch;
-        struct LiveQuoteStub(Option<Touch>);
+        struct LiveQuoteStub(std::collections::HashMap<String, Touch>);
         #[async_trait::async_trait]
         impl TradingBackend for LiveQuoteStub {
             fn mode(&self) -> &'static str {
@@ -696,8 +820,8 @@ mod tests {
             ) -> Result<()> {
                 panic!("unused in collar test")
             }
-            async fn touch(&self, _symbol: &str) -> Result<Option<Touch>> {
-                Ok(self.0)
+            async fn touch(&self, symbol: &str) -> Result<Option<Touch>> {
+                Ok(self.0.get(symbol).copied())
             }
         }
         let desk = policy(json!({"price_collar_bps": 500}));
@@ -716,12 +840,32 @@ mod tests {
                 }]
             }
         });
-        let now = jiff::Timestamp::now().as_millisecond();
+        // Fixed synthetic backend clock (independent of wall clock).
+        let now = 1_800_000_000_000_i64;
+        let stub = |entries: Vec<(&str, Touch)>| {
+            LiveQuoteStub(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v))
+                    .collect(),
+            )
+        };
+        let mut missing_ts = Touch::default();
+        missing_ts.ask = Some(Decimal::from(100));
+        missing_ts.quote_time_ms = None;
+        let err = check_collar(&desk, &stub(vec![("AAPL", missing_ts)]), &order, now)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::RiskDenied(m) if m.contains("no timestamp")),
+            "{err}"
+        );
         let mut stale_touch = Touch::default();
         stale_touch.ask = Some(Decimal::from(100));
         stale_touch.quote_time_ms = Some(now - MAX_LIVE_COLLAR_QUOTE_AGE_MS - 1_000);
-        let stale = LiveQuoteStub(Some(stale_touch));
-        let err = check_collar(&desk, &stale, &order).await.unwrap_err();
+        let err = check_collar(&desk, &stub(vec![("AAPL", stale_touch)]), &order, now)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&err, Error::RiskDenied(m) if m.contains("stale")),
             "{err}"
@@ -729,7 +873,68 @@ mod tests {
         let mut fresh_touch = Touch::default();
         fresh_touch.ask = Some(Decimal::from(100));
         fresh_touch.quote_time_ms = Some(now);
-        let fresh = LiveQuoteStub(Some(fresh_touch));
-        check_collar(&desk, &fresh, &order).await.unwrap();
+        check_collar(&desk, &stub(vec![("AAPL", fresh_touch)]), &order, now)
+            .await
+            .unwrap();
+
+        // Multi-leg NET_CREDIT and NET_DEBIT synthetic far-side collar checks.
+        const C100: &str = "XYZ   260116C00100000";
+        const C105: &str = "XYZ   260116C00105000";
+        let mut c100 = Touch::default();
+        c100.bid = Some(Decimal::new(200, 2)); // 2.00
+        c100.ask = Some(Decimal::new(210, 2)); // 2.10
+        c100.quote_time_ms = Some(now);
+        let mut c105 = Touch::default();
+        c105.bid = Some(Decimal::new(50, 2)); // 0.50
+        c105.ask = Some(Decimal::new(60, 2)); // 0.60
+        c105.quote_time_ms = Some(now);
+        let spread = |order_type: &str, price: &str, sell_short: bool| {
+            let (i1, i2) = if sell_short {
+                ("SELL_TO_OPEN", "BUY_TO_OPEN")
+            } else {
+                ("BUY_TO_OPEN", "SELL_TO_OPEN")
+            };
+            json!({
+                "account_hash": "A",
+                "order": {
+                    "orderStrategyType": "SINGLE",
+                    "orderType": order_type,
+                    "session": "NORMAL",
+                    "duration": "DAY",
+                    "price": price,
+                    "orderLegCollection": [
+                        {"quantity": 2, "instruction": i1, "instrument": {"symbol": C100, "assetType": "OPTION"}},
+                        {"quantity": 2, "instruction": i2, "instrument": {"symbol": C105, "assetType": "OPTION"}}
+                    ]
+                }
+            })
+        };
+        let market = stub(vec![(C100, c100), (C105, c105)]);
+        // Synthetic far-side NET_CREDIT = 2.00 - 0.60 = 1.40; 5% floor = 1.33.
+        check_collar(&desk, &market, &spread("NET_CREDIT", "1.33", true), now)
+            .await
+            .unwrap();
+        let err = check_collar(&desk, &market, &spread("NET_CREDIT", "1.00", true), now)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::RiskDenied(_)), "{err}");
+        // Synthetic far-side NET_DEBIT = 2.10 - 0.50 = 1.60; 5% cap = 1.68.
+        check_collar(&desk, &market, &spread("NET_DEBIT", "1.68", false), now)
+            .await
+            .unwrap();
+        let err = check_collar(&desk, &market, &spread("NET_DEBIT", "2.00", false), now)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::RiskDenied(_)), "{err}");
+        // Unquotable leg fails closed.
+        let err = check_collar(
+            &desk,
+            &stub(vec![(C100, c100)]),
+            &spread("NET_DEBIT", "1.50", false),
+            now,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::RiskDenied(_)), "{err}");
     }
 }

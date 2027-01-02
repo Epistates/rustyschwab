@@ -141,7 +141,14 @@ async fn setup_with_baseline_age(age_ms: i64) -> Setup {
     Mock::given(method("GET"))
         .and(path("/marketdata/v1/AAPL/quotes"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "AAPL": {"symbol": "AAPL", "quote": {"bidPrice": 9.9, "askPrice": 10.0}}
+            "AAPL": {
+                "symbol": "AAPL",
+                "quote": {
+                    "bidPrice": 9.9,
+                    "askPrice": 10.0,
+                    "quoteTime": clock.now().as_millisecond()
+                }
+            }
         })))
         .mount(&broker)
         .await;
@@ -590,6 +597,7 @@ async fn paper_gateway_uses_verified_approvals_and_isolates_market_ingestion() {
                 Request::builder()
                     .method("POST")
                     .uri(route)
+                    .header("host", "127.0.0.1")
                     .header("authorization", format!("Bearer {}", token.repeat(32)))
                     .header("content-type", "application/json")
                     .body(Body::from(body.to_string()))

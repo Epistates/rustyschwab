@@ -143,16 +143,21 @@ pub enum BackendRequest {
     ObserveBaseline {
         account: String,
     },
+    Screen {
+        account: String,
+        order: Box<OrderRequest>,
+    },
 }
 impl BackendRequest {
-    /// Screen the order a `Reserve`, `ReserveReplacement` or `CheckRisk`
-    /// request carries ([`RiskProvider::screen`]) through `market`, as a
-    /// client does before it journals or checks an order of its own. An
+    /// Screen the order a `Screen`, `Reserve`, `ReserveReplacement` or
+    /// `CheckRisk` request carries ([`RiskProvider::screen`]) through `market`,
+    /// as a client does before it journals or checks an order of its own. An
     /// authority whose provider reads the market calls this ahead of
     /// [`execute`](Self::execute); the other requests carry no order to
     /// screen.
     pub async fn screen(&self, risk: &dyn RiskProvider, market: &SchwabClient) -> Result<()> {
         match self {
+            Self::Screen { account, order } => risk.screen(account, order, market).await,
             Self::Reserve { account, order, .. }
             | Self::ReserveReplacement { account, order, .. }
             | Self::CheckRisk { account, order, .. } => risk.screen(account, order, market).await,
@@ -242,6 +247,9 @@ impl BackendRequest {
             }
             Self::Halt => serde_json::to_value(execution.operator_halt().await?)?,
             Self::SetHalt { reason, operator } => {
+                if operator.trim().is_empty() {
+                    return Err(Error::InvalidParameter("Operator must be nonempty".into()));
+                }
                 serde_json::to_value(execution.set_operator_halt(reason, &operator).await?)?
             }
             Self::Quota { key, rps, burst } => {
@@ -289,6 +297,7 @@ impl BackendRequest {
             Self::ObserveBaseline { account } => {
                 serde_json::to_value(risk.observe_baseline(&account).await?)?
             }
+            Self::Screen { .. } => Value::Null,
         };
         Ok(value)
     }
@@ -304,14 +313,43 @@ impl std::fmt::Debug for RemoteBackend {
         f.write_str("RemoteBackend { credentials: [REDACTED] }")
     }
 }
+fn bearer_header(token: &SecretString) -> Result<reqwest::header::HeaderValue> {
+    let exposed = token.expose_secret();
+    if exposed.trim().is_empty() {
+        return Err(Error::Config("Invalid service credential".into()));
+    }
+    let bearer = zeroize::Zeroizing::new(format!("Bearer {exposed}"));
+    let mut authorization = reqwest::header::HeaderValue::from_str(&bearer)
+        .map_err(|_| Error::Config("Invalid service credential".into()))?;
+    authorization.set_sensitive(true);
+    Ok(authorization)
+}
+
+fn remote_transport_error(err: reqwest::Error) -> Error {
+    let status = if err.is_timeout() {
+        reqwest::StatusCode::GATEWAY_TIMEOUT
+    } else {
+        err.status().unwrap_or(reqwest::StatusCode::BAD_GATEWAY)
+    };
+    Error::Remote {
+        status,
+        message: format!("remote backend transport error: {err}"),
+    }
+}
+
 impl RemoteBackend {
     /// Endpoint is the full /v1/backend URL. HTTP is allowed only on loopback.
     pub fn new(endpoint: &str, token: SecretString) -> Result<Self> {
         let endpoint = secure_endpoint(endpoint)?;
+        let _ = bearer_header(&token)?;
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(30))
+            .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+            .build()
+            .map_err(|e| Error::Config(format!("Failed to build backend HTTP client: {e}")))?;
         Ok(Self {
             endpoint,
             http,
@@ -327,10 +365,7 @@ impl RemoteBackend {
     }
     pub async fn post<T: DeserializeOwned>(&self, request: &impl Serialize) -> Result<T> {
         let token = self.token.read().clone();
-        let mut authorization =
-            reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
-                .map_err(|_| Error::Config("Invalid service credential".into()))?;
-        authorization.set_sensitive(true);
+        let authorization = bearer_header(&token)?;
         let body = serde_json::to_vec(request)?;
         if body.len() > 8 * 1024 * 1024 {
             return Err(Error::InvalidParameter(
@@ -345,7 +380,8 @@ impl RemoteBackend {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body)
             .send()
-            .await?;
+            .await
+            .map_err(remote_transport_error)?;
         let status = response.status();
         if !status.is_success() {
             let body = bounded_body(response, REJECTION_BODY_LIMIT)
@@ -373,13 +409,20 @@ fn remote_rejection(status: reqwest::StatusCode, body: &[u8]) -> Error {
             | ErrorKind::Broker
             | ErrorKind::Auth
             | ErrorKind::Network
+            | ErrorKind::RateLimit
+            | ErrorKind::Timeout
+            | ErrorKind::CircuitOpen
             | ErrorKind::WebSocket
             | ErrorKind::Stream
             | ErrorKind::ConnectionClosed
             | ErrorKind::Subscription
             | ErrorKind::UrlParse => Error::Remote {
                 status,
-                message: envelope.message,
+                message: if envelope.message.is_empty() {
+                    format!("authority reported {}", envelope.kind)
+                } else {
+                    envelope.message
+                },
             },
             _ => Error::from(envelope),
         };
@@ -425,8 +468,11 @@ pub fn secure_endpoint(endpoint: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 pub async fn bounded_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    if response.content_length() > Some(limit as u64) {
+        return Err(Error::Storage("Service response exceeds limit".into()));
+    }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response.chunk().await.map_err(remote_transport_error)? {
         if body.len() + chunk.len() > limit {
             return Err(Error::Storage("Service response exceeds limit".into()));
         }
@@ -629,6 +675,18 @@ impl Coordinator for RemoteBackend {
 }
 #[async_trait::async_trait]
 impl RiskProvider for RemoteBackend {
+    async fn screen(
+        &self,
+        account: &str,
+        order: &OrderRequest,
+        _market: &SchwabClient,
+    ) -> Result<()> {
+        self.call(&BackendRequest::Screen {
+            account: account.to_owned(),
+            order: Box::new(order.clone()),
+        })
+        .await
+    }
     async fn revalidate_fenced(
         &self,
         account: &str,
@@ -824,5 +882,140 @@ mod tests {
             backend.pending_count_for(&["A".into()]).await,
             Err(Error::StateBusy(_))
         ));
+    }
+
+    #[test]
+    fn remote_backend_rejects_blank_or_invalid_tokens() {
+        assert!(RemoteBackend::new("https://example.com/v1/backend", "".into()).is_err());
+        assert!(RemoteBackend::new("https://example.com/v1/backend", "   ".into()).is_err());
+        assert!(RemoteBackend::new("https://example.com/v1/backend", "bad\ntoken".into()).is_err());
+    }
+
+    #[test]
+    fn remote_rejection_rehomes_rate_limit_timeout_and_circuit_open() {
+        for err in [
+            Error::RateLimit { retry_after: 10 },
+            Error::timeout(5),
+            Error::CircuitOpen,
+        ] {
+            let body = serde_json::to_vec(&ErrorEnvelope::from(&err)).unwrap();
+            let mapped = remote_rejection(StatusCode::SERVICE_UNAVAILABLE, &body);
+            assert!(
+                matches!(
+                    mapped,
+                    Error::Remote {
+                        status: StatusCode::SERVICE_UNAVAILABLE,
+                        ..
+                    }
+                ),
+                "expected Error::Remote, got {mapped:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_errors_map_to_remote_and_bounded_body_checks_content_length() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let backend =
+            RemoteBackend::new(&format!("http://{addr}/v1/backend"), "t".repeat(32).into())
+                .unwrap();
+        let err = backend.pending_count().await.unwrap_err();
+        assert!(
+            matches!(err, Error::Remote { .. }),
+            "transport failure must map to Error::Remote, got {err:?}"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let resp = reqwest::get(format!("http://{addr}/")).await.unwrap();
+        assert!(matches!(
+            bounded_body(resp, 1024).await,
+            Err(Error::Storage(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn set_halt_rejects_blank_operator_and_screen_dispatches() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::StateDatabase::new(dir.path().join("state.sqlite3"));
+        let journal = crate::execution::OrderJournal::new(db.path().to_owned());
+        struct ScreenRisk(AtomicBool);
+        #[async_trait::async_trait]
+        impl RiskProvider for ScreenRisk {
+            async fn screen(&self, _: &str, _: &OrderRequest, _: &SchwabClient) -> Result<()> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn reserve(&self, _: &str, _: &str, _: &OrderRequest) -> Result<()> {
+                Ok(())
+            }
+            async fn revalidate(&self, _: &str, _: &str, _: &OrderRequest) -> Result<()> {
+                Ok(())
+            }
+            async fn release(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+        let risk = ScreenRisk(AtomicBool::new(false));
+        let req = BackendRequest::SetHalt {
+            reason: Some("halt".into()),
+            operator: "   ".into(),
+        };
+        assert!(matches!(
+            req.execute(&journal, &db, &risk).await,
+            Err(Error::InvalidParameter(_))
+        ));
+        let order: OrderRequest = serde_json::from_value(serde_json::json!({
+            "orderStrategyType": "SINGLE",
+            "orderType": "MARKET",
+            "session": "NORMAL",
+            "duration": "DAY",
+            "orderLegCollection": [{
+                "instruction": "BUY",
+                "quantity": 1,
+                "instrument": { "symbol": "AAPL", "assetType": "EQUITY" }
+            }]
+        }))
+        .unwrap();
+        let screen_req = BackendRequest::Screen {
+            account: "A".into(),
+            order: Box::new(order),
+        };
+        let val = screen_req.execute(&journal, &db, &risk).await.unwrap();
+        assert_eq!(val, Value::Null);
+        let round_trip: BackendRequest = serde_json::from_value(serde_json::json!({
+            "operation": "screen",
+            "arguments": {
+                "account": "A",
+                "order": {
+                    "orderStrategyType": "SINGLE",
+                    "orderType": "MARKET",
+                    "session": "NORMAL",
+                    "duration": "DAY",
+                    "orderLegCollection": [{
+                        "instruction": "BUY",
+                        "quantity": 1,
+                        "instrument": { "symbol": "AAPL", "assetType": "EQUITY" }
+                    }]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(matches!(round_trip, BackendRequest::Screen { .. }));
     }
 }

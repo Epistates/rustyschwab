@@ -369,9 +369,9 @@ pub(super) fn import_legacy(connection: &mut Connection, legacy: &Path) -> Resul
     if meta::exists(connection, "legacy_imported")? {
         return Ok(());
     }
-    crate::security::verify_file_permissions(legacy)?;
+    let bytes = crate::security::read_private_file(legacy)?;
     let records: std::collections::HashMap<String, crate::execution::SubmissionRecord> =
-        serde_json::from_slice(&std::fs::read(legacy)?)?;
+        serde_json::from_slice(&bytes)?;
     let tx = connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(sql)?;

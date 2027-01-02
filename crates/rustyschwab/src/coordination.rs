@@ -83,111 +83,126 @@ impl Coordinator for StateDatabase {
         if rps == 0 || burst == 0 {
             return Err(Error::Config("Quota must be positive".into()));
         }
-        let key = key.to_owned();
+        let key_owned = key.to_owned();
         let clock = self.clock().clone();
-        self.write(move |c| {
-            let tx = c
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(sql)?;
-            // The configured rate is the credential's; a process started
-            // with a new one takes it over, audited, rather than every
-            // request failing until someone edits the state file. Two
-            // processes that disagree show up as alternating changes.
-            let config: Option<(u32, u32)> = tx
-                .query_row(
-                    "SELECT per_second,burst FROM quota_config WHERE key=?1",
-                    [&key],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(sql)?;
-            if config != Some((rps, burst)) {
-                tx.execute(
-                    "INSERT INTO quota_config VALUES(?1,?2,?3) ON CONFLICT(key) \
-                     DO UPDATE SET per_second=excluded.per_second,burst=excluded.burst",
-                    params![key, rps, burst],
-                )
-                .map_err(sql)?;
-                if let Some((per_second, previous_burst)) = config {
+        let (wait, changed) = self
+            .run_quota(move |c| {
+                let tx = c
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(sql)?;
+                // Track configured rate in `quota.sqlite3` so steady-state quota
+                // checks never touch `StateDatabase::turn` or `state.write.lock`.
+                let config: Option<(u32, u32)> = tx
+                    .query_row(
+                        "SELECT per_second,burst FROM quota_config WHERE key=?1",
+                        [&key_owned],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(sql)?;
+                let mut changed = None;
+                if config != Some((rps, burst)) {
+                    tx.execute(
+                        "INSERT INTO quota_config VALUES(?1,?2,?3) ON CONFLICT(key) \
+                         DO UPDATE SET per_second=excluded.per_second,burst=excluded.burst",
+                        params![key_owned, rps, burst],
+                    )
+                    .map_err(sql)?;
+                    if let Some((per_second, previous_burst)) = config {
+                        changed = Some((per_second, previous_burst));
+                    }
+                }
+                // The ledger is shared between processes, so it keeps wall-clock
+                // times. After the clock steps back, attempts dated after now are
+                // counted from now: each still counts for a whole window, so the
+                // rate can only be overstated, and the waits below stay within a
+                // window instead of growing with the step. Refusing instead would
+                // stop every request, cancels included, until the clock caught up.
+                let now = clock.now().as_millisecond();
+                let ahead = tx
+                    .execute(
+                        "UPDATE quota SET at=?2 WHERE key=?1 AND at>?2",
+                        params![key_owned, now],
+                    )
+                    .map_err(sql)?;
+                if ahead > 0 {
                     tracing::warn!(
-                        per_second,
-                        burst = previous_burst,
-                        new_per_second = rps,
-                        new_burst = burst,
-                        "Credential request quota changed"
+                        attempts = ahead,
+                        "The clock moved backwards; request attempts dated after now are counted from now"
                     );
-                    crate::storage::audit(
-                        &tx,
-                        "quota_config_changed",
-                        "quota",
-                        &serde_json::json!({
-                            "from": {"per_second": per_second, "burst": previous_burst},
-                            "to": {"per_second": rps, "burst": burst},
-                        }),
-                    )?;
                 }
-            }
-            // The ledger is shared between processes, so it keeps wall-clock
-            // times. After the clock steps back, attempts dated after now are
-            // counted from now: each still counts for a whole window, so the
-            // rate can only be overstated, and the waits below stay within a
-            // window instead of growing with the step. Refusing instead would
-            // stop every request, cancels included, until the clock caught up.
-            let now = clock.now().as_millisecond();
-            let ahead = tx
-                .execute(
-                    "UPDATE quota SET at=?2 WHERE key=?1 AND at>?2",
-                    params![key, now],
+                tx.execute(
+                    "DELETE FROM quota WHERE key=?1 AND at<=?2",
+                    params![key_owned, now - 60000],
                 )
                 .map_err(sql)?;
-            if ahead > 0 {
-                tracing::warn!(
-                    attempts = ahead,
-                    "The clock moved backwards; request attempts dated after now are counted from now"
-                );
-            }
-            tx.execute(
-                "DELETE FROM quota WHERE key=?1 AND at<=?2",
-                params![key, now - 60000],
-            )
-            .map_err(sql)?;
-            // A rolling second cap and a rolling minute cap count actual
-            // attempts. A request may go once each window holds fewer
-            // attempts than its cap, so the wait lasts until enough of the
-            // oldest have left the window. That is usually the oldest alone,
-            // but after the clock steps back a window can hold more than its
-            // cap, all counted from now.
-            let until_below = |window: i64, cap: i64| -> Result<i64> {
-                let since = now - window;
-                let held: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM quota WHERE key=?1 AND at>?2",
-                        params![key, since],
-                        |r| r.get(0),
-                    )
-                    .map_err(sql)?;
-                if held < cap {
-                    return Ok(0);
+                // A rolling second cap and a rolling minute cap count actual
+                // attempts. A request may go once each window holds fewer
+                // attempts than its cap, so the wait lasts until enough of the
+                // oldest have left the window. That is usually the oldest alone,
+                // but after the clock steps back a window can hold more than its
+                // cap, all counted from now.
+                let until_below = |window: i64, cap: i64| -> Result<i64> {
+                    let since = now - window;
+                    let held: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM quota WHERE key=?1 AND at>?2",
+                            params![key_owned, since],
+                            |r| r.get(0),
+                        )
+                        .map_err(sql)?;
+                    if held < cap {
+                        return Ok(0);
+                    }
+                    let leaves: i64 = tx
+                        .query_row(
+                            "SELECT at FROM quota WHERE key=?1 AND at>?2 ORDER BY at LIMIT 1 OFFSET ?3",
+                            params![key_owned, since, held - cap],
+                            |r| r.get(0),
+                        )
+                        .map_err(sql)?;
+                    Ok(leaves + window - now)
+                };
+                let wait = until_below(60000, i64::from(rps) * 60)?
+                    .max(until_below(1000, i64::from(burst))?);
+                if wait == 0 {
+                    tx.execute("INSERT INTO quota VALUES(?1,?2)", params![key_owned, now])
+                        .map_err(sql)?;
                 }
-                let leaves: i64 = tx
-                    .query_row(
-                        "SELECT at FROM quota WHERE key=?1 AND at>?2 ORDER BY at LIMIT 1 OFFSET ?3",
-                        params![key, since, held - cap],
-                        |r| r.get(0),
-                    )
+                tx.commit().map_err(sql)?;
+                Ok((Duration::from_millis(wait.max(0) as u64), changed))
+            })
+            .await?;
+        if let Some((per_second, previous_burst)) = changed {
+            tracing::warn!(
+                per_second,
+                burst = previous_burst,
+                new_per_second = rps,
+                new_burst = burst,
+                "Credential request quota changed"
+            );
+            // Audit to the main StateDatabase only when `(rps, burst)` actually changed.
+            self.write(move |c| {
+                let tx = c
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(sql)?;
-                Ok(leaves + window - now)
-            };
-            let wait = until_below(60000, i64::from(rps) * 60)?
-                .max(until_below(1000, i64::from(burst))?);
-            if wait == 0 {
-                tx.execute("INSERT INTO quota VALUES(?1,?2)", params![key, now])
-                    .map_err(sql)?;
-            }
-            tx.commit().map_err(sql)?;
-            Ok(Duration::from_millis(wait.max(0) as u64))
-        })
-        .await
+                crate::storage::audit(
+                    &tx,
+                    "quota_config_changed",
+                    "quota",
+                    &serde_json::json!({
+                        "from": {"per_second": per_second, "burst": previous_burst},
+                        "to": {"per_second": rps, "burst": burst},
+                    }),
+                )?;
+                tx.commit().map_err(sql)
+            })
+            .await?;
+        }
+        if self.cached_quota_config(key) != Some((rps, burst)) {
+            self.remember_quota_config(key.to_owned(), (rps, burst));
+        }
+        Ok(wait)
     }
     async fn acquire(&self, resource: &str, owner: &str, ttl: Duration) -> Result<Lease> {
         let resource = resource.to_owned();
@@ -366,7 +381,8 @@ impl LeaseSession {
         let (stop, mut stopped) = tokio::sync::oneshot::channel();
         let (lost_tx, lost) = tokio::sync::watch::channel(false);
         let (closed_tx, closed) = tokio::sync::oneshot::channel();
-        let held = lease.clone();
+        let mut held = lease.clone();
+        let mut owned = true;
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -375,9 +391,12 @@ impl LeaseSession {
                         let renewal = tokio::time::timeout(RENEW_WITHIN, backend.renew(&held, ttl))
                             .await;
                         match renewal {
-                            Ok(Ok(_)) => {}
-                            // The store answered: the lease is gone.
+                            Ok(Ok(renewed)) => {
+                                held = renewed;
+                            }
+                            // The store answered: the lease is gone. Never release it.
                             Ok(Err(Error::OwnershipLost)) => {
+                                owned = false;
                                 let _ = lost_tx.send(true);
                                 break;
                             }
@@ -401,7 +420,9 @@ impl LeaseSession {
                     }
                 }
             }
-            let _ = backend.release(&held).await;
+            if owned {
+                let _ = tokio::time::timeout(RENEW_WITHIN, backend.release(&held)).await;
+            }
             let _ = closed_tx.send(());
         });
         Self {
@@ -500,5 +521,61 @@ mod tests {
             db.acquire("res", "b", Duration::from_secs(10)).await,
             Err(Error::Storage(_))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lease_session_updates_held_on_renew_and_skips_release_on_ownership_lost() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Debug)]
+        struct MockCoord {
+            seen_expiries: parking_lot::Mutex<Vec<i64>>,
+            releases: AtomicUsize,
+        }
+        #[async_trait]
+        impl Coordinator for MockCoord {
+            async fn quota(&self, _: &str, _: u32, _: u32) -> Result<Duration> {
+                Ok(Duration::ZERO)
+            }
+            async fn acquire(&self, resource: &str, owner: &str, _: Duration) -> Result<Lease> {
+                Ok(Lease {
+                    resource: resource.into(),
+                    owner: owner.into(),
+                    epoch: 1,
+                    expires_at: 100,
+                })
+            }
+            async fn renew(&self, lease: &Lease, _: Duration) -> Result<Lease> {
+                let mut seen = self.seen_expiries.lock();
+                seen.push(lease.expires_at);
+                if seen.len() == 1 {
+                    let mut renewed = lease.clone();
+                    renewed.expires_at = 200;
+                    Ok(renewed)
+                } else {
+                    Err(Error::OwnershipLost)
+                }
+            }
+            async fn release(&self, _: &Lease) -> Result<()> {
+                self.releases.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn valid(&self, _: &Lease) -> Result<bool> {
+                Ok(false)
+            }
+        }
+        let backend = std::sync::Arc::new(MockCoord {
+            seen_expiries: parking_lot::Mutex::new(Vec::new()),
+            releases: AtomicUsize::new(0),
+        });
+        let mut session = LeaseSession::acquire(backend.clone(), "res").await.unwrap();
+        let res = session
+            .run(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(())
+            })
+            .await;
+        assert!(matches!(res, Err(Error::OwnershipLost)));
+        assert_eq!(*backend.seen_expiries.lock(), vec![100, 200]);
+        assert_eq!(backend.releases.load(Ordering::SeqCst), 0);
     }
 }

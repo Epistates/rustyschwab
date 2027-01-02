@@ -23,6 +23,17 @@ pub fn describe(tool: &str, arguments: &Value) -> String {
         .map(|account| shown(&account))
         .unwrap_or_else(|| "?".into());
     let mut line = match tool {
+        "cancel_order" => {
+            return format!(
+                "CANCEL order {} on account {account}",
+                shown(
+                    arguments
+                        .get("order_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?")
+                )
+            );
+        }
         "replace_order" => format!(
             "REPLACE order {} on account {account}:",
             shown(
@@ -51,11 +62,12 @@ fn describe_order(out: &mut String, order: &OrderRequest, depth: usize) {
         for (i, leg) in order.order_leg_collection.iter().enumerate() {
             let _ = write!(
                 out,
-                "{} {} {} {}",
+                "{} {} {} {} ({})",
                 if i == 0 { "" } else { " +" },
                 wire(&leg.instruction),
                 leg.quantity,
-                shown(&leg.instrument.symbol)
+                shown(&leg.instrument.symbol),
+                wire(&leg.instrument.asset_type)
             );
             if let Some(effect) = &leg.position_effect {
                 let _ = write!(out, " {}", wire(effect));
@@ -141,12 +153,12 @@ fn describe_order(out: &mut String, order: &OrderRequest, depth: usize) {
 /// return, an ANSI sequence or a bidirectional override that repaints the
 /// line an operator is about to approve. Control and format characters are
 /// shown as `\u{..}`.
-fn shown(text: &str) -> String {
+pub(crate) fn shown(text: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         let hidden = c.is_control()
-            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}');
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
         if hidden {
             let _ = write!(out, "\\u{{{:x}}}", c as u32);
         } else {
@@ -198,7 +210,8 @@ pub fn render(intent: &IntentRecord) -> String {
         describe(&intent.tool, &intent.arguments)
     );
     if let Some(rationale) = intent.arguments.get("rationale").and_then(Value::as_str) {
-        let _ = write!(out, "\n  the model says: {rationale:?}");
+        let safe = shown(rationale);
+        let _ = write!(out, "\n  the model says: {safe:?}");
     }
     out
 }
@@ -223,7 +236,10 @@ const NOTICE_RATIONALE_CHARS: usize = 500;
 pub struct Notifier {
     url: reqwest::Url,
     client: reqwest::Client,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
 }
+
+const MAX_CONCURRENT_WEBHOOKS: usize = 16;
 
 impl std::fmt::Debug for Notifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -253,7 +269,11 @@ impl Notifier {
             .timeout(std::time::Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        Ok(Self { url, client })
+        Ok(Self {
+            url,
+            client,
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_WEBHOOKS)),
+        })
     }
 
     /// The notifier [`WEBHOOK_ENV`] configures, if it is set.
@@ -267,10 +287,15 @@ impl Notifier {
     /// Post the notice for `principal`'s intent `digest` (`tool` with
     /// `arguments`, as it would be dispatched) on its own task.
     pub fn notify(&self, principal: &str, digest: &str, tool: &str, arguments: &Value) {
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+            tracing::warn!(%digest, "approval notice dropped: webhook concurrency limit reached");
+            return;
+        };
         let body = notice(principal, digest, tool, arguments);
         let request = self.client.post(self.url.clone()).json(&body);
         let digest = digest.to_owned();
         tokio::spawn(async move {
+            let _permit = permit;
             match request.send().await.and_then(|r| r.error_for_status()) {
                 Ok(_) => tracing::debug!(%digest, "approval notice delivered"),
                 Err(e) => {
@@ -288,9 +313,8 @@ fn notice(principal: &str, digest: &str, tool: &str, arguments: &Value) -> Value
         .get("rationale")
         .and_then(Value::as_str)
         .map(|text| {
-            text.chars()
-                .take(NOTICE_RATIONALE_CHARS)
-                .collect::<String>()
+            let clipped: String = text.chars().take(NOTICE_RATIONALE_CHARS).collect();
+            shown(&clipped)
         });
     let mut text = format!(
         "Approval needed: {principal} asks to {order}\nReview: rustyschwab-admin show {digest}"
@@ -328,10 +352,15 @@ mod tests {
         });
         assert_eq!(
             describe("place_order", &args),
-            "PLACE on account …1234: BUY 10 AAPL LIMIT @ 150.25 DAY NORMAL (tag mcp-abc)"
+            "PLACE on account …1234: BUY 10 AAPL (EQUITY) LIMIT @ 150.25 DAY NORMAL (tag mcp-abc)"
         );
         let replace = json!({"account_hash": "A", "order_id": "77", "order": args["order"]});
         assert!(describe("replace_order", &replace).starts_with("REPLACE order 77"));
+        let cancel = json!({"account_hash": "HASHVALUE1234", "order_id": "77\u{202e}"});
+        assert_eq!(
+            describe("cancel_order", &cancel),
+            "CANCEL order 77\\u{202e} on account …1234"
+        );
     }
 
     #[test]
@@ -398,6 +427,54 @@ mod tests {
         assert!(text.contains("rustyschwab-admin show ab12"));
         assert!(!text.contains("HASHVALUE"), "the account is masked");
         assert_eq!(body["intent"]["rationale"].as_str().unwrap().len(), 500);
+        let mut bidi_args = args;
+        bidi_args["rationale"] = "safe\u{202e}override".into();
+        let bidi_body = notice("desk", "ab12", "place_order", &bidi_args);
+        assert!(
+            !bidi_body["text"].as_str().unwrap().contains('\u{202e}'),
+            "{bidi_body}"
+        );
+        assert!(
+            !bidi_body["intent"]["rationale"]
+                .as_str()
+                .unwrap()
+                .contains('\u{202e}'),
+            "{bidi_body}"
+        );
+        let record: IntentRecord = serde_json::from_value(json!({
+            "digest": "ab12",
+            "principal": "desk",
+            "tool": "place_order",
+            "arguments": bidi_args,
+            "first_seen": 0,
+            "last_seen": 0,
+            "seen": 1,
+            "state": {"state": "awaiting"}
+        }))
+        .unwrap();
+        let rendered = render(&record);
+        assert!(!rendered.contains('\u{202e}'), "{rendered}");
+    }
+
+    #[test]
+    fn notifier_bounds_concurrent_webhook_tasks() {
+        let notifier = Notifier::new("http://127.0.0.1:9/hook").unwrap();
+        assert_eq!(
+            notifier.permits.available_permits(),
+            MAX_CONCURRENT_WEBHOOKS
+        );
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_WEBHOOKS {
+            held.push(notifier.permits.clone().try_acquire_owned().unwrap());
+        }
+        assert_eq!(notifier.permits.available_permits(), 0);
+        // Must return immediately without spawning when saturated.
+        notifier.notify("desk", "ab12", "place_order", &json!({}));
+        drop(held);
+        assert_eq!(
+            notifier.permits.available_permits(),
+            MAX_CONCURRENT_WEBHOOKS
+        );
     }
 
     #[test]

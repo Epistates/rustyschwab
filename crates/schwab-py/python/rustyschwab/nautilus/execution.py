@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -79,6 +79,7 @@ from .orders import (
     SchwabFill,
     SchwabOrder,
     UnsupportedOrder,
+    _dec,
     instruction_for,
     parse_order,
     spec_from_order,
@@ -101,6 +102,8 @@ from .reports import (
 _STRAY_READS = 20
 _QUOTE_TOPIC = f"data.quotes.{SCHWAB}.*"
 _MAX_PENDING_QUOTES = 4096
+#: Grace period waiting for execution legs after a terminal fill quantity appears.
+_FILL_GRACE_SECONDS = 10.0
 
 
 @dataclass
@@ -117,17 +120,36 @@ class _Progress:
     filled: Decimal
     fills: set[str] = field(default_factory=set)
     closed: bool = False
+    fill_grace_since: float | None = None
+    rejected_replaces: set[str] = field(default_factory=set)
 
 
 def _aware(moment: datetime) -> datetime:
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
 
 
-def _reason(error: SchwabError) -> str:
-    """A rejection reason for logs and events: the SDK's message plus Schwab's errors."""
+def _reason(error: SchwabError, *, include_details: bool = False) -> str:
+    """A rejection reason for logs and events without echoing broker error bodies."""
     text = f"{type(error).__name__}: {error}"
-    if isinstance(error, BrokerError) and error.errors:
-        text += f" {str(error.errors)[:300]}"
+    if isinstance(error, BrokerError):
+        parts: list[str] = []
+        if error.status is not None:
+            parts.append(f"status={error.status}")
+        if error.request_id:
+            parts.append(f"request_id={error.request_id}")
+        if error.errors:
+            if include_details:
+                details = "; ".join(
+                    str(item.get("detail"))
+                    for item in error.errors
+                    if isinstance(item, Mapping) and item.get("detail")
+                )
+                if details:
+                    text += f": {details[:300]}"
+            else:
+                parts.append(f"{len(error.errors)} detail(s) redacted")
+        if parts:
+            text += f" ({', '.join(parts)})"
     return text
 
 
@@ -295,6 +317,9 @@ class SchwabExecutionClient(LiveExecutionClient):
 
     # -- commands ----------------------------------------------------------------
 
+    def _format_reason(self, error: SchwabError) -> str:
+        return _reason(error, include_details=isinstance(self._backend, PaperBackend))
+
     def _deny(self, order: Order, reason: str) -> None:
         self._log.warning(f"Denied {order.client_order_id!r}: {reason}")
         self.generate_order_denied(
@@ -370,7 +395,7 @@ class SchwabExecutionClient(LiveExecutionClient):
             self._wake.set()
             return
         except SchwabError as error:
-            self._reject(order, _reason(error))
+            self._reject(order, self._format_reason(error))
             return
         self._ledger.record(
             order.client_order_id,
@@ -429,6 +454,14 @@ class SchwabExecutionClient(LiveExecutionClient):
                 trigger_price=command.trigger_price.as_decimal() if command.trigger_price else None,
             )
             current = await self._backend.order(venue_order_id.value)
+            if current.get("filledQuantity") is not None:
+                current_filled = _dec(current.get("filledQuantity"))
+                if current_filled is None or current_filled > 0:
+                    self._modify_rejected(
+                        order,
+                        "a partly filled order cannot be replaced; cancel it and send the remainder",
+                    )
+                    return
             legs = current["orderLegCollection"]
             if len(legs) != 1:
                 raise UnsupportedOrder(
@@ -463,7 +496,7 @@ class SchwabExecutionClient(LiveExecutionClient):
             self._wake.set()
             return
         except (UnsupportedOrder, SchwabError, KeyError, IndexError) as error:
-            reason = _reason(error) if isinstance(error, SchwabError) else str(error)
+            reason = self._format_reason(error) if isinstance(error, SchwabError) else str(error)
             self._modify_rejected(order, reason)
             return
         new_id = submitted.get("order_id")
@@ -480,10 +513,10 @@ class SchwabExecutionClient(LiveExecutionClient):
             self._log.warning(f"Schwab replaced {order.client_order_id!r} without an order ID")
             self._wake.set()
             return
-        if progress is not None:
-            if progress.venue_order_id == new_id:
-                return  # a poll saw the replacement first and has already said so
-            progress.venue_order_id = new_id
+        progress = self._progress_for(order)
+        if progress.venue_order_id == new_id:
+            return  # a poll saw the replacement first and has already said so
+        progress.venue_order_id = new_id
         self.generate_order_updated(
             strategy_id=order.strategy_id,
             instrument_id=order.instrument_id,
@@ -523,7 +556,7 @@ class SchwabExecutionClient(LiveExecutionClient):
         try:
             await self._backend.cancel_order(venue_order_id.value)
         except SchwabError as error:
-            self._cancel_rejected(order, _reason(error), venue_order_id)
+            self._cancel_rejected(order, self._format_reason(error), venue_order_id)
             return
         self._wake.set()
 
@@ -608,12 +641,16 @@ class SchwabExecutionClient(LiveExecutionClient):
             recent=True,
         )
         seen: set[str] = set()
+        views: list[SchwabOrder] = []
         changed = False
         for item in raw:
             view = parse_order(item)
             if view is not None:
                 seen.add(view.order_id)
-                changed |= self._apply(view)
+                views.append(view)
+        views.sort(key=lambda v: split_tag(v.tag or ""), reverse=True)
+        for view in views:
+            changed |= self._apply(view)
         # A working order older than the window, or one the list left out.
         strays = [
             order
@@ -689,6 +726,12 @@ class SchwabExecutionClient(LiveExecutionClient):
             _, view_rev = split_tag(view.tag or "")
             if view_rev <= confirmed_rev:
                 return False  # the superseded original
+            if view.status == OrderStatus.REJECTED:
+                if view.order_id not in progress.rejected_replaces:
+                    progress.rejected_replaces.add(view.order_id)
+                    self._modify_rejected(order, "Schwab rejected the replacement order")
+                    return True
+                return False
             self._emit_replaced(order, view, ts)
             progress.venue_order_id = view.order_id
             changed = True
@@ -721,20 +764,32 @@ class SchwabExecutionClient(LiveExecutionClient):
     ) -> bool:
         venue_order_id = VenueOrderId(view.order_id)
         when = view.closed_ns or ts
-        if view.status == OrderStatus.FILLED:
+        if view.status in (OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.EXPIRED):
             if progress.filled < view.filled_quantity:
-                # Schwab gave no execution detail for part of the fill; the
-                # engine infers it from a report rather than this client guessing a price.
+                now_mono = time.monotonic()
+                if progress.fill_grace_since is None:
+                    progress.fill_grace_since = now_mono
+                if now_mono - progress.fill_grace_since < _FILL_GRACE_SECONDS:
+                    return False
+                # Schwab gave no execution detail for part of the fill within
+                # the grace window; the engine infers it from a report rather
+                # than this client guessing a price.
                 self._send_order_status_report(
                     order_status_report(
                         view,
                         account_id=self.account_id,
                         client_order_id=order.client_order_id,
                         ts_init=ts,
+                        price_precision=self._precision(view.instrument_id),
                     )
                 )
+                progress.fill_grace_since = None
+                progress.closed = True
+                return True
+            progress.fill_grace_since = None
+        if view.status == OrderStatus.FILLED:
             progress.closed = True
-            return progress.filled < view.filled_quantity
+            return False
         if view.status in (OrderStatus.CANCELED, OrderStatus.REJECTED):
             if view.status == OrderStatus.REJECTED:
                 self._log.warning(f"Schwab rejected the working order {order.client_order_id!r}")
@@ -870,12 +925,17 @@ class SchwabExecutionClient(LiveExecutionClient):
                 view = parse_order(await self._backend.order(command.venue_order_id.value))
             else:
                 assert command.client_order_id is not None  # noqa: S101 (checked above)
+                cid = command.client_order_id.value
                 matches = [
                     v
                     for v in await self._read_orders(None, None)
-                    if v.tag and split_tag(v.tag)[0] == command.client_order_id.value
+                    if v.tag and (v.tag == cid or split_tag(v.tag)[0] == cid)
                 ]
-                view = max(matches, key=lambda v: split_tag(v.tag or "")[1], default=None)
+                view = max(
+                    matches,
+                    key=lambda v: 0 if v.tag == cid else split_tag(v.tag or "")[1],
+                    default=None,
+                )
         except SchwabError as error:
             self._log_report_error(error, "OrderStatusReport")
             return None

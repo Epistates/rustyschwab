@@ -125,6 +125,15 @@ pub async fn grant(
         "`until` is in the past"
     );
     anyhow::ensure!(!operator.trim().is_empty(), "an operator name is required");
+    let operator = operator.trim();
+    anyhow::ensure!(
+        operator != principal.name
+            && principal
+                .identity_subject
+                .as_deref()
+                .is_none_or(|subject| subject != operator),
+        "a principal cannot delegate approval to itself"
+    );
     let grant = Grant {
         mode,
         until,
@@ -295,5 +304,32 @@ mod tests {
         );
         let read: Mode = serde_json::from_value(serde_json::json!({"mode": "autonomous"})).unwrap();
         assert_eq!(read, Mode::Autonomous);
+    }
+
+    #[tokio::test]
+    async fn grant_rejects_self_delegation() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = OrderJournal::new(dir.path().join("desk.json"));
+        let desk: PrincipalPolicy = serde_json::from_value(serde_json::json!({
+            "name": "desk", "identity_subject": "desk-sub", "tools": ["place_order"],
+            "accounts": ["A"], "max_quantity": "1", "max_notional": "100",
+            "price_collar_bps": 500, "require_approval": true,
+            "max_delegation": {"mode": "autonomous"}}))
+        .unwrap();
+        assert!(
+            grant(&journal, &desk, Mode::Autonomous, None, "desk")
+                .await
+                .is_err()
+        );
+        assert!(
+            grant(&journal, &desk, Mode::Autonomous, None, "desk-sub")
+                .await
+                .is_err()
+        );
+        assert!(
+            grant(&journal, &desk, Mode::Autonomous, None, "ops")
+                .await
+                .is_ok()
+        );
     }
 }

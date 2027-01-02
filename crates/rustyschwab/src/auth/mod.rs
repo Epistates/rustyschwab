@@ -18,7 +18,7 @@ pub use headers::{create_basic_header, create_bearer_header};
 
 use crate::error::AuthError;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL};
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use parking_lot::RwLock;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -64,9 +64,55 @@ fn state_digest(state: &str) -> String {
         .collect()
 }
 
+/// Abort the background refresh task when the last [`AuthManager`] clone
+/// drops its `Arc<RwLock<AbortOnDrop>>`, avoiding `Arc::strong_count` races.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Redact `client_id` and `state` query parameters before logging an OAuth URL.
+fn redact_oauth_url(raw: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw) else {
+        return "REDACTED".to_string();
+    };
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            if matches!(k.as_ref(), "client_id" | "state") {
+                (k.into_owned(), "REDACTED".to_string())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+    if !pairs.is_empty() {
+        parsed.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+    parsed.into()
+}
+
 /// How long an authorization started by [`AuthManager::authorize`] stays
 /// open: its state expires, and a capturing callback server stops waiting.
 const AUTHORIZATION_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Per-connection deadline on the external HTTP callback listener so slowloris
+/// or idle keep-alive clients cannot pin `0.0.0.0:port`.
+#[cfg(feature = "callback-server")]
+const CALLBACK_CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Per-request timeout middleware bound on the callback router.
+#[cfg(feature = "callback-server")]
+const CALLBACK_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Longest `Retry-After` honored on a 429 from `/oauth/token` so retries fit
+/// well inside `REFRESH_LOCK_WAIT`.
+const OAUTH_MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The redirect Schwab sends back: a `code`, or an `error` when the user
 /// declined or the request was refused (RFC 6749 §4.1.2.1).
@@ -76,6 +122,191 @@ struct CallbackParams {
     code: Option<String>,
     state: Option<String>,
     error: Option<String>,
+}
+
+/// A TCP stream wrapper enforcing an overall connection lifetime deadline.
+#[cfg(feature = "callback-server")]
+struct TimeoutStream<S> {
+    inner: S,
+    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+#[cfg(feature = "callback-server")]
+impl<S> TimeoutStream<S> {
+    fn new(inner: S, duration: std::time::Duration) -> Self {
+        Self {
+            inner,
+            deadline: Box::pin(tokio::time::sleep(duration)),
+        }
+    }
+
+    fn poll_deadline(&mut self, cx: &mut std::task::Context<'_>) -> std::io::Result<()> {
+        if self.deadline.as_mut().poll(cx).is_ready() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "callback connection timed out",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "callback-server")]
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TimeoutStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Err(err) = self.poll_deadline(cx) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+#[cfg(feature = "callback-server")]
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TimeoutStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if let Err(err) = self.poll_deadline(cx) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Err(err) = self.poll_deadline(cx) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Err(err) = self.poll_deadline(cx) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(feature = "callback-server")]
+struct TimeoutListener(tokio::net::TcpListener);
+
+#[cfg(feature = "callback-server")]
+impl axum::serve::Listener for TimeoutListener {
+    type Io = TimeoutStream<tokio::net::TcpStream>;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((stream, addr)) => {
+                    return (
+                        TimeoutStream::new(stream, CALLBACK_CONNECTION_TIMEOUT),
+                        addr,
+                    );
+                }
+                Err(error) => {
+                    debug!(%error, "callback listener accept error");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
+#[cfg(feature = "callback-server")]
+struct PreparedCallback {
+    rx: tokio::sync::oneshot::Receiver<AuthResult<String>>,
+    shutdown: CallbackShutdown,
+    server_task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+}
+
+#[cfg(feature = "callback-server")]
+enum CallbackShutdown {
+    External(Option<tokio::sync::oneshot::Sender<()>>),
+    LocalTls(axum_server::Handle<std::net::SocketAddr>),
+}
+
+#[cfg(feature = "callback-server")]
+impl CallbackShutdown {
+    fn signal(&mut self, grace: std::time::Duration) {
+        match self {
+            Self::External(tx) => {
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+            Self::LocalTls(handle) => {
+                handle.graceful_shutdown(Some(grace));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "callback-server")]
+impl Drop for PreparedCallback {
+    fn drop(&mut self) {
+        if let Some(task) = self.server_task.take() {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(feature = "callback-server")]
+impl PreparedCallback {
+    async fn wait(mut self) -> AuthResult<String> {
+        let mut server_task = self
+            .server_task
+            .take()
+            .ok_or_else(|| AuthError::OAuthFlow("Callback server task missing".into()))?;
+        let wait = async {
+            tokio::select! {
+                code = &mut self.rx => {
+                    let outcome = code.map_err(|_| {
+                        AuthError::OAuthFlow("Failed to receive authorization code".to_string())
+                    })?;
+                    self.shutdown.signal(std::time::Duration::from_secs(2));
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        &mut server_task,
+                    )
+                    .await;
+                    server_task.abort();
+                    outcome
+                }
+                result = &mut server_task => Err(AuthError::OAuthFlow(format!(
+                    "Callback server stopped unexpectedly: {result:?}"
+                ))),
+            }
+        };
+        let result = tokio::time::timeout(AUTHORIZATION_TTL, wait).await;
+        match result {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                self.shutdown.signal(std::time::Duration::from_secs(1));
+                server_task.abort();
+                Err(AuthError::OAuthFlow(
+                    "Timed out waiting for the authorization callback".into(),
+                ))
+            }
+        }
+    }
 }
 
 /// The callback server's certificate chain and key: the configured PEM
@@ -103,7 +334,10 @@ fn callback_tls_identity(
         if chain.is_empty() {
             return Err(unreadable(cert_file, &"no PEM certificate in it"));
         }
-        let key = PrivateKeyDer::from_pem_file(key_file).map_err(|e| unreadable(key_file, &e))?;
+        let key_bytes =
+            crate::security::read_private_file(key_file).map_err(|e| unreadable(key_file, &e))?;
+        let key =
+            PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|e| unreadable(key_file, &e))?;
         info!(
             "Callback server uses the certificate in {}",
             cert_file.display()
@@ -338,9 +572,12 @@ async fn read_token_response(mut response: reqwest::Response) -> Result<TokenRes
 pub struct AuthManager {
     config: OAuthConfig,
     tokens: Arc<RwLock<Option<TokenSet>>>,
-    client: Arc<RwLock<reqwest::Client>>,
+    /// Immutable HTTP client owned by `AuthManager`; `get_http_client()` hands
+    /// out a fresh `Arc<RwLock<reqwest::Client>>` clone so callers cannot
+    /// tamper with token-endpoint TLS or redirect policy.
+    client: reqwest::Client,
     refresh_lock: Arc<Mutex<()>>,
-    refresh_task: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
+    refresh_task: Arc<RwLock<AbortOnDrop>>,
     /// Optional PKCE verifier for the current auth session
     pkce_verifier: Arc<RwLock<Option<String>>>,
     /// OAuth state parameter for CSRF protection (RFC 6749 Section 10.12)
@@ -363,7 +600,7 @@ impl std::fmt::Debug for AuthManager {
             .field("tokens", &"<tokens>")
             .field("client", &"<client>")
             .field("refresh_lock", &"<mutex>")
-            .field("refresh_task", &self.refresh_task.read().is_some())
+            .field("refresh_task", &self.refresh_task.read().0.is_some())
             .field("pkce", &self.config.pkce_enabled)
             .finish()
     }
@@ -427,8 +664,7 @@ async fn post_oauth_token_with_retry(
     form: &[(&str, &str)],
     grant: OAuthGrant,
 ) -> AuthResult<TokenResponse> {
-    let auth_header =
-        zeroize::Zeroizing::new(create_basic_header(&config.app_key, &config.app_secret));
+    let auth_header = headers::create_basic_header_zeroizing(&config.app_key, &config.app_secret);
     // Single-use authorization codes must never be retried on timeout or 5xx.
     let max_attempts = match grant {
         OAuthGrant::AuthCode => 1,
@@ -467,6 +703,30 @@ async fn post_oauth_token_with_retry(
         }
 
         // Do not propagate token endpoint bodies: a proxy can echo credentials.
+
+        // 429 on refresh: retry honoring bounded Retry-After (or backoff if absent).
+        if matches!(grant, OAuthGrant::Refresh) && status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(crate::transport::http::parse_retry_after)
+                .map(|secs| std::time::Duration::from_secs(secs.max(1)).min(OAUTH_MAX_RETRY_AFTER));
+            warn!(
+                "oauth token endpoint returned {} on attempt {}/{}",
+                status, attempt, max_attempts
+            );
+            last_err = Some(grant.wrap(format!("oauth token endpoint returned {status}")));
+            if attempt < max_attempts {
+                match retry_after {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => backoff(attempt).await,
+                }
+                continue;
+            }
+            break;
+        }
 
         // 5xx: transient — retry only for repeatable grants. 4xx: fatal — return immediately.
         if status.is_server_error() {
@@ -588,16 +848,14 @@ impl AuthManager {
         let manager = Self {
             config: config.clone(),
             tokens: Arc::new(RwLock::new(None)),
-            client: Arc::new(RwLock::new(
-                reqwest::Client::builder()
-                    .timeout(OAUTH_TOKEN_TIMEOUT)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .retry(reqwest::retry::never())
-                    .build()
-                    .map_err(|e| AuthError::OAuthFlow(e.to_string()))?,
-            )),
+            client: reqwest::Client::builder()
+                .timeout(OAUTH_TOKEN_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .build()
+                .map_err(|e| AuthError::OAuthFlow(e.to_string()))?,
             refresh_lock: Arc::new(Mutex::new(())),
-            refresh_task: Arc::new(RwLock::new(None)),
+            refresh_task: Arc::new(RwLock::new(AbortOnDrop(None))),
             pkce_verifier: Arc::new(RwLock::new(None)),
             oauth_state: Arc::new(RwLock::new(None)),
             last_notified_rt_hour: Arc::new(RwLock::new(None)),
@@ -631,9 +889,16 @@ impl AuthManager {
     }
 
     pub async fn start(&self) -> AuthResult<()> {
-        // Load tokens from file if they exist
-        if let Ok(tokens) = self.store_load().await {
-            *self.tokens.write() = Some(tokens);
+        // Load tokens from store if they exist, without clobbering fresher
+        // in-memory tokens.
+        if let Ok(stored) = self.store_load().await {
+            let mut current = self.tokens.write();
+            if current
+                .as_ref()
+                .is_none_or(|t| stored.issued_at.as_second() > t.issued_at.as_second())
+            {
+                *current = Some(stored);
+            }
         }
 
         // Start the auto-refresh task if enabled and none is running. The
@@ -645,9 +910,9 @@ impl AuthManager {
         if self.config.auto_refresh {
             let started = {
                 let mut task = self.refresh_task.write();
-                let running = task.as_ref().is_some_and(|h| !h.is_finished());
+                let running = task.0.as_ref().is_some_and(|h| !h.is_finished());
                 if !running {
-                    *task = Some(self.spawn_refresh_task());
+                    task.0 = Some(self.spawn_refresh_task());
                 }
                 !running
             };
@@ -693,17 +958,17 @@ impl AuthManager {
 
     async fn refresh_if_needed(&self, rejected: Option<&str>) -> AuthResult<()> {
         let _lock = self.refresh_lock.lock().await;
-        let _process_lock = token_store::refresh_lock(&self.config.tokens_file).await?;
-        // Another process may already have committed a newer token.
-        // Compare strictly at second precision (`>`) so a disk token from the
-        // same second never overwrites a fresher live token in memory whose save
-        // failed; `issued_at` is normalized to whole seconds at grant time.
+        let _process_lock =
+            token_store::refresh_lock_at(self.refresh_lock_path(), self.is_keychain()).await?;
+        // Another process may already have committed a newer token (including
+        // within the same second with a different access token).
         if let Ok(stored) = self.store_load().await {
             let mut current = self.tokens.write();
-            if current
-                .as_ref()
-                .is_none_or(|t| stored.issued_at.as_second() > t.issued_at.as_second())
-            {
+            if current.as_ref().is_none_or(|t| {
+                stored.issued_at.as_second() > t.issued_at.as_second()
+                    || (stored.issued_at == t.issued_at
+                        && stored.access_token().ok() != t.access_token().ok())
+            }) {
                 *current = Some(stored);
             }
         }
@@ -725,8 +990,7 @@ impl AuthManager {
             return Ok(());
         }
         let remaining = old
-            .refresh_token_expires_at
-            .unwrap_or(old.issued_at + SignedDuration::from_hours(7 * 24))
+            .refresh_expiry()
             .duration_since(Timestamp::now())
             .as_secs();
         // A refresh token in its last hour still refreshes: refusing it would
@@ -752,10 +1016,7 @@ impl AuthManager {
         };
         // Schwab's refresh grant does not extend the original authorization's
         // seven-day lifetime, even if the returned credential string changes.
-        new_tokens.refresh_token_expires_at = Some(
-            old.refresh_token_expires_at
-                .unwrap_or(old.issued_at + SignedDuration::from_hours(7 * 24)),
-        );
+        new_tokens.refresh_token_expires_at = Some(old.refresh_expiry());
         // The tokens are live the moment Schwab issues them: use them now and
         // persist second. A store that fails (a locked keychain, a full disk)
         // must not discard a credential that works, or every later call would
@@ -777,8 +1038,11 @@ impl AuthManager {
     /// (empty without capture). [`authorize_with`](Self::authorize_with)
     /// hands the URL to you instead of the log.
     pub async fn authorize(&self) -> AuthResult<(String, String)> {
-        self.authorize_with(|url| info!("Open this URL in your browser:\n{url}"))
-            .await
+        self.authorize_with(|url| {
+            let redacted = redact_oauth_url(url);
+            info!("Open this URL in your browser:\n{redacted}");
+        })
+        .await
     }
 
     /// [`authorize`](Self::authorize), calling `on_url` with the consent URL
@@ -793,17 +1057,25 @@ impl AuthManager {
         let state = uuid::Uuid::new_v4().to_string();
         *self.oauth_state.write() = Some((state.clone(), std::time::Instant::now()));
         // Also on disk (a digest, private), so a redirect pasted into another
-        // process sharing this token file is still checked against it.
+        // process sharing this token file (or keychain app_key) is still checked against it.
         let pending = serde_json::to_vec(&PendingState {
             state_sha256: state_digest(&state),
             created_at: Timestamp::now().as_millisecond(),
         })
         .map_err(|e| AuthError::OAuthFlow(e.to_string()))?;
         let path = self.pending_state_path();
-        tokio::task::spawn_blocking(move || crate::security::secure_file_write(&path, &pending))
-            .await
-            .map_err(|e| AuthError::TokenStorage(std::io::Error::other(e)))?
-            .map_err(|e| AuthError::OAuthFlow(format!("Cannot record the OAuth state: {e}")))?;
+        let is_keychain = self.is_keychain();
+        tokio::task::spawn_blocking(move || {
+            if is_keychain {
+                token_store::ensure_keychain_directory(&path)?;
+            } else {
+                token_store::prepare_secret_directory(&path)?;
+            }
+            crate::security::secure_file_write(&path, &pending)
+                .map_err(|e| AuthError::OAuthFlow(format!("Cannot record the OAuth state: {e}")))
+        })
+        .await
+        .map_err(|e| AuthError::TokenStorage(std::io::Error::other(e)))??;
         debug!("Generated OAuth state parameter for CSRF protection");
 
         let mut url = url::Url::parse(&self.config.auth_url)
@@ -821,16 +1093,19 @@ impl AuthManager {
                 .append_pair("code_challenge_method", "S256");
         }
         let auth_url = url.to_string();
-        on_url(&auth_url);
 
         if self.config.capture_callback {
-            // Start local server to capture callback
-            let auth_code = self.capture_callback_code().await?;
-            let tokens = self.exchange_code_for_tokens(&auth_code).await?;
-            *self.tokens.write() = Some(tokens.clone());
-            self.store_save(tokens).await?;
+            // Prepare TLS identity and bind the callback listener before
+            // handing the consent URL to the caller/browser.
+            let callback = self.prepare_callback_server().await?;
+            on_url(&auth_url);
+            let auth_code = callback.wait().await?;
+            // `exchange_code_for_tokens` updates memory, clears refusal state,
+            // and persists under `refresh_lock`.
+            let _tokens = self.exchange_code_for_tokens(&auth_code).await?;
             Ok((auth_url, auth_code))
         } else {
+            on_url(&auth_url);
             Ok((auth_url, String::new()))
         }
     }
@@ -906,10 +1181,15 @@ impl AuthManager {
         // `authorize` ran in another process (a CLI that prints the URL and
         // exits, then exchanges the pasted redirect): its state is on disk,
         // as a digest.
-        let stored: PendingState = crate::security::read_private_file(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .ok_or_else(refused)?;
+        let stored: PendingState = if self.is_keychain() {
+            token_store::ensure_keychain_directory(&path)
+                .ok()
+                .and_then(|()| crate::security::read_private_file(&path).ok())
+        } else {
+            crate::security::read_private_file(&path).ok()
+        }
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(refused)?;
         let age = Timestamp::now().as_millisecond() - stored.created_at;
         if stored.state_sha256 != state_digest(supplied)
             || !(0..AUTHORIZATION_TTL.as_millis() as i64).contains(&age)
@@ -928,9 +1208,30 @@ impl AuthManager {
             .map_err(|e| AuthError::TokenStorage(std::io::Error::other(e)))?
     }
 
-    /// Where a started authorization's state waits, beside the token file.
+    fn is_keychain(&self) -> bool {
+        matches!(self.config.token_store_kind, TokenStoreKind::Keychain)
+    }
+
+    /// Where the cross-process refresh lock lives: under a `0700` user-private
+    /// runtime/cache directory keyed by `sha256(app_key)` for Keychain stores,
+    /// or beside `tokens_file` otherwise.
+    fn refresh_lock_path(&self) -> PathBuf {
+        if self.is_keychain() {
+            token_store::keychain_aux_path(&self.config.app_key, "refresh.lock")
+        } else {
+            self.config.tokens_file.with_extension("refresh.lock")
+        }
+    }
+
+    /// Where a started authorization's state waits: under a `0700` user-private
+    /// runtime/cache directory keyed by `sha256(app_key)` for Keychain stores,
+    /// or beside `tokens_file` otherwise.
     fn pending_state_path(&self) -> PathBuf {
-        self.config.tokens_file.with_extension("oauth-state")
+        if self.is_keychain() {
+            token_store::keychain_aux_path(&self.config.app_key, "oauth-state")
+        } else {
+            self.config.tokens_file.with_extension("oauth-state")
+        }
     }
 
     async fn extract_code_from_callback_url(&self, url: &str) -> AuthResult<String> {
@@ -1016,7 +1317,7 @@ impl AuthManager {
             // Verifier is now consumed and cannot be reused
         }
 
-        let client = self.client.read().clone();
+        let client = self.client.clone();
         // Lifetimes count from the request, not the reply: a slow or retried
         // exchange must not make the tokens look longer-lived than they are.
         let requested_at = Timestamp::now();
@@ -1025,7 +1326,8 @@ impl AuthManager {
 
         let tokens = token_response.into_token_set(requested_at);
 
-        let _file_lock = token_store::refresh_lock(&self.config.tokens_file).await?;
+        let _file_lock =
+            token_store::refresh_lock_at(self.refresh_lock_path(), self.is_keychain()).await?;
         // Tokens are live as soon as Schwab issues them: update memory and
         // clear any prior reauthorization refusal before persisting to disk.
         *self.tokens.write() = Some(tokens.clone());
@@ -1038,7 +1340,7 @@ impl AuthManager {
     async fn refresh_tokens(&self, refresh_token: &str) -> AuthResult<TokenSet> {
         debug!("Refreshing access token");
 
-        let client = self.client.read().clone();
+        let client = self.client.clone();
         let requested_at = Timestamp::now();
         let mut token_response = post_oauth_token(
             &client,
@@ -1070,7 +1372,7 @@ impl AuthManager {
     fn spawn_refresh_task(&self) -> tokio::task::JoinHandle<()> {
         // The worker must not own the handle that controls its own lifetime.
         let mut manager = self.clone();
-        manager.refresh_task = Arc::new(RwLock::new(None));
+        manager.refresh_task = Arc::new(RwLock::new(AbortOnDrop(None)));
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
             // The last refresh failure logged, so a lasting one is logged
@@ -1078,12 +1380,11 @@ impl AuthManager {
             let mut failing: Option<String> = None;
             loop {
                 interval.tick().await;
-                let remaining = manager
-                    .tokens
-                    .read()
-                    .as_ref()
-                    .and_then(|t| t.refresh_token_expires_at)
-                    .map(|t| t.duration_since(Timestamp::now()).as_secs());
+                let remaining = manager.tokens.read().as_ref().map(|t| {
+                    t.refresh_expiry()
+                        .duration_since(Timestamp::now())
+                        .as_secs()
+                });
                 if let Some(remaining) = remaining {
                     // Each hour of the last twelve notifies once; expiry is
                     // its own bucket, so the last hour's notice does not
@@ -1126,7 +1427,7 @@ impl AuthManager {
     }
 
     #[cfg(feature = "callback-server")]
-    async fn capture_callback_code(&self) -> AuthResult<String> {
+    async fn prepare_callback_server(&self) -> AuthResult<PreparedCallback> {
         use std::sync::Arc;
         use tokio::sync::oneshot;
 
@@ -1226,22 +1527,28 @@ impl AuthManager {
             }
         };
 
-        // Build router
-        let callback_path = url::Url::parse(&self.config.callback_url)
-            .map_err(|_| AuthError::InvalidCallbackUrl("Invalid URL".into()))?;
-        let app = Router::new().route(callback_path.path(), get(callback_handler));
-
-        // Parse callback URL to get port
+        // Build router with a per-request timeout bound.
         let callback_url = url::Url::parse(&self.config.callback_url)
             .map_err(|e| AuthError::InvalidCallbackUrl(e.to_string()))?;
+        let app = Router::new()
+            .route(callback_url.path(), get(callback_handler))
+            .layer(axum::middleware::from_fn(
+                |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                    match tokio::time::timeout(CALLBACK_REQUEST_TIMEOUT, next.run(req)).await {
+                        Ok(resp) => resp,
+                        Err(_) => axum::response::IntoResponse::into_response(
+                            axum::http::StatusCode::REQUEST_TIMEOUT,
+                        ),
+                    }
+                },
+            ));
 
         // Where Schwab will redirect: `https://127.0.0.1` means 443, which
         // Linux only lets a privileged process bind; register a URL with a
         // port (`https://127.0.0.1:8080`) to avoid that.
         let port = callback_url.port_or_known_default().unwrap_or(443);
 
-        // Determine bind address based on security configuration
-        let addr = if self.config.allow_external_callback {
+        if self.config.allow_external_callback {
             warn!(
                 "⚠️  SECURITY: OAuth callback server binding to 0.0.0.0:{} \
                  (all network interfaces). This exposes the callback to your LAN/WAN — \
@@ -1249,66 +1556,33 @@ impl AuthManager {
                  (ngrok / cloudflared / reverse proxy).",
                 port
             );
-            std::net::SocketAddr::from(([0, 0, 0, 0], port))
+            let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
+            let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+                AuthError::OAuthFlow(format!("Failed to bind to port {}: {}", port, e))
+            })?;
+            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+            let server =
+                axum::serve(TimeoutListener(listener), app).with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                });
+            let server_task = tokio::spawn(async move { server.await });
+            Ok(PreparedCallback {
+                rx,
+                shutdown: CallbackShutdown::External(Some(shutdown_tx)),
+                server_task: Some(server_task),
+            })
         } else {
-            // Secure default: bind to localhost only
             info!(
                 "OAuth callback server binding to 127.0.0.1:{} (localhost only)",
                 port
             );
-            std::net::SocketAddr::from(([127, 0, 0, 1], port))
-        };
-
-        if self.config.allow_external_callback {
-            // A TLS-terminating tunnel / reverse proxy sits in front of
-            // this process and forwards plain HTTP — serve HTTP here.
-            let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
-                AuthError::OAuthFlow(format!("Failed to bind to port {}: {}", port, e))
-            })?;
-            let shutdown = Arc::new(tokio::sync::Notify::new());
-            let shutdown_wait = shutdown.clone();
-            let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-                shutdown_wait.notified().await;
-            });
-            let mut server_task = tokio::spawn(async move { server.await });
-
-            let wait = async {
-                tokio::select! {
-                    code = rx => {
-                        let outcome = code.map_err(|_| {
-                            AuthError::OAuthFlow("Failed to receive authorization code".to_string())
-                        })?;
-                        // Signal graceful shutdown so the HTML response flushes
-                        // before the listener closes.
-                        shutdown.notify_waiters();
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            &mut server_task,
-                        )
-                        .await;
-                        outcome
-                    }
-                    result = &mut server_task => Err(AuthError::OAuthFlow(format!(
-                        "Callback server stopped unexpectedly: {result:?}"
-                    ))),
-                }
-            };
-            // The authorization's state expires with it; waiting longer
-            // could never succeed.
-            tokio::time::timeout(AUTHORIZATION_TTL, wait)
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            // Prepare TLS identity off the Tokio worker pool before handing
+            // out the consent URL.
+            let cfg = self.config.clone();
+            let (chain, key) = tokio::task::spawn_blocking(move || callback_tls_identity(&cfg))
                 .await
-                .unwrap_or_else(|_| {
-                    shutdown.notify_waiters();
-                    Err(AuthError::OAuthFlow(
-                        "Timed out waiting for the authorization callback".into(),
-                    ))
-                })
-        } else {
-            // Schwab requires an https:// callback URL, so the browser
-            // opens a TLS connection straight to this server — a plain
-            // HTTP listener would fail the handshake and the code would
-            // never arrive.
-            let (chain, key) = callback_tls_identity(&self.config)?;
+                .map_err(|e| AuthError::OAuthFlow(format!("TLS identity task failed: {e}")))??;
 
             // Name the aws-lc-rs provider (its defaults include post-quantum
             // key exchange), so the choice never depends on which rustls
@@ -1323,47 +1597,27 @@ impl AuthManager {
 
             let rustls_config =
                 axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(server_config));
-
+            let listener = std::net::TcpListener::bind(addr).map_err(|e| {
+                AuthError::OAuthFlow(format!("Failed to bind to port {}: {}", port, e))
+            })?;
             let handle = axum_server::Handle::new();
-            let server = axum_server::bind_rustls(addr, rustls_config)
+            let server = axum_server::from_tcp_rustls(listener, rustls_config)
+                .map_err(|e| {
+                    AuthError::OAuthFlow(format!("Failed to configure TLS listener: {e}"))
+                })?
                 .handle(handle.clone())
                 .serve(app.into_make_service());
-            let mut server_task = tokio::spawn(server);
-
-            let wait = async {
-                tokio::select! {
-                    code = rx => {
-                        let outcome = code.map_err(|_| {
-                            AuthError::OAuthFlow("Failed to receive authorization code".to_string())
-                        })?;
-                        handle.graceful_shutdown(Some(std::time::Duration::from_secs(2)));
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            &mut server_task,
-                        )
-                        .await;
-                        outcome
-                    }
-                    result = &mut server_task => Err(AuthError::OAuthFlow(format!(
-                        "Callback server stopped unexpectedly: {result:?}"
-                    ))),
-                }
-            };
-            // The authorization's state expires with it; waiting longer
-            // could never succeed.
-            tokio::time::timeout(AUTHORIZATION_TTL, wait)
-                .await
-                .unwrap_or_else(|_| {
-                    handle.graceful_shutdown(Some(std::time::Duration::from_secs(1)));
-                    Err(AuthError::OAuthFlow(
-                        "Timed out waiting for the authorization callback".into(),
-                    ))
-                })
+            let server_task = tokio::spawn(server);
+            Ok(PreparedCallback {
+                rx,
+                shutdown: CallbackShutdown::LocalTls(handle),
+                server_task: Some(server_task),
+            })
         }
     }
 
     #[cfg(not(feature = "callback-server"))]
-    async fn capture_callback_code(&self) -> AuthResult<String> {
+    async fn prepare_callback_server(&self) -> AuthResult<DisabledCallback> {
         Err(AuthError::OAuthFlow(
             "Callback server not enabled. Enable the 'callback-server' feature \
              or manually copy the authorization code."
@@ -1409,9 +1663,11 @@ impl AuthManager {
             .unwrap_or(false)
     }
 
-    /// Get the underlying HTTP client (for use by Client)
+    /// Get the underlying HTTP client (for use by Client). Returns a fresh
+    /// `Arc<RwLock<_>>` wrapping a clone so mutating the handle cannot alter
+    /// the client used for token endpoint requests.
     pub fn get_http_client(&self) -> Arc<RwLock<reqwest::Client>> {
-        self.client.clone()
+        Arc::new(RwLock::new(self.client.clone()))
     }
 
     fn generate_code_verifier() -> AuthResult<String> {
@@ -1431,18 +1687,13 @@ impl AuthManager {
     }
 }
 
-impl Drop for AuthManager {
-    fn drop(&mut self) {
-        // `AuthManager` is `Clone` and every clone shares this Arc.
-        // Only the *last* clone may abort the auto-refresh task —
-        // previously the first dropped clone (e.g. one handed to a
-        // short-lived `StreamClient`) silently killed token refresh
-        // for the whole process.
-        if Arc::strong_count(&self.refresh_task) == 1
-            && let Some(task) = self.refresh_task.write().take()
-        {
-            task.abort();
-        }
+#[cfg(not(feature = "callback-server"))]
+struct DisabledCallback;
+
+#[cfg(not(feature = "callback-server"))]
+impl DisabledCallback {
+    async fn wait(self) -> AuthResult<String> {
+        unreachable!("prepare_callback_server always fails without callback-server feature")
     }
 }
 
@@ -1553,7 +1804,11 @@ mod tests {
         let issued = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
         let (cert_file, key_file) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
         std::fs::write(&cert_file, issued.cert.pem()).unwrap();
-        std::fs::write(&key_file, issued.signing_key.serialize_pem()).unwrap();
+        crate::security::secure_file_write(
+            &key_file,
+            issued.signing_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
         let mut config = config_with_creds(32, 16);
 
         let (chain, _) = callback_tls_identity(&config).unwrap();
@@ -1690,5 +1945,328 @@ mod callback_regressions {
         assert!(matches!(err, AuthError::OAuthFlow(_)));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    #[test]
+    fn redact_oauth_url_masks_client_id_and_state() {
+        let raw = "https://api.schwabapi.com/v1/oauth/authorize?client_id=SECRETKEY&redirect_uri=https%3A%2F%2F127.0.0.1%3A8080&state=SECRETSTATE";
+        let redacted = redact_oauth_url(raw);
+        assert!(!redacted.contains("SECRETKEY"), "{redacted}");
+        assert!(!redacted.contains("SECRETSTATE"), "{redacted}");
+        assert!(redacted.contains("client_id=REDACTED"), "{redacted}");
+        assert!(redacted.contains("state=REDACTED"), "{redacted}");
+        assert!(redacted.contains("redirect_uri="), "{redacted}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abort_on_drop_keeps_refresh_task_alive_until_last_clone_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = OAuthConfig {
+            app_key: "k".repeat(32),
+            app_secret: "s".repeat(16),
+            token_store_kind: TokenStoreKind::File,
+            tokens_file: dir.path().join("tokens.json"),
+            token_url: "http://127.0.0.1:9/oauth/token".into(),
+            capture_callback: false,
+            auto_refresh: true,
+            ..Default::default()
+        };
+        let fresh = TokenSet::new(
+            "access".into(),
+            "refresh".into(),
+            "".into(),
+            "Bearer".into(),
+            1800,
+            "".into(),
+            Timestamp::now(),
+        );
+        FileTokenStore::new(config.tokens_file.clone())
+            .save(&fresh)
+            .unwrap();
+        let m1 = AuthManager::new(config).unwrap();
+        let m2 = m1.clone();
+        let tokens = Arc::downgrade(&m1.tokens);
+        m1.start().await.unwrap();
+        assert_eq!(Arc::strong_count(&m1.tokens), 3);
+        drop(m1);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            tokens.strong_count(),
+            2,
+            "refresh task must stay alive while m2 exists"
+        );
+        drop(m2);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while tokens.upgrade().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("refresh task must abort once last clone drops");
+    }
+
+    #[tokio::test]
+    async fn start_does_not_clobber_fresher_in_memory_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens_file = dir.path().join("tokens.json");
+        let store = FileTokenStore::new(tokens_file.clone());
+        let old = TokenSet::new(
+            "old".into(),
+            "refresh".into(),
+            "".into(),
+            "Bearer".into(),
+            1800,
+            "".into(),
+            Timestamp::from_second(1_700_000_000).unwrap(),
+        );
+        let newer = TokenSet::new(
+            "newer".into(),
+            "refresh".into(),
+            "".into(),
+            "Bearer".into(),
+            1800,
+            "".into(),
+            Timestamp::from_second(1_700_000_100).unwrap(),
+        );
+        store.save(&old).unwrap();
+        let manager = AuthManager::new(OAuthConfig {
+            app_key: "k".repeat(32),
+            app_secret: "s".repeat(16),
+            token_store_kind: TokenStoreKind::File,
+            tokens_file,
+            auto_refresh: false,
+            ..Default::default()
+        })
+        .unwrap();
+        *manager.tokens.write() = Some(newer);
+        manager.start().await.unwrap();
+        assert_eq!(
+            manager
+                .tokens
+                .read()
+                .as_ref()
+                .unwrap()
+                .access_token()
+                .unwrap(),
+            "newer"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_if_needed_adopts_same_second_disk_token_when_access_differs() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens_file = dir.path().join("tokens.json");
+        let store = FileTokenStore::new(tokens_file.clone());
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        let mem = TokenSet::new(
+            "stale-mem".into(),
+            "refresh".into(),
+            "".into(),
+            "Bearer".into(),
+            0,
+            "".into(),
+            now,
+        );
+        let disk = TokenSet::new(
+            "fresh-disk".into(),
+            "refresh".into(),
+            "".into(),
+            "Bearer".into(),
+            1800,
+            "".into(),
+            now,
+        );
+        store.save(&disk).unwrap();
+        let manager = AuthManager::new(OAuthConfig {
+            app_key: "k".repeat(32),
+            app_secret: "s".repeat(16),
+            token_store_kind: TokenStoreKind::File,
+            tokens_file,
+            token_url: "https://api.schwabapi.com/v1/oauth/token".into(),
+            auto_refresh: false,
+            ..Default::default()
+        })
+        .unwrap();
+        *manager.tokens.write() = Some(mem);
+        manager.refresh_if_needed(None).await.unwrap();
+        assert_eq!(
+            manager
+                .tokens
+                .read()
+                .as_ref()
+                .unwrap()
+                .access_token()
+                .unwrap(),
+            "fresh-disk"
+        );
+    }
+
+    #[cfg(feature = "callback-server")]
+    #[tokio::test]
+    async fn refresh_grant_retries_429_honoring_retry_after() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let app = axum::Router::new().route(
+            "/oauth/token",
+            axum::routing::post(move || {
+                let hits_srv = hits_srv.clone();
+                async move {
+                    if hits_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (
+                            axum::http::StatusCode::TOO_MANY_REQUESTS,
+                            [("Retry-After", "0")],
+                            "",
+                        )
+                            .into_response()
+                    } else {
+                        axum::Json(serde_json::json!({
+                            "access_token": "retried",
+                            "refresh_token": "refresh",
+                            "token_type": "Bearer",
+                            "expires_in": 1800
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        use axum::response::IntoResponse;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let config = OAuthConfig {
+            app_key: "k".repeat(32),
+            app_secret: "s".repeat(16),
+            token_url: format!("http://{addr}/oauth/token"),
+            ..Default::default()
+        };
+        let client = reqwest::Client::new();
+        let resp = post_oauth_token_with_retry(
+            &client,
+            &config,
+            &[("grant_type", "refresh_token"), ("refresh_token", "r")],
+            OAuthGrant::Refresh,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resp.into_token_set(Timestamp::now())
+                .access_token()
+                .unwrap(),
+            "retried"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[test]
+    fn get_http_client_returns_isolated_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = AuthManager::new(OAuthConfig {
+            app_key: "k".repeat(32),
+            app_secret: "s".repeat(16),
+            token_store_kind: TokenStoreKind::File,
+            tokens_file: dir.path().join("tokens.json"),
+            ..Default::default()
+        })
+        .unwrap();
+        let first = manager.get_http_client();
+        let second = manager.get_http_client();
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    #[cfg(all(unix, feature = "callback-server"))]
+    #[test]
+    fn callback_tls_identity_rejects_world_readable_key_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let issued = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let (cert_file, key_file) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        std::fs::write(&cert_file, issued.cert.pem()).unwrap();
+        std::fs::write(&key_file, issued.signing_key.serialize_pem()).unwrap();
+        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let config = OAuthConfig {
+            app_key: "k".repeat(32),
+            app_secret: "s".repeat(16),
+            callback_cert_file: Some(cert_file),
+            callback_key_file: Some(key_file),
+            ..Default::default()
+        };
+        assert!(callback_tls_identity(&config).is_err());
+    }
+
+    #[cfg(feature = "callback-server")]
+    #[tokio::test]
+    async fn external_callback_binds_before_on_url_and_aborts_with_idle_keepalive() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let manager = AuthManager::new(OAuthConfig {
+            app_key: "k".repeat(32),
+            app_secret: "s".repeat(16),
+            callback_url: format!("https://127.0.0.1:{port}/cb"),
+            token_url: "http://127.0.0.1:9/oauth/token".into(),
+            tokens_file: dir.path().join("nested").join("tokens.json"),
+            token_store_kind: TokenStoreKind::File,
+            capture_callback: true,
+            allow_external_callback: true,
+            auto_refresh: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let flow = tokio::spawn({
+            let manager = manager.clone();
+            async move {
+                manager
+                    .authorize_with(|url| {
+                        // Listener MUST already be bound when on_url runs.
+                        std::net::TcpStream::connect(("127.0.0.1", port))
+                            .expect("callback listener must be bound before on_url");
+                        let _ = tx.send(url.to_string());
+                    })
+                    .await
+            }
+        });
+        let auth_url = url::Url::parse(&rx.await.unwrap()).unwrap();
+        let state = auth_url
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        // Open an idle slowloris-like socket before sending the real callback.
+        let mut idle = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        idle.write_all(b"GET /cb HTTP/1.1\r\n").await.unwrap();
+        // Send real callback over a second socket.
+        let mut real = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req = format!(
+            "GET /cb?code=ABCDEFGHIJKL&state={state} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        real.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        real.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"));
+        // Even with idle socket open, authorize_with finishes promptly (2s drain + abort).
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), flow)
+            .await
+            .expect("external callback server must abort after drain")
+            .unwrap();
+        // Exchange fails against port 9, which proves callback capture completed.
+        assert!(outcome.is_err());
+        drop(idle);
+        // Port is released promptly after abort.
+        tokio::net::TcpListener::bind(("0.0.0.0", port))
+            .await
+            .expect("callback port must be freed after abort");
     }
 }

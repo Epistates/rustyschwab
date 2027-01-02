@@ -303,7 +303,8 @@ async fn the_callback_server_serves_a_configured_trusted_certificate() {
     let dir = tempfile::tempdir().unwrap();
     let (cert_file, key_file) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
     std::fs::write(&cert_file, leaf.pem()).unwrap();
-    std::fs::write(&key_file, leaf_key.serialize_pem()).unwrap();
+    rustyschwab::security::secure_file_write(&key_file, leaf_key.serialize_pem().as_bytes())
+        .unwrap();
 
     let code = "C0.b2F1dGgyLmJkYy5zY2h3YWIuY29t.trusted-cert-test";
     let mock_server = MockServer::start().await;

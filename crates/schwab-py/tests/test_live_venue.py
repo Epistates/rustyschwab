@@ -264,3 +264,155 @@ def test_context_order_deep_copies_nested_payload() -> None:
     tag = tc.order(payload)
     payload["orderLegCollection"][0]["quantity"] = 999
     assert tc.orders[tag].order["orderLegCollection"][0]["quantity"] == 1
+
+
+async def test_runner_place_marks_reconciliation_required_as_rejected_and_unknown_as_unknown() -> None:
+    from rustyschwab.errors import ReconciliationRequired, SubmissionUnknown
+
+    class FailingVenue:
+        def __init__(self, err: Exception) -> None:
+            self.err = err
+
+        async def submit(self, _order: Any) -> str | None:
+            raise self.err
+
+        async def cancel(self, _order_id: str) -> None:
+            return None
+
+        async def sync(self, _tc: Context, _runner: Runner) -> None:
+            return None
+
+    tc = Context("live", ("AAPL",), Decimal(1000))
+    runner_rec = Runner(Strategy(), tc, FailingVenue(ReconciliationRequired("resolve first")))  # type: ignore[arg-type]
+    tag_rec = tc.order(
+        {
+            "orderType": "MARKET",
+            "orderLegCollection": [
+                {"instruction": "BUY", "quantity": 1, "instrument": {"symbol": "AAPL"}}
+            ],
+        }
+    )
+    await runner_rec.flush()
+    assert tc.orders[tag_rec].status == "REJECTED"
+
+    runner_unk = Runner(Strategy(), tc, FailingVenue(SubmissionUnknown("lost ack")))  # type: ignore[arg-type]
+    tag_unk = tc.order(
+        {
+            "orderType": "MARKET",
+            "orderLegCollection": [
+                {"instruction": "BUY", "quantity": 1, "instrument": {"symbol": "AAPL"}}
+            ],
+        }
+    )
+    await runner_unk.flush()
+    assert tc.orders[tag_unk].status == "UNKNOWN"
+
+
+async def test_live_venue_find_keeps_terminal_order_working_until_fills_fetched() -> None:
+    client = FakeClient(order("FILLED", 100, [leg(9, 100, "15.50")]))
+    tc, venue, runner = session(client)
+    venue._initialized = True
+    tag = tc.order(
+        {
+            "tag": "mine",
+            "orderType": "MARKET",
+            "orderLegCollection": [
+                {"instruction": "BUY", "quantity": 100, "instrument": {"symbol": "AAPL"}}
+            ],
+        }
+    )
+    tracked = tc.orders[tag]
+    tracked.status = "UNKNOWN"
+    tracked.placed_at = 1_797_256_800_000
+    await venue.sync(tc, runner)
+    assert tracked.order_id == "111"
+    assert tracked.status == "FILLED"
+    assert tracked.filled_quantity == Decimal(100)
+    assert len(runner.fills) == 1
+
+
+def test_apply_account_live_equity_uses_liquidation_value_and_balance_sum() -> None:
+    tc = Context("live", ("AAPL",), Decimal(0))
+    apply_account(
+        tc,
+        {
+            "securitiesAccount": {
+                "type": "MARGIN",
+                "currentBalances": {
+                    "cashBalance": 1000,
+                    "marginBalance": -200,
+                    "shortBalance": 500,
+                    "availableFunds": 800,
+                },
+                "positions": [
+                    {"instrument": {"symbol": "AAPL"}, "longQuantity": 10, "marketValue": 1000}
+                ],
+            }
+        },
+    )
+    assert tc._ledger_cash == Decimal(1300)
+    assert tc.equity() == Decimal(2300)
+
+    apply_account(
+        tc,
+        {
+            "securitiesAccount": {
+                "type": "MARGIN",
+                "currentBalances": {
+                    "liquidationValue": 5000,
+                    "cashBalance": 1000,
+                    "availableFunds": 800,
+                },
+                "positions": [
+                    {"instrument": {"symbol": "AAPL"}, "longQuantity": 10, "marketValue": 1000}
+                ],
+            }
+        },
+    )
+    assert tc.equity() == Decimal(5000)
+    tc._ingest([{"type": "quote", "symbol": "AAPL", "last": 105}])
+    assert tc.equity() == Decimal(5050)
+
+
+def test_dec_rejects_non_finite_and_execution_legs_handle_null_activity_id() -> None:
+    from rustyschwab.trader._engine import dec
+
+    for bad in ("NaN", "Infinity", "-Infinity", float("nan"), Decimal("NaN")):
+        with pytest.raises(ValueError, match="finite"):
+            dec(bad)
+
+    sample = {
+        "orderActivityCollection": [
+            {
+                "activityType": "EXECUTION",
+                "executionType": "FILL",
+                "activityId": None,
+                "executionLegs": [{"quantity": 2, "price": "10"}],
+            },
+            {
+                "activityType": "EXECUTION",
+                "executionType": "FILL",
+                "activityId": None,
+                "executionLegs": [{"quantity": 3, "price": "11"}],
+            },
+        ]
+    }
+    keys = [k for k, _ in LiveVenue._execution_legs("99", sample)]
+    assert keys == ["99:0:0", "99:1:0"]
+
+
+def test_context_cancel_withdraws_pending_order_immediately() -> None:
+    tc = Context("live", ("AAPL",), Decimal(1000))
+    tag = tc.order(
+        {
+            "orderType": "LIMIT",
+            "orderLegCollection": [
+                {"instruction": "BUY", "quantity": 5, "instrument": {"symbol": "AAPL"}}
+            ],
+        }
+    )
+    assert tc.orders[tag].status == "PENDING"
+    assert tc.cancel(tag) is True
+    assert tc.orders[tag].status == "CANCELED"
+    assert tc.cancel(tag) is False
+    assert tc._take_actions() == []

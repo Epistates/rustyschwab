@@ -55,7 +55,7 @@ type Handshake = std::result::Result<
 #[cfg(any(feature = "rustls", feature = "native-tls"))]
 async fn handshake(url: &Url) -> Result<Handshake> {
     let connector = if url.scheme() == "wss" {
-        tls_connector()?
+        tls_connector().await?
     } else {
         Some(Connector::Plain)
     };
@@ -95,19 +95,30 @@ fn limits() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
 /// features are on, as in reqwest), tungstenite builds the platform connector
 /// itself.
 #[cfg(all(feature = "rustls", not(feature = "native-tls")))]
-fn tls_connector() -> Result<Option<Connector>> {
-    use rustls_platform_verifier::BuilderVerifierExt;
-    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .and_then(|builder| builder.with_platform_verifier())
-        .map_err(|e| Error::Config(format!("WebSocket TLS configuration: {e}")))?
-        .with_no_client_auth();
-    Ok(Some(Connector::Rustls(std::sync::Arc::new(config))))
+async fn tls_connector() -> Result<Option<Connector>> {
+    static CONFIG: tokio::sync::OnceCell<std::sync::Arc<rustls::ClientConfig>> =
+        tokio::sync::OnceCell::const_new();
+    let config = CONFIG
+        .get_or_try_init(|| async {
+            tokio::task::spawn_blocking(|| {
+                use rustls_platform_verifier::BuilderVerifierExt;
+                let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+                let config = rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .and_then(|builder| builder.with_platform_verifier())
+                    .map_err(|e| Error::Config(format!("WebSocket TLS configuration: {e}")))?
+                    .with_no_client_auth();
+                Ok::<_, Error>(std::sync::Arc::new(config))
+            })
+            .await
+            .map_err(|e| Error::Config(format!("WebSocket TLS init task failed: {e}")))?
+        })
+        .await?;
+    Ok(Some(Connector::Rustls(config.clone())))
 }
 
 #[cfg(feature = "native-tls")]
-fn tls_connector() -> Result<Option<Connector>> {
+async fn tls_connector() -> Result<Option<Connector>> {
     Ok(None)
 }
 

@@ -735,7 +735,7 @@ async fn the_clients_user_can_approve_and_operators_are_notified() {
         question["params"]["message"]
             .as_str()
             .unwrap()
-            .contains("BUY 1 ABC LIMIT @ 9"),
+            .contains("BUY 1 ABC (EQUITY) LIMIT @ 9"),
         "{question}"
     );
 
@@ -1518,7 +1518,7 @@ async fn the_approval_question_is_a_form_a_client_may_render() {
     assert_eq!(question.method, "elicitation/create");
     let asked = question.params.unwrap();
     let message = asked["message"].as_str().unwrap();
-    assert!(message.contains("BUY 1 ABC LIMIT @ 9"), "{asked}");
+    assert!(message.contains("BUY 1 ABC (EQUITY) LIMIT @ 9"), "{asked}");
     let form = turbomcp::neutral::ElicitParams::new(message, asked["requestedSchema"].clone());
     for revision in server.supported_versions() {
         form.validate_for(revision)
