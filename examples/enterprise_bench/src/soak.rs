@@ -37,6 +37,8 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
+    let connections = Arc::new(AtomicU64::new(0));
+    let server_conns = Arc::clone(&connections);
     let subscriptions = Arc::new(AtomicU64::new(0));
     let server_subs = Arc::clone(&subscriptions);
     let server = tokio::spawn(async move {
@@ -65,6 +67,7 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             {
                 continue;
             }
+            server_conns.fetch_add(1, Ordering::Relaxed);
             // Wait for the client's subscription (ADD for LevelOneEquities, or SUBS)
             // on every connection before emitting any data frames.
             let mut subscribed = false;
@@ -162,7 +165,7 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     server.abort();
     println!(
         "{}",
-        json!({"mode":"stream-soak","seconds":start.elapsed().as_secs_f64(),"delivered":delivered,"lost_messages":loss,"generation":generation,"subscriptions":subscriptions.load(Ordering::Relaxed),"consumer_delay_ms":delay_ms,"queue_capacity":64,"max_delivery_gap_seconds":max_delivery_gap.as_secs_f64()})
+        json!({"mode":"stream-soak","seconds":start.elapsed().as_secs_f64(),"delivered":delivered,"lost_messages":loss,"generation":generation,"connections":connections.load(Ordering::Relaxed),"subscriptions":subscriptions.load(Ordering::Relaxed),"consumer_delay_ms":delay_ms,"queue_capacity":64,"max_delivery_gap_seconds":max_delivery_gap.as_secs_f64()})
     );
     Ok(())
 }

@@ -32,8 +32,16 @@ def qualify(result, samples, args):
         "completed_duration": result["seconds"] >= args.seconds,
         "delivered_data": result["delivered"] > 0,
         "delivery_gap_bounded": result.get("max_delivery_gap_seconds",float("inf")) <= args.max_delivery_gap_seconds,
-        "reconnected": result["generation"] >= 2,
-        "resubscribed": result["subscriptions"] >= result["generation"] if "subscriptions" in result else True,
+        "reconnected": (
+            result["connections"] >= 2
+            if "connections" in result
+            else result["generation"] >= 2
+        ),
+        "resubscribed": (
+            result["subscriptions"] >= max(2, result["connections"] - 1)
+            if "connections" in result and "subscriptions" in result
+            else (result["subscriptions"] >= result["generation"] if "subscriptions" in result else True)
+        ),
         "loss_behavior": result["lost_messages"] > 0 if args.consumer_delay_ms >= 10 else result["lost_messages"] == 0 if args.consumer_delay_ms == 0 else True,
         "rss_samples_present": len(samples) >= 2,
         "rss_below_limit": bool(samples) and result["peak_sampled_rss_bytes"] <= args.max_rss_mib * 1024**2,

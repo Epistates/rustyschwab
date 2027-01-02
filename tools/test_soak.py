@@ -51,6 +51,26 @@ class QualificationTests(unittest.TestCase):
         result["subscriptions"] = 3
         self.assertTrue(self.check_result(result))
 
+    def test_resubscription_allows_overflow_generation_bumps(self):
+        result = self.result(10)
+        result["generation"] = 147
+        result["connections"] = 15
+        result["subscriptions"] = 15
+        self.assertTrue(self.check_result(result, delay=10))
+        # A single shutdown abort between LOGIN ack and SUBS ack is tolerated.
+        result["connections"] = 16
+        self.assertTrue(self.check_result(result, delay=10))
+        result = self.result(10)
+        result["generation"] = 10
+        result["connections"] = 3
+        result["subscriptions"] = 1
+        self.assertFalse(self.check_result(result, delay=10))
+        result = self.result(10)
+        result["generation"] = 5
+        result["connections"] = 2
+        result["subscriptions"] = 1
+        self.assertFalse(self.check_result(result, delay=10))
+
     def test_median_warmup_baseline_is_robust_to_single_dip(self):
         # First sample dips briefly, next samples hold steady at 20 MiB;
         # median baseline of [1 MiB, 20 MiB, 20 MiB] is 20 MiB (growth = 0).
