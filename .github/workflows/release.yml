@@ -18,8 +18,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Tag matches the crate version
         if: startsWith(github.ref, 'refs/tags/')
@@ -63,14 +61,13 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: stable
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
       - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
-          tool: cargo-auditable,cargo-audit
+          tool: cargo-auditable@0.7.8,cargo-audit@0.23.0
       # Embeds the dependency list in each binary, so `cargo audit bin` can
       # check a deployed artifact against RustSec long after the release.
       - run: cargo auditable build -p rustyschwab-mcp -p rustyschwab-dash --bins --release --locked --target ${{ matrix.target }}
@@ -80,12 +77,13 @@ jobs:
           EXE: ${{ matrix.exe }}
         run: |
           mkdir -p dist
-          for bin in $BINARIES; do cp "target/$TARGET/release/$bin$EXE" dist/; done
-          python3 tools/sbom.py dist/sbom.cdx.json --package rustyschwab-mcp --package rustyschwab-dash
+          for bin in $BINARIES; do cp "target/$TARGET/release/$bin$EXE" "dist/$TARGET-$bin$EXE"; done
+          python3 tools/sbom.py "dist/$TARGET-sbom.cdx.json" --target "$TARGET" --package rustyschwab-mcp --package rustyschwab-dash
           # The embedded audit data must be present and clean.
-          for bin in $BINARIES; do cargo audit --deny warnings bin "dist/$bin$EXE"; done
+          for bin in $BINARIES; do cargo audit --deny warnings bin "dist/$TARGET-$bin$EXE"; done
           cd dist
-          if command -v sha256sum >/dev/null; then sha256sum -- * > SHA256SUMS; else shasum -a 256 -- * > SHA256SUMS; fi
+          if command -v sha256sum >/dev/null; then sha256sum -- * > "../$TARGET-SHA256SUMS"; else shasum -a 256 -- * > "../$TARGET-SHA256SUMS"; fi
+          mv "../$TARGET-SHA256SUMS" "$TARGET-SHA256SUMS"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*
@@ -113,16 +111,8 @@ jobs:
         run: |
           mkdir -p assets
           for dir in dist/*-release-evidence; do
-            target=${dir#dist/}
-            target=${target%-release-evidence}
             for file in "$dir"/*; do
-              name=$(basename "$file")
-            if [ "$name" = SHA256SUMS ]; then
-              # Rewrite internal filenames so `sha256sum -c` verifies the prefixed release assets.
-              sed -E "s|^([0-9a-fA-F]+[[:space:]][ *])|\1$target-|" "$file" > "assets/$target-$name"
-            else
-              cp "$file" "assets/$target-$name"
-            fi
+              cp "$file" "assets/$(basename "$file")"
             done
           done
           gh release create "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes

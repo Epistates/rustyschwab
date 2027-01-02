@@ -42,18 +42,16 @@ jobs:
             echo "::error::refs/tags/$TAG resolves to $tag_sha, not HEAD ($head_sha)"
             exit 1
           fi
-      - name: The tagged commit passed CI and the release build
+      - name: The tagged commit passed CI, release build and security checks
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha=$(git rev-parse HEAD)
-          for workflow in ci.yml release.yml; do
+          for workflow in ci.yml release.yml security.yml; do
             passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" --commit "$sha" --status success --json databaseId --jq length)
             [ "$passed" -gt 0 ] || { echo "::error::$workflow has not passed on $sha"; exit 1; }
           done
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
       - name: Tag matches the crate version
         env:
           TAG: ${{ inputs.tag }}

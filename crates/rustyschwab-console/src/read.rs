@@ -51,21 +51,24 @@ pub(crate) fn account(hash: &str, account: &Value) -> AccountView {
         .unwrap_or_default();
     let balance = |field: &str| number(securities, &format!("/currentBalances/{field}"));
     let number = text(securities, "/accountNumber").unwrap_or_default();
-    let last4: String = number
-        .chars()
-        .rev()
-        .take(4)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let masked_number = if number.is_empty() {
+        rustyschwab::utils::mask_account(hash)
+    } else if number.chars().count() <= 4 {
+        "****".to_owned()
+    } else {
+        let last4: String = number
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("…{last4}")
+    };
     AccountView {
         hash: hash.to_owned(),
-        number: if last4.is_empty() {
-            hash.chars().take(8).collect()
-        } else {
-            format!("…{last4}")
-        },
+        number: masked_number,
         liquidation_value: balance("liquidationValue"),
         cash: balance("cashBalance"),
         buying_power: balance("buyingPower").or_else(|| balance("cashAvailableForTrading")),
@@ -112,7 +115,7 @@ pub(crate) fn working(status: &str) -> bool {
 }
 
 /// Maximum nesting depth when flattening `childOrderStrategies`.
-const MAX_ORDER_DEPTH: usize = 16;
+pub(crate) const MAX_ORDER_DEPTH: usize = 16;
 
 /// `order` and the children of its strategy, flattened, in that order.
 pub(crate) fn orders(account: &str, order: &Value, into: &mut Vec<OrderView>) {
@@ -268,5 +271,21 @@ mod tests {
         assert_eq!(views.len(), MAX_ORDER_DEPTH + 1);
         assert_eq!(views.first().unwrap().order_id, "0");
         assert_eq!(views.last().unwrap().order_id, MAX_ORDER_DEPTH.to_string());
+    }
+
+    #[test]
+    fn accounts_mask_short_numbers_and_empty_numbers() {
+        for short in ["1", "12", "123", "1234"] {
+            let view = account(
+                "SECRET_ACCOUNT_HASH_9999",
+                &json!({"securitiesAccount": {"accountNumber": short}}),
+            );
+            assert_eq!(view.number, "****", "short={short}");
+        }
+        let empty = account(
+            "SECRET_ACCOUNT_HASH_9999",
+            &json!({"securitiesAccount": {}}),
+        );
+        assert_eq!(empty.number, "…9999");
     }
 }

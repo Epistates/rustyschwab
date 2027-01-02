@@ -1,27 +1,47 @@
 groups:
   - name: schwab-execution
     rules:
+      - alert: SchwabTargetDown
+        expr: up == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: Metrics scrape target is unreachable
+          runbook: docs/OPERATIONS.md
       - alert: SchwabUnknownSubmission
-        expr: (schwab_pending_submissions > 0) or (increase(schwab_submission_unknown_total[5m]) > 0)
+        expr: (schwab_pending_submissions > 0) or (increase(schwab_submission_unknown_total[5m]) > 0) or (schwab_submission_unknown_total > 0 unless schwab_submission_unknown_total offset 5m)
         for: 30s
         labels: {severity: critical}
         annotations:
           summary: Pending execution requires broker reconciliation
           runbook: docs/OPERATIONS.md
       - alert: SchwabUntaggedBrokerMatch
-        expr: increase(schwab_reconciliation_untagged_matches_total[10m]) > 0
+        expr: (increase(schwab_reconciliation_untagged_matches_total[10m]) > 0) or (schwab_reconciliation_untagged_matches_total > 0 unless schwab_reconciliation_untagged_matches_total offset 10m)
         labels: {severity: warning}
         annotations:
           summary: A pending submission has a matching broker order without its tag; reconcile it with evidence
           runbook: docs/OPERATIONS.md
       - alert: SchwabRecoveryFailing
-        expr: increase(schwab_recovery_failures_total[5m]) > 3
+        expr: (increase(schwab_recovery_failures_total[5m]) > 3) or (schwab_recovery_failures_total > 3 unless schwab_recovery_failures_total offset 5m)
         labels: {severity: warning}
         annotations:
           summary: Reconciliation passes keep failing; the recovery log names the account and cause
           runbook: docs/OPERATIONS.md
+      - alert: SchwabReconciliationUnresolved
+        expr: (increase(schwab_reconciliation_total{outcome="unresolved"}[5m]) > 0) or (schwab_reconciliation_total{outcome="unresolved"} > 0 unless schwab_reconciliation_total{outcome="unresolved"} offset 5m)
+        labels: {severity: critical}
+        annotations:
+          summary: Account reconciliation completed with an unresolved outcome
+          runbook: docs/OPERATIONS.md
+      - alert: SchwabHttpServerErrors
+        expr: (increase(schwab_http_requests_total{status="5xx"}[5m]) > 3) or (schwab_http_requests_total{status="5xx"} > 3 unless schwab_http_requests_total{status="5xx"} offset 5m)
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: Elevated upstream HTTP 5xx error responses
+          runbook: docs/OPERATIONS.md
       - alert: SchwabStreamLoss
-        expr: increase(schwab_stream_dropped_messages_total[5m]) > 0
+        expr: (increase(schwab_stream_dropped_messages_total[5m]) > 0) or (schwab_stream_dropped_messages_total > 0 unless schwab_stream_dropped_messages_total offset 5m)
         labels: {severity: warning}
         annotations:
           summary: Stream loss detected; verify reconciliation readiness
@@ -35,7 +55,7 @@ groups:
           summary: Account baseline is too old for trading
           runbook: docs/OPERATIONS.md
       - alert: SchwabAuthRefreshFailure
-        expr: increase(schwab_token_refresh_total{outcome="failure"}[5m]) > 0
+        expr: (increase(schwab_token_refresh_total{outcome="failure"}[5m]) > 0) or (schwab_token_refresh_total{outcome="failure"} > 0 unless schwab_token_refresh_total{outcome="failure"} offset 5m)
         labels: {severity: critical}
         annotations:
           summary: Authentication refresh failed
@@ -48,10 +68,16 @@ groups:
           summary: Trading readiness has remained false
           runbook: docs/OPERATIONS.md
       - alert: SchwabDeadManSwitchFailed
-        expr: increase(schwab_mcp_dead_man_firings_total{outcome="failed"}[5m]) > 0
+        expr: (increase(schwab_mcp_dead_man_firings_total{outcome="failed"}[5m]) > 0) or (schwab_mcp_dead_man_firings_total{outcome="failed"} > 0 unless schwab_mcp_dead_man_firings_total{outcome="failed"} offset 5m)
         labels: {severity: critical}
         annotations:
           summary: Dead-man switch firing failed to cancel working orders
+          runbook: docs/OPERATIONS.md
+      - alert: SchwabDeadManSwitchCanceled
+        expr: (increase(schwab_mcp_dead_man_firings_total{outcome="canceled"}[5m]) > 0) or (schwab_mcp_dead_man_firings_total{outcome="canceled"} > 0 unless schwab_mcp_dead_man_firings_total{outcome="canceled"} offset 5m)
+        labels: {severity: warning}
+        annotations:
+          summary: Dead-man switch fired and canceled working orders
           runbook: docs/OPERATIONS.md
       - alert: SchwabStreamRecoveryUnready
         expr: schwab_stream_recovery_ready == 0

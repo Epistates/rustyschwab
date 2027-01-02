@@ -3,9 +3,11 @@ use rustyschwab::{
     auth::{AuthManager, FileTokenStore, OAuthConfig, TokenSet, TokenStore, TokenStoreKind},
     config::{ChannelKind, StreamConfig},
     streaming::{StreamClient, StreamerIdentity},
-    types::streaming::StreamMessage,
+    types::streaming::{StreamMessage, StreamService},
 };
 use serde_json::json;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let seconds: u64 = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(30);
@@ -35,6 +37,8 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
+    let subscriptions = Arc::new(AtomicU64::new(0));
+    let server_subs = Arc::clone(&subscriptions);
     let server = tokio::spawn(async move {
         let mut total = 0u64;
         while let Ok((tcp, _)) = listener.accept().await {
@@ -59,6 +63,42 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 .await
                 .is_err()
             {
+                continue;
+            }
+            // Wait for the client's subscription (ADD for LevelOneEquities, or SUBS)
+            // on every connection before emitting any data frames.
+            let mut subscribed = false;
+            while let Some(Ok(msg)) = ws.next().await {
+                let Ok(text) = msg.into_text() else {
+                    continue;
+                };
+                let Ok(req) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                let r = &req["requests"][0];
+                let command = r["command"].as_str().unwrap_or("");
+                let service = r["service"].as_str().unwrap_or("");
+                let keys = r["parameters"]["keys"].as_str().unwrap_or("");
+                if matches!(command, "SUBS" | "ADD")
+                    && service == "LEVELONE_EQUITIES"
+                    && keys.split(',').any(|k| k == "AAPL")
+                {
+                    let sub_ack = json!({"response":[{"service":service,"command":command,"requestid":r["requestid"],"SchwabClientCorrelId":"correl","timestamp":2,"content":{"code":0,"msg":"synthetic"}}]});
+                    if ws
+                        .send(tokio_tungstenite::tungstenite::Message::Text(
+                            sub_ack.to_string().into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    server_subs.fetch_add(1, Ordering::Relaxed);
+                    subscribed = true;
+                    break;
+                }
+            }
+            if !subscribed {
                 continue;
             }
             for _ in 0..2000 {
@@ -88,6 +128,9 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let client = StreamClient::new(config, auth, StreamerIdentity::new("customer", "correl"))?;
     client.connect().await?;
     let mut rx = client.get_receiver().ok_or("receiver missing")?;
+    client
+        .subscribe(StreamService::LeveloneEquities, vec!["AAPL".into()])
+        .await?;
     let start = std::time::Instant::now();
     let duration = Duration::from_secs(seconds);
     let mut delivered = 0u64;
@@ -119,7 +162,7 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     server.abort();
     println!(
         "{}",
-        json!({"mode":"stream-soak","seconds":start.elapsed().as_secs_f64(),"delivered":delivered,"lost_messages":loss,"generation":generation,"consumer_delay_ms":delay_ms,"queue_capacity":64,"max_delivery_gap_seconds":max_delivery_gap.as_secs_f64()})
+        json!({"mode":"stream-soak","seconds":start.elapsed().as_secs_f64(),"delivered":delivered,"lost_messages":loss,"generation":generation,"subscriptions":subscriptions.load(Ordering::Relaxed),"consumer_delay_ms":delay_ms,"queue_capacity":64,"max_delivery_gap_seconds":max_delivery_gap.as_secs_f64()})
     );
     Ok(())
 }

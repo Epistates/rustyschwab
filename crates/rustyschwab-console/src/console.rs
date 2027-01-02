@@ -20,7 +20,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::ConsoleConfig;
 use crate::snapshot::{
-    ActivityView, ApprovalView, BudgetView, DeadManView, PrincipalView, QuoteView, Snapshot,
+    ActivityView, ApprovalView, BudgetView, DeadManView, OrderView, PrincipalView, QuoteView,
+    Snapshot,
 };
 
 /// Tool calls a snapshot carries, across principals.
@@ -170,39 +171,66 @@ async fn fetch_quotes(
 async fn cancel_working_orders_all(
     backend: &Backend,
     live_login: &tokio::sync::Mutex<Result<bool, Instant>>,
-    accounts: Vec<String>,
+    mut accounts: BTreeSet<String>,
+    mut warnings: Vec<String>,
 ) -> anyhow::Result<String> {
     anyhow::ensure!(
         ensure_login_shared(backend, live_login).await,
         "Trading is halted, but the console could not log in to Schwab to cancel \
          orders; run `rustyschwab-admin kill`"
     );
-    let (mut cancelled, mut failed) = (0, 0);
+    if matches!(backend, Backend::Live(_)) {
+        match backend.account_numbers().await {
+            Ok(numbers) => accounts.extend(numbers.into_iter().map(|a| a.hash_value)),
+            Err(e) => {
+                let message = format!("account_numbers: {}", e.message);
+                tracing::warn!(error = %e.message, "kill could not list live accounts");
+                warnings.push(message);
+            }
+        }
+    }
+    let (mut cancelled, mut failed) = (0usize, 0usize);
     for account in &accounts {
+        let masked = rustyschwab::utils::mask_account(account);
         match backend.trading().cancel_working_orders(account).await {
             Ok(outcomes) => {
-                for (_, outcome) in outcomes {
-                    if outcome.is_ok() {
-                        cancelled += 1;
-                    } else {
-                        failed += 1;
+                for (order_id, outcome) in outcomes {
+                    match outcome {
+                        Ok(()) => cancelled += 1,
+                        Err(e) => {
+                            failed += 1;
+                            tracing::warn!(
+                                account = %masked,
+                                order_id = %order_id,
+                                error = %e,
+                                "kill could not cancel working order"
+                            );
+                        }
                     }
                 }
             }
             Err(e) => {
                 failed += 1;
-                tracing::warn!(account, error = %e, "kill could not list working orders");
+                tracing::warn!(
+                    account = %masked,
+                    error = %e,
+                    "kill could not list working orders"
+                );
             }
         }
     }
-    Ok(format!(
-        "Halted; {cancelled} orders cancelled{}",
-        if failed > 0 {
-            format!(", {failed} failed (see the log)")
-        } else {
+    if failed > 0 || !warnings.is_empty() {
+        let warning_suffix = if warnings.is_empty() {
             String::new()
-        }
-    ))
+        } else {
+            format!("; warnings: {}", warnings.join("; "))
+        };
+        anyhow::bail!(
+            "Trading is halted, but {cancelled} orders cancelled, {failed} failed{warning_suffix} \
+             (see the log)"
+        );
+    }
+    Ok(format!("Trading halted; {cancelled} orders cancelled"))
 }
 
 async fn cancel_single_order(
@@ -294,9 +322,11 @@ impl Console {
             }
             None => Vec::new(),
         };
+        if !policies.is_empty() {
+            rustyschwab_mcp::policy::validate_policies(&policies, false)?;
+        }
         let mut followed = Vec::new();
         for policy in policies {
-            policy.validate()?;
             anyhow::ensure!(
                 policy.name != config.operator,
                 "The operator ({}) must not share a principal's name",
@@ -468,18 +498,26 @@ impl Console {
                 let cursor = *slot.get();
                 match journal.activity_page(cursor, 500).await {
                     Ok(page) if page.is_empty() && cursor > 0 => {
-                        // Detect a truncated or recreated journal whose highest
-                        // sequence is now below our saved cursor.
-                        match journal.recent_activity(ACTIVITY_SHOWN as u32).await {
-                            Ok(recent) => {
-                                let head_seq = recent.last().map_or(0, |e| e.sequence);
+                        // On idle ticks check only the latest sequence first;
+                        // reload the full window only if the journal regressed.
+                        match journal.recent_activity(1).await {
+                            Ok(latest) => {
+                                let head_seq = latest.last().map_or(0, |e| e.sequence);
                                 if head_seq < cursor {
-                                    slot.insert(head_seq);
-                                    self.activity.retain(|a| a.principal != name);
-                                    fresh.retain(|a| a.principal != name);
-                                    fresh.extend(
-                                        recent.into_iter().map(|entry| activity(&name, entry)),
-                                    );
+                                    match journal.recent_activity(ACTIVITY_SHOWN as u32).await {
+                                        Ok(recent) => {
+                                            let tail = recent.last().map_or(0, |e| e.sequence);
+                                            slot.insert(tail);
+                                            self.activity.retain(|a| a.principal != name);
+                                            fresh.retain(|a| a.principal != name);
+                                            fresh.extend(
+                                                recent
+                                                    .into_iter()
+                                                    .map(|entry| activity(&name, entry)),
+                                            );
+                                        }
+                                        Err(e) => warn("activity", &e),
+                                    }
                                 }
                             }
                             Err(e) => warn("activity", &e),
@@ -646,13 +684,14 @@ impl Console {
                 (account, observed, orders)
             }
         };
+        let masked = rustyschwab::utils::mask_account(hash);
         match account {
             Ok(account) => {
                 let mut view = crate::read::account(hash, &account);
                 view.observed_at = observed_at;
                 snapshot.accounts.push(view);
             }
-            Err(e) => snapshot.warnings.push(format!("account {hash}: {e}")),
+            Err(e) => snapshot.warnings.push(format!("account {masked}: {e}")),
         }
         match orders {
             Ok(orders) => {
@@ -665,26 +704,17 @@ impl Console {
                         .get(&(hash.to_owned(), view.order_id.clone()))
                         .cloned();
                 }
-                // Tags are on the payload, so match them separately.
+                // Tags are on the payload (including childOrderStrategies), so
+                // walk the order tree separately.
                 for order in &orders {
-                    if let Some(tag) = order["tag"].as_str()
-                        && let Some(principal) =
-                            placed.get(&(hash.to_owned(), format!("tag:{tag}")))
-                        && let Some(id) = order["orderId"]
-                            .as_i64()
-                            .map(|i| i.to_string())
-                            .or_else(|| order["orderId"].as_str().map(str::to_owned))
-                        && let Some(view) = views.iter_mut().find(|v| v.order_id == id)
-                    {
-                        view.principal.get_or_insert_with(|| principal.clone());
-                    }
+                    attribute_tags(hash, order, placed, &mut views, 0);
                 }
                 views.sort_by(|a, b| b.working.cmp(&a.working).then(b.entered.cmp(&a.entered)));
                 let working = views.iter().filter(|v| v.working).count();
                 views.truncate(working + RECENT_ORDERS);
                 snapshot.orders.extend(views);
             }
-            Err(e) => snapshot.warnings.push(format!("orders {hash}: {e}")),
+            Err(e) => snapshot.warnings.push(format!("orders {masked}: {e}")),
         }
     }
 
@@ -853,8 +883,9 @@ impl Console {
                     .halt_submissions(&reason, &operator)
                     .await?;
                 let mut warnings = Vec::new();
-                let accounts = self.accounts(&mut warnings).await;
-                cancel_working_orders_all(&backend, &self.live_login, accounts).await
+                let accounts: BTreeSet<String> =
+                    self.accounts(&mut warnings).await.into_iter().collect();
+                cancel_working_orders_all(&backend, &self.live_login, accounts, warnings).await
             }
             Command::CancelOrder { account, order_id } => {
                 let backend = self.ensure_writable_backend().await?;
@@ -901,14 +932,18 @@ impl Console {
                                             {
                                                 Ok(_) => {
                                                     let mut warnings = Vec::new();
-                                                    let accounts =
-                                                        self.accounts(&mut warnings).await;
+                                                    let accounts: BTreeSet<String> = self
+                                                        .accounts(&mut warnings)
+                                                        .await
+                                                        .into_iter()
+                                                        .collect();
                                                     let live_login = Arc::clone(&self.live_login);
                                                     tokio::spawn(async move {
                                                         let outcome = cancel_working_orders_all(
                                                             &backend,
                                                             &live_login,
                                                             accounts,
+                                                            warnings,
                                                         )
                                                         .await
                                                         .map_err(|e| format!("{e:#}"));
@@ -1043,7 +1078,38 @@ fn activity(principal: &str, entry: rustyschwab::execution::Activity) -> Activit
     }
 }
 
-/// A call's arguments in a few words: their scalar values, keys first.
+/// Recursively match `tag:` entries on an order and its `childOrderStrategies`.
+fn attribute_tags(
+    hash: &str,
+    order: &Value,
+    placed: &HashMap<(String, String), String>,
+    views: &mut [OrderView],
+    depth: usize,
+) {
+    if depth > crate::read::MAX_ORDER_DEPTH {
+        return;
+    }
+    if let Some(tag) = order["tag"].as_str()
+        && let Some(principal) = placed.get(&(hash.to_owned(), format!("tag:{tag}")))
+        && let Some(id) = order["orderId"]
+            .as_i64()
+            .map(|i| i.to_string())
+            .or_else(|| order["orderId"].as_str().map(str::to_owned))
+        && let Some(view) = views.iter_mut().find(|v| v.order_id == id)
+    {
+        view.principal.get_or_insert_with(|| principal.clone());
+    }
+    if depth < crate::read::MAX_ORDER_DEPTH
+        && let Some(children) = order["childOrderStrategies"].as_array()
+    {
+        for child in children {
+            attribute_tags(hash, child, placed, views, depth + 1);
+        }
+    }
+}
+
+/// A call's arguments in a few words: their scalar values, keys first, with
+/// account hashes masked.
 fn brief(arguments: &Value) -> String {
     let Some(arguments) = arguments.as_object() else {
         return String::new();
@@ -1051,13 +1117,22 @@ fn brief(arguments: &Value) -> String {
     arguments
         .iter()
         .filter_map(|(key, value)| {
+            let mask_key = matches!(key.as_str(), "account_hash" | "accountHash");
             let value = match value {
+                Value::String(s) if mask_key => rustyschwab::utils::mask_account(s),
                 Value::String(s) => s.clone(),
                 Value::Number(n) => n.to_string(),
                 Value::Bool(b) => b.to_string(),
                 Value::Array(items) if items.iter().all(Value::is_string) => items
                     .iter()
                     .filter_map(Value::as_str)
+                    .map(|s| {
+                        if mask_key {
+                            rustyschwab::utils::mask_account(s)
+                        } else {
+                            s.to_owned()
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(","),
                 _ => return None,
@@ -1333,5 +1408,134 @@ mod tests {
         assert!(is_sha256_hex(&"0123456789abcdef".repeat(4)));
         assert!(!is_sha256_hex(&"0123456789ABCDEF".repeat(4)));
         assert!(!is_sha256_hex("short"));
+    }
+
+    #[test]
+    fn brief_masks_account_hash_keys() {
+        let out = brief(&serde_json::json!({
+            "account_hash": "ABCDEF1234567890",
+            "accountHash": "ZYXWVU0987654321",
+            "symbol": "AAPL",
+        }));
+        assert!(out.contains("account_hash=…7890"), "{out}");
+        assert!(out.contains("accountHash=…4321"), "{out}");
+        assert!(out.contains("symbol=AAPL"), "{out}");
+        assert!(!out.contains("ABCDEF") && !out.contains("ZYXWVU"), "{out}");
+    }
+
+    #[test]
+    fn cancel_order_renders_cleanly_in_agent_tape() {
+        let entry = rustyschwab::execution::Activity {
+            sequence: 7,
+            at: 1_700_000_000_000,
+            subject: "desk".into(),
+            kind: "tool".into(),
+            payload: serde_json::json!({
+                "tool": "cancel_order",
+                "outcome": "ok",
+                "durationMs": 12,
+                "arguments": {
+                    "account_hash": "SECRET_HASH_9876",
+                    "order_id": "424242",
+                }
+            }),
+        };
+        let view = activity("desk", entry);
+        assert_eq!(view.tool, "cancel_order");
+        assert!(
+            view.summary.contains("CANCEL order 424242"),
+            "{}",
+            view.summary
+        );
+        assert!(view.summary.contains("…9876"), "{}", view.summary);
+        assert!(!view.summary.contains("SECRET_HASH"), "{}", view.summary);
+    }
+
+    #[test]
+    fn attribute_tags_recurses_into_child_order_strategies() {
+        let order = serde_json::json!({
+            "orderId": 1,
+            "status": "FILLED",
+            "orderType": "LIMIT",
+            "childOrderStrategies": [{
+                "orderId": 2,
+                "status": "WORKING",
+                "orderType": "STOP",
+                "tag": "rs-child-tag",
+                "childOrderStrategies": [{
+                    "orderId": 3,
+                    "status": "WORKING",
+                    "orderType": "LIMIT",
+                    "tag": "rs-grandchild-tag"
+                }]
+            }]
+        });
+        let mut views = Vec::new();
+        crate::read::orders("ACCT", &order, &mut views);
+        let mut placed = HashMap::new();
+        placed.insert(
+            ("ACCT".to_owned(), "tag:rs-child-tag".to_owned()),
+            "alpha".to_owned(),
+        );
+        placed.insert(
+            ("ACCT".to_owned(), "tag:rs-grandchild-tag".to_owned()),
+            "beta".to_owned(),
+        );
+        attribute_tags("ACCT", &order, &placed, &mut views, 0);
+        assert_eq!(views[0].principal, None);
+        assert_eq!(views[1].principal.as_deref(), Some("alpha"));
+        assert_eq!(views[2].principal.as_deref(), Some("beta"));
+    }
+
+    #[tokio::test]
+    async fn console_open_rejects_duplicate_principal_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, policy) = test_console(dir.path()).await;
+        let dup_file = dir.path().join("dup.json");
+        let mut second = policy.clone();
+        second.token_sha256 = "1".repeat(64);
+        std::fs::write(
+            &dup_file,
+            serde_json::to_vec(&vec![&policy, &second]).unwrap(),
+        )
+        .unwrap();
+        let err = Console::open(ConsoleConfig {
+            paper: Some(crate::config::PaperFiles {
+                config: dir.path().join("paper.json"),
+                state: dir.path().join("state/paper.sqlite3"),
+            }),
+            policy_file: Some(dup_file),
+            operator: "ops".into(),
+            watchlist: Vec::new(),
+            refresh: std::time::Duration::from_secs(60),
+            quote_refresh: std::time::Duration::from_secs(60),
+            live_quotes: false,
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("unique"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn kill_returns_err_when_warnings_present_and_states_halted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut console, _) = test_console(dir.path()).await;
+        let backend = console.ensure_writable_backend().await.unwrap();
+        backend
+            .trading()
+            .halt_submissions("test", "ops")
+            .await
+            .unwrap();
+        let err = cancel_working_orders_all(
+            &backend,
+            &console.live_login,
+            BTreeSet::new(),
+            vec!["account lookup failed".into()],
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Trading is halted"), "{msg}");
+        assert!(msg.contains("account lookup failed"), "{msg}");
     }
 }

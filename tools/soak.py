@@ -6,6 +6,7 @@ import json
 import math
 import pathlib
 import platform
+import statistics
 import subprocess
 import tempfile
 import time
@@ -13,7 +14,15 @@ import time
 
 def qualify(result, samples, args):
     warmed = [s["rss_bytes"] for s in samples if s["seconds"] >= args.warmup_seconds]
-    growth = max(warmed) - warmed[0] if warmed else None
+    if warmed:
+        window = max(1, min(5, len(warmed) // 2))
+        baseline = statistics.median(warmed[:window])
+        growth = max(warmed) - baseline
+        final_growth = warmed[-1] - baseline
+    else:
+        baseline = None
+        growth = None
+        final_growth = None
     sample_times = [0.0] + [s["seconds"] for s in samples] + [result.get("wall_seconds", result["seconds"])]
     sampling_gap = max((b - a for a, b in zip(sample_times, sample_times[1:])), default=float("inf"))
     samples_valid = all(math.isfinite(s["seconds"]) and math.isfinite(s["rss_bytes"]) and s["seconds"] >= 0 and s["rss_bytes"] > 0 for s in samples) and all(b >= a for a, b in zip(sample_times, sample_times[1:]))
@@ -24,13 +33,14 @@ def qualify(result, samples, args):
         "delivered_data": result["delivered"] > 0,
         "delivery_gap_bounded": result.get("max_delivery_gap_seconds",float("inf")) <= args.max_delivery_gap_seconds,
         "reconnected": result["generation"] >= 2,
+        "resubscribed": result["subscriptions"] >= result["generation"] if "subscriptions" in result else True,
         "loss_behavior": result["lost_messages"] > 0 if args.consumer_delay_ms >= 10 else result["lost_messages"] == 0 if args.consumer_delay_ms == 0 else True,
         "rss_samples_present": len(samples) >= 2,
         "rss_below_limit": bool(samples) and result["peak_sampled_rss_bytes"] <= args.max_rss_mib * 1024**2,
         "warm_samples_present": len(warmed) >= 2,
-        "rss_growth_below_limit": growth is not None and growth <= args.max_rss_growth_mib * 1024**2,
+        "rss_growth_below_limit": growth is not None and growth <= args.max_rss_growth_mib * 1024**2 and final_growth is not None and final_growth <= args.max_rss_growth_mib * 1024**2,
     }
-    result.update(checks=checks, passed=all(checks.values()), warmed_peak_growth_bytes=growth, max_rss_sample_gap_seconds=sampling_gap,
+    result.update(checks=checks, passed=all(checks.values()), warmed_baseline_rss_bytes=baseline, warmed_peak_growth_bytes=growth, warmed_final_growth_bytes=final_growth, max_rss_sample_gap_seconds=sampling_gap,
                   thresholds={"max_rss_mib":args.max_rss_mib,"max_rss_growth_mib":args.max_rss_growth_mib,"warmup_seconds":args.warmup_seconds,"max_delivery_gap_seconds":args.max_delivery_gap_seconds,"max_sample_gap_seconds":args.max_sample_gap_seconds})
 
 
@@ -40,7 +50,7 @@ def main():
     parser.add_argument("--consumer-delay-ms", type=int, default=0)
     parser.add_argument("--output", type=pathlib.Path, required=True)
     parser.add_argument("--max-rss-mib", type=float, default=128)
-    parser.add_argument("--max-rss-growth-mib", type=float, default=32)
+    parser.add_argument("--max-rss-growth-mib", type=float, default=16)
     parser.add_argument("--max-delivery-gap-seconds", type=float, default=10)
     parser.add_argument("--max-sample-gap-seconds", type=float, default=5)
     parser.add_argument("--warmup-seconds", type=int, default=30)

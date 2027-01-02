@@ -201,8 +201,8 @@ pub struct App {
     agent_key: Option<String>,
     pub modal: Option<Modal>,
     pub status: Option<Status>,
-    /// A command is running; further ones wait.
-    pub busy: bool,
+    /// Number of commands currently running; urgent commands bypass this.
+    pub in_flight: usize,
     pub quit: bool,
 }
 
@@ -221,11 +221,21 @@ impl App {
             agent_key: None,
             modal: None,
             status: None,
-            busy: false,
+            in_flight: 0,
             quit: false,
         };
         app.capture_keys();
         app
+    }
+
+    /// Whether one or more commands are currently running.
+    pub fn is_busy(&self) -> bool {
+        self.in_flight > 0
+    }
+
+    /// Record that a command has been dispatched.
+    pub fn begin_command(&mut self) {
+        self.in_flight = self.in_flight.saturating_add(1);
     }
 
     fn capture_keys(&mut self) {
@@ -305,7 +315,7 @@ impl App {
     }
 
     pub fn finished(&mut self, outcome: Result<String, String>) {
-        self.busy = false;
+        self.in_flight = self.in_flight.saturating_sub(1);
         self.status = Some(match outcome {
             Ok(text) => Status {
                 at: Timestamp::now(),
@@ -320,7 +330,8 @@ impl App {
         });
     }
 
-    fn fail(&mut self, text: impl Into<String>) {
+    /// Record an error status without changing `in_flight`.
+    pub fn fail(&mut self, text: impl Into<String>) {
         self.status = Some(Status {
             at: Timestamp::now(),
             ok: false,
@@ -964,5 +975,34 @@ mod tests {
         assert_eq!(app.agent_in_focus().as_deref(), Some("alpha"));
         press(&mut app, KeyCode::Down);
         assert_eq!(app.agent_in_focus(), None);
+    }
+
+    #[test]
+    fn fail_keeps_busy_and_in_flight_tracks_concurrent_commands() {
+        let mut app = App::new(waiting());
+        assert!(!app.is_busy());
+        app.begin_command();
+        assert!(app.is_busy());
+        assert_eq!(app.in_flight, 1);
+
+        // Rejecting a non-urgent command while busy must not clear busy.
+        app.fail("Still running the last command");
+        assert!(app.is_busy());
+        assert_eq!(app.in_flight, 1);
+        assert!(app.status.as_ref().is_some_and(|s| !s.ok));
+
+        // An urgent command dispatched concurrently increments in_flight.
+        app.begin_command();
+        assert_eq!(app.in_flight, 2);
+        app.finished(Ok("Trading halted".into()));
+        assert!(app.is_busy());
+        assert_eq!(app.in_flight, 1);
+        app.finished(Ok("Done".into()));
+        assert!(!app.is_busy());
+        assert_eq!(app.in_flight, 0);
+
+        // Extra finished() saturates cleanly at 0.
+        app.finished(Err("stray".into()));
+        assert_eq!(app.in_flight, 0);
     }
 }

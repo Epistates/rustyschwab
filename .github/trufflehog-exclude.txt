@@ -1,0 +1,1 @@
+^crates/rustyschwab-mcp/tests/fixtures/test-only-signing-key\.pem$

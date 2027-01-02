@@ -58,7 +58,6 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: stable
           components: rustfmt
       - run: cargo fmt --all -- --check
 
@@ -71,7 +70,6 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -84,8 +82,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo doc --workspace --no-deps --all-features --locked
 
@@ -96,7 +92,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        toolchain: [stable]
+        toolchain: [pinned]
         include:
           - os: ubuntu-latest
             toolchain: "1.95.0" # MSRV gate
@@ -104,12 +100,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      # Default rows follow rust-toolchain.toml; the MSRV row installs and
+      # activates its own version explicitly.
+      - if: matrix.toolchain == 'pinned'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - if: matrix.toolchain != 'pinned'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ matrix.toolchain }}
       # rust-toolchain.toml pins the release toolchain; the MSRV row must
       # really build with its own.
-      - if: matrix.toolchain != 'stable'
+      - if: matrix.toolchain != 'pinned'
         run: echo "RUSTUP_TOOLCHAIN=${{ matrix.toolchain }}" >> "$GITHUB_ENV"
         shell: bash
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -127,8 +128,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check -p rustyschwab --no-default-features --locked
       - run: cargo check -p rustyschwab --no-default-features --features native-tls --locked
@@ -139,7 +138,7 @@ jobs:
       - run: cargo check -p rustyschwab-mcp --bins --features otel --locked
       - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
-          tool: cargo-hack
+          tool: cargo-hack@0.6.48
       # Every feature on its own, not only the combinations above. No
       # `--no-dev-deps`: it rewrites the manifests, which `--locked` then
       # refuses, and with resolver 2 a library check never takes features
@@ -162,13 +161,11 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: stable
-      # For the toolchain rust-toolchain.toml pins, which cargo runs.
-      - run: rustup component add llvm-tools-preview
+          components: llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov@0.9.4
       # A floor, raised as coverage grows; the report is kept either way.
       - run: cargo llvm-cov --workspace --all-features --locked --lcov --output-path lcov.info --fail-under-lines 75
       - if: always()
@@ -186,7 +183,7 @@ jobs:
           persist-credentials: false
       - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
-          tool: cargo-machete
+          tool: cargo-machete@0.10.1
       - run: cargo machete
 
   fuzz:
@@ -201,7 +198,7 @@ jobs:
           toolchain: nightly
       - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
-          tool: cargo-fuzz
+          tool: cargo-fuzz@0.13.2
       # Short runs on every change; the scheduled workflow runs them long.
       # The target is named because the prebuilt cargo-fuzz is a musl binary
       # and builds for its own triple by default, which has no sanitizers.
@@ -212,7 +209,13 @@ jobs:
           # before and after running targets.
           cargo +nightly metadata --locked --format-version 1 >/dev/null
           for target in $(cargo +nightly fuzz list); do
-            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$target" -- -max_total_time=30
+            corpus="$RUNNER_TEMP/fuzz-corpus-$target"
+            mkdir -p "$corpus"
+            if [ -d "seeds/$target" ]; then
+              cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$target" "$corpus" "seeds/$target" -- -dict=schwab.dict -max_total_time=30
+            else
+              cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$target" "$corpus" -- -dict=schwab.dict -max_total_time=30
+            fi
           done
           git diff --exit-code Cargo.lock
 
@@ -224,8 +227,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Builds each crate from its packaged tarball, as crates.io would.
       - run: cargo package -p rustyschwab-types -p rustyschwab -p rustyschwab-mcp -p rustyschwab-console -p rustyschwab-dash --locked
@@ -262,7 +263,7 @@ jobs:
   # which skip themselves elsewhere. NautilusTrader supports CPython 3.12 to
   # 3.14, so that row is the oldest of those.
   python:
-    name: python (${{ matrix.os }} / py${{ matrix.python }}${{ matrix.nautilus && ' + nautilus' || '' }})
+    name: python (${{ matrix.os }} / py${{ matrix.python }}${{ matrix.nautilus && ' + nautilus' || '' }}${{ matrix.rust && format(' / rust {0}', matrix.rust) || '' }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -279,6 +280,9 @@ jobs:
           - os: ubuntu-latest
             python: "3.12"
             nautilus: true
+          - os: ubuntu-latest
+            python: "3.13"
+            rust: "1.95.0" # MSRV gate for crates/schwab-py
     defaults:
       run:
         shell: bash
@@ -287,10 +291,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - if: ${{ !matrix.rust }}
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: stable
           components: rustfmt, clippy
+      - if: ${{ matrix.rust }}
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ matrix.rust }}
+      - if: ${{ matrix.rust }}
+        run: echo "RUSTUP_TOOLCHAIN=${{ matrix.rust }}" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: crates/schwab-py
@@ -302,8 +312,10 @@ jobs:
           bindings=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[0].version')
           sdk=$(cargo metadata --format-version 1 --no-deps --manifest-path ../../Cargo.toml | jq -r '.packages[] | select(.name == "rustyschwab") | .version')
           [ "$bindings" = "$sdk" ] || { echo "::error::schwab-py is $bindings but rustyschwab is $sdk"; exit 1; }
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      - if: ${{ !matrix.rust }}
+        run: cargo fmt --check
+      - if: ${{ !matrix.rust }}
+        run: cargo clippy --all-targets --locked -- -D warnings
       # Links the interpreter and runs the conversion and error-mapping unit tests.
       - run: cargo test --locked
       # Every tool and test dependency comes from a requirements file pinned
@@ -336,8 +348,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
       # The baseline is the pull request's base, which builds with today's
       # dependencies; cargo-semver-checks resolves a baseline afresh, and a
       # published release can stop resolving. Main carries the next version
@@ -378,8 +388,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The live smoke script's MCP client is tested against this server in
       # paper mode; without the binary that test skips.
