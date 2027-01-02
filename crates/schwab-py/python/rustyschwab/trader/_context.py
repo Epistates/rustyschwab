@@ -208,6 +208,8 @@ class Context:
         self.state: dict[str, Any] = {}
         self.log = log
         self._ledger_cash = starting_cash
+        self._liquidation_value: Decimal | None = None
+        self._liquidation_marks: dict[str, Decimal] = {}
         self._marks: dict[str, Decimal] = {}
         self._multipliers: dict[str, Decimal] = {}
         # Symbols marked by market data (a candle or a trade). The account's
@@ -234,7 +236,19 @@ class Context:
         """Account value: all cash, including cash set aside for open buys,
         plus positions at their latest price (the last close or trade) times
         their contract multiplier (1 for equities, 100 or the reported
-        multiplier for options)."""
+        multiplier for options). In live mode, prefers Schwab's reported
+        ``liquidationValue`` adjusted for subsequent market mark changes."""
+        if self._liquidation_value is not None:
+            value = self._liquidation_value
+            for symbol, quantity in self.positions.items():
+                if symbol in self._liquidation_marks and symbol in self._marks:
+                    multiplier = self._multipliers.get(symbol, Decimal(1))
+                    value += (
+                        quantity
+                        * (self._marks[symbol] - self._liquidation_marks[symbol])
+                        * multiplier
+                    )
+            return value
         value = self._ledger_cash
         for symbol, quantity in self.positions.items():
             multiplier = self._multipliers.get(symbol, Decimal(1))
@@ -282,6 +296,14 @@ class Context:
         tracked = self.orders.get(tag)
         if tracked is None or not tracked.is_open:
             return False
+        if tracked.status == "PENDING":
+            tracked.status = "CANCELED"
+            tracked.reason = "withdrawn before it was sent"
+            tracked.updated_at = self.now
+            self._actions = [
+                a for a in self._actions if not (a.kind == "place" and a.tag == tag)
+            ]
+            return True
         self._actions.append(_Action("cancel", tag))
         return True
 

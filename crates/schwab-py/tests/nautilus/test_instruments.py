@@ -158,12 +158,17 @@ def test_a_chain_yields_every_contract() -> None:
 def test_unmodelled_quotes_are_reported_as_skipped() -> None:
     quotes = {
         "AAPL": equity_quote_item(),
+        "SPY": {**equity_quote_item("SPY"), "assetMainType": "ETF"},
         "VFIAX": {"assetMainType": "MUTUAL_FUND", "symbol": "VFIAX"},
         OPTION_SYMBOL: {"assetMainType": "OPTION", "symbol": OPTION_SYMBOL, "reference": {}},
         "errors": {"invalidSymbols": ["NOPE"]},
     }
     instruments, skipped = parse_quote_instruments(quotes, 1)
-    assert [str(i.id) for i in instruments] == ["AAPL.SCHWAB", "AAPL261218C00200000.SCHWAB"]
+    assert [str(i.id) for i in instruments] == [
+        "AAPL.SCHWAB",
+        "SPY.SCHWAB",
+        "AAPL261218C00200000.SCHWAB",
+    ]
     assert skipped == ["VFIAX", "NOPE"]
 
 

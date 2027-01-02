@@ -41,6 +41,11 @@ fn ensure_runtime_is_ours(runtime_pid: u32) -> PyResult<()> {
     ))
 }
 
+/// Check that the shared runtime belongs to the current process.
+pub(crate) fn check_runtime_is_ours() -> PyResult<()> {
+    ensure_runtime_is_ours(RUNTIME_PID.load(Ordering::Relaxed))
+}
+
 /// Run synchronous SDK constructors inside the runtime's context: some of
 /// them spawn background work and need to find it.
 pub fn enter() -> tokio::runtime::EnterGuard<'static> {
@@ -57,6 +62,24 @@ fn runner(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
         .map(|runner| runner.bind(py))
 }
 
+/// Defers `Failure -> PyErr` conversion until `pyo3-async-runtimes` enters
+/// its GIL-holding result conversion path (`spawn_blocking`), so Tokio worker
+/// threads never block on the Python GIL.
+struct Outcome<T>(Result<T, Failure>);
+
+impl<'py, T: IntoPyObject<'py>> IntoPyObject<'py> for Outcome<T> {
+    type Target = T::Target;
+    type Output = T::Output;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        match self.0 {
+            Ok(value) => value.into_pyobject(py).map_err(Into::into),
+            Err(failure) => Err(to_pyerr(py, failure)),
+        }
+    }
+}
+
 /// A coroutine that awaits `fut` on the shared runtime.
 ///
 /// `fut` is not polled until the coroutine first runs, inside a running event
@@ -70,17 +93,13 @@ where
 {
     let pending = Arc::new(Mutex::new(Some(fut)));
     let start = PyCFunction::new_closure(py, None, None, move |args, _kwargs| {
-        ensure_runtime_is_ours(RUNTIME_PID.load(Ordering::Relaxed))?;
+        check_runtime_is_ours()?;
         let fut = pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
             .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("already awaited"))?;
-        bridge::future_into_py(args.py(), async move {
-            fut.await
-                .map_err(|failure| Python::attach(|py| to_pyerr(py, failure)))
-        })
-        .map(Bound::unbind)
+        bridge::future_into_py(args.py(), async move { Ok(Outcome(fut.await)) }).map(Bound::unbind)
     })?;
     runner(py)?.call1((start,))
 }
@@ -95,5 +114,30 @@ mod tests {
         // A fork child has a new pid and inherits the parent's recorded one.
         let error = ensure_runtime_is_ours(std::process::id().wrapping_add(1)).unwrap_err();
         assert!(error.to_string().contains("fork"), "{error}");
+    }
+
+    #[test]
+    fn outcome_converts_ok_and_failure_during_into_pyobject() {
+        Python::attach(|py| {
+            let ok = Outcome::<i32>(Ok(42)).into_pyobject(py).unwrap();
+            assert_eq!(ok.extract::<i32>().unwrap(), 42);
+
+            let end = Outcome::<i32>(Err(Failure::EndOfStream))
+                .into_pyobject(py)
+                .unwrap_err();
+            assert!(end.is_instance_of::<pyo3::exceptions::PyStopAsyncIteration>(py));
+
+            // Without the Python package installed, `to_pyerr` returns the import
+            // error rather than panicking; with it installed, it returns the
+            // matching `ValidationError`.
+            let err = Outcome::<i32>(Err(Failure::input("bad input")))
+                .into_pyobject(py)
+                .unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("bad input") || text.contains("rustyschwab"),
+                "{text}"
+            );
+        });
     }
 }

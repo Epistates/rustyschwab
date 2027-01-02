@@ -19,6 +19,7 @@ import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from nautilus_trader.model.data import QuoteTick
@@ -144,21 +145,31 @@ class PaperVenue:
 
     def __init__(self, config: SchwabPaperConfig) -> None:
         self.config = config
+        self._canonical = self._canonical_path(config.state_path)
         self._broker: PaperBroker | None = None
         self._lock = asyncio.Lock()
+        self._refcount = 0
         self._session_id = ""
         self.rejected_quotes = 0
 
+    @staticmethod
+    def _canonical_path(path: str) -> str:
+        return str(Path(path).resolve())
+
     @classmethod
     def shared(cls, config: SchwabPaperConfig) -> PaperVenue:
-        existing = cls._venues.get(config.state_path)
+        key = cls._canonical_path(config.state_path)
+        existing = cls._venues.get(key)
         if existing is not None:
-            if existing.config != config:
+            if (
+                existing.config.account != config.account
+                or existing.config.venue_config() != config.venue_config()
+            ):
                 raise ValueError(
-                    f"the paper venue at {config.state_path} is already open with different settings"
+                    f"the paper venue at {key} is already open with different settings"
                 )
             return existing
-        venue = cls._venues[config.state_path] = cls(config)
+        venue = cls._venues[key] = cls(config)
         return venue
 
     @property
@@ -170,27 +181,41 @@ class PaperVenue:
     async def open(self) -> None:
         """Open the state file and start a trading session.
 
-        Each connection is one session. A session left open by a run that
-        never closed it is closed first, so its DAY orders expire as they would
-        have at the close.
+        Each connection holds a reference; the first opens the state file and
+        session, and closing the final reference ends the session. A session
+        left open by a run that never closed it is closed first, so its DAY
+        orders expire as they would have at the close.
         """
         async with self._lock:
+            self._refcount += 1
             if self._broker is not None:
                 return
-            broker = await PaperBroker.open(self.config.state_path, self.config.venue_config())
-            previous, is_open = await broker.market_session()
-            if is_open:
-                await broker.append_live({"kind": "session", "session_id": previous, "open": False})
-            self._session_id = f"nautilus-{time.time_ns()}"
-            await broker.append_live(
-                {"kind": "session", "session_id": self._session_id, "open": True}
-            )
-            self._broker = broker
+            try:
+                broker = await PaperBroker.open(self._canonical, self.config.venue_config())
+                previous, is_open = await broker.market_session()
+                if is_open:
+                    await broker.append_live(
+                        {"kind": "session", "session_id": previous, "open": False}
+                    )
+                self._session_id = f"nautilus-{time.time_ns()}"
+                await broker.append_live(
+                    {"kind": "session", "session_id": self._session_id, "open": True}
+                )
+                self._broker = broker
+            except BaseException:
+                self._refcount -= 1
+                raise
 
     async def close(self) -> None:
-        """Close the session, which expires working DAY orders, and refuse new orders."""
+        """Release one reference; close the session and drain on the last one."""
         async with self._lock:
+            if self._refcount > 0:
+                self._refcount -= 1
+            if self._refcount > 0:
+                return
             broker, self._broker = self._broker, None
+            if self._venues.get(self._canonical) is self:
+                del self._venues[self._canonical]
             if broker is None:
                 return
             broker.begin_drain()
@@ -241,6 +266,7 @@ class PaperBackend:
         self.account_hash: str | None = venue.config.account
         self._fills: dict[str, tuple[str, list[dict[str, Any]]]] = {}
         self._orders_lock = asyncio.Lock()
+        self._clock_tasks: set[asyncio.Task[None]] = set()
         # Orders before this ID are all closed; later polls start after it.
         self._settled_through = 0
 
@@ -249,7 +275,33 @@ class PaperBackend:
         return "CASH"
 
     async def close(self) -> None:
+        tasks = list(self._clock_tasks)
+        self._clock_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         await self.venue.close()
+
+    def _schedule_cancel_clock(self) -> None:
+        latency_ms = int(
+            self.venue.broker.config.get("cancel_latency_ms", self.venue.config.cancel_latency_ms)
+            or 0
+        )
+        delay = max(latency_ms, 0) / 1000.0 + 0.005
+
+        async def advance() -> None:
+            try:
+                await asyncio.sleep(delay)
+                await self.venue.broker.append_live({"kind": "clock"})
+            except asyncio.CancelledError:
+                raise
+            except (SchwabError, RuntimeError):
+                pass
+
+        task = asyncio.get_running_loop().create_task(advance(), name="rustyschwab-paper-clock")
+        self._clock_tasks.add(task)
+        task.add_done_callback(self._clock_tasks.discard)
 
     async def place_order(self, order: Mapping[str, Any]) -> Submitted:
         return await self.venue.broker.place_order(self.venue.config.account, order)
@@ -259,6 +311,7 @@ class PaperBackend:
 
     async def cancel_order(self, order_id: str) -> None:
         await self.venue.broker.cancel_order(self.venue.config.account, order_id)
+        self._schedule_cancel_clock()
 
     async def _with_fills(self, order: Mapping[str, Any]) -> JsonObject:
         order_id = str(order["order_id"])
@@ -331,9 +384,10 @@ class PaperBackend:
                 to_schwab_order(order, fills_by_order[str(order["order_id"])])
                 for order in collected
             ]
-            self._settled_through = settled
-            for oid in [k for k in self._fills if k.isdigit() and int(k) <= settled]:
-                del self._fills[oid]
+            if recent:
+                self._settled_through = settled
+                for oid in [k for k in self._fills if k.isdigit() and int(k) <= settled]:
+                    del self._fills[oid]
             return result
 
     async def account(self) -> JsonObject:

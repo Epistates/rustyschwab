@@ -947,11 +947,11 @@ async def run_at_session_times(
         triggers: list[tuple[datetime, ScheduledTask]] = []
         if on_open is not None:
             t_open = window.start + open_offset
-            if t_open > now:
+            if t_open >= now:
                 triggers.append((t_open, on_open))
         if on_close is not None:
             t_close = window.end + close_offset
-            if t_close > now:
+            if t_close >= now:
                 triggers.append((t_close, on_close))
         triggers.sort(key=lambda item: item[0])
         for fire_at, callback in triggers:

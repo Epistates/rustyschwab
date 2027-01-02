@@ -347,3 +347,24 @@ def test_long_order_and_activity_ids_keep_distinct_leg_trade_ids() -> None:
     assert all(len(tid) <= 36 for tid in ids)
     assert ids[0].endswith(".0") and ids[1].endswith(".1")
     assert ids[0] != ids[1]
+
+
+def test_collective_investment_etf_order_parses() -> None:
+    view = parse_order(schwab_order(42, symbol="SPY", asset_type="COLLECTIVE_INVESTMENT"))
+    assert view is not None
+    assert str(view.instrument_id) == "SPY.SCHWAB"
+
+
+def test_null_activity_ids_use_list_index_and_dec_rejects_non_finite() -> None:
+    from rustyschwab.nautilus.orders import _dec
+
+    for bad in ("NaN", "Infinity", "-Infinity", float("nan"), Decimal("NaN")):
+        assert _dec(bad) is None
+
+    activities = [
+        {**execution(1, 2, 100.0, "2026-10-12T14:31:00+0000"), "activityId": None},
+        {**execution(2, 3, 100.5, "2026-10-12T14:32:00+0000"), "activityId": None},
+    ]
+    view = parse_order(schwab_order(99, filled=5, status="FILLED", activities=activities))
+    assert view is not None
+    assert [fill.trade_id for fill in view.fills] == ["99-0", "99-1"]

@@ -91,7 +91,7 @@ if importlib.util.find_spec("nautilus_trader") is not None:
         stack: Stack, paper_settings: SchwabPaperConfig, aapl: Equity
     ) -> AsyncIterator[SchwabExecutionClient]:
         """A connected execution client on the paper venue, with AAPL cached."""
-        PaperVenue._venues.pop(paper_settings.state_path, None)
+        PaperVenue._venues.pop(PaperVenue._canonical_path(paper_settings.state_path), None)
         stack.cache.add_instrument(aapl)
         exec_client = SchwabExecutionClient(
             loop=asyncio.get_running_loop(),
@@ -107,4 +107,4 @@ if importlib.util.find_spec("nautilus_trader") is not None:
         await exec_client._connect()
         yield exec_client
         await exec_client._disconnect()
-        PaperVenue._venues.pop(paper_settings.state_path, None)
+        PaperVenue._venues.pop(PaperVenue._canonical_path(paper_settings.state_path), None)

@@ -39,10 +39,26 @@ def build_parser() -> argparse.ArgumentParser:
     login.add_argument(
         "--no-browser", action="store_true", help="print the URL but do not open a browser"
     )
-    login.add_argument(
+    redirect_group = login.add_mutually_exclusive_group()
+    redirect_group.add_argument(
         "--redirect-url",
         metavar="URL",
-        help="the redirect URL or code, instead of reading it from the terminal",
+        help=(
+            "the redirect URL or code, instead of reading it from the terminal "
+            "(exposes the code in process arguments; prefer --redirect-url-stdin or "
+            "--redirect-url-file)"
+        ),
+    )
+    redirect_group.add_argument(
+        "--redirect-url-stdin",
+        action="store_true",
+        help="read the redirect URL or code from stdin without starting a new auth state",
+    )
+    redirect_group.add_argument(
+        "--redirect-url-file",
+        metavar="FILE",
+        type=Path,
+        help="read the redirect URL or code from FILE without starting a new auth state",
     )
     login.add_argument(
         "--config",
@@ -74,24 +90,38 @@ def _login(args: argparse.Namespace) -> int:
             return 1
         overrides = loaded
 
-    hook: auth.CallOnAuth
+    raw_redirect: str | None = None
     if args.redirect_url is not None:
-        given: str = args.redirect_url
-
-        def hook_with_given_url(url: str) -> str | None:
-            print(f"Authorization URL:\n\n  {url}\n")
-            return given
-
-        hook = hook_with_given_url
-    else:
-        hook = auth.terminal_prompt(open_browser=not args.no_browser)
+        print(
+            "warning: --redirect-url exposes the authorization code in process arguments; "
+            "prefer --redirect-url-stdin or --redirect-url-file",
+            file=sys.stderr,
+        )
+        raw_redirect = args.redirect_url
+    elif args.redirect_url_stdin:
+        raw_redirect = sys.stdin.read()
+    elif args.redirect_url_file is not None:
+        try:
+            raw_redirect = args.redirect_url_file.read_text(encoding="utf-8")
+        except OSError as error:
+            print(f"error: cannot read {args.redirect_url_file}: {error}", file=sys.stderr)
+            return 1
 
     try:
         client = sync.Client.from_env(overrides)
         try:
-            if not auth.authorize(client, hook):
-                print("error: no redirect URL or code was given", file=sys.stderr)
-                return 1
+            if raw_redirect is not None:
+                redirect = auth.clean_redirect(raw_redirect)
+                if redirect is None:
+                    print("error: no redirect URL or code was given", file=sys.stderr)
+                    return 1
+                # Complete directly so we never overwrite an existing .oauth-state.
+                client.complete_authorization(redirect)
+            else:
+                hook = auth.terminal_prompt(open_browser=not args.no_browser)
+                if not auth.authorize(client, hook):
+                    print("error: no redirect URL or code was given", file=sys.stderr)
+                    return 1
         finally:
             client.close()
     except EOFError:

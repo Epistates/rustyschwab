@@ -29,6 +29,7 @@ class FakeAuthClient:
         self.overrides = overrides
         self.fail = fail
         self.completed: list[str] = []
+        self.auth_url_calls = 0
         self.closed = False
 
     @classmethod
@@ -38,6 +39,7 @@ class FakeAuthClient:
         return client
 
     def authorization_url(self) -> str:
+        self.auth_url_calls += 1
         return URL
 
     def complete_authorization(self, redirect_url_or_code: str) -> None:
@@ -108,9 +110,44 @@ def test_login_with_the_redirect_on_the_command_line_does_not_prompt(
 ) -> None:
     monkeypatch.setattr(builtins, "input", lambda prompt="": pytest.fail("prompted"))
     assert cli.main(["login", "--redirect-url", REDIRECT]) == 0
-    assert fake_client.instances[0].completed == [REDIRECT]
+    client = fake_client.instances[0]
+    assert client.completed == [REDIRECT]
+    assert client.auth_url_calls == 0
     assert browser == []
-    assert URL in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert URL not in captured.out
+    assert "warning:" in captured.err and "--redirect-url" in captured.err
+
+
+def test_login_with_redirect_url_stdin_and_file_skip_authorization_url(
+    fake_client: type[FakeAuthClient],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import io
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(f'  "{REDIRECT}"\n'))
+    assert cli.main(["login", "--redirect-url-stdin"]) == 0
+    stdin_client = fake_client.instances[-1]
+    assert stdin_client.completed == [REDIRECT]
+    assert stdin_client.auth_url_calls == 0
+    assert capsys.readouterr().err == ""
+
+    redirect_file = tmp_path / "redirect.txt"
+    redirect_file.write_text(f"  {REDIRECT}\n", encoding="utf-8")
+    assert cli.main(["login", "--redirect-url-file", str(redirect_file)]) == 0
+    file_client = fake_client.instances[-1]
+    assert file_client.completed == [REDIRECT]
+    assert file_client.auth_url_calls == 0
+    assert capsys.readouterr().err == ""
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("   \n"))
+    assert cli.main(["login", "--redirect-url-stdin"]) == 1
+    assert "no redirect URL" in capsys.readouterr().err
+
+    assert cli.main(["login", "--redirect-url-file", str(tmp_path / "missing.txt")]) == 1
+    assert "cannot read" in capsys.readouterr().err
 
 
 def test_login_reads_config_overrides(
@@ -166,7 +203,7 @@ def test_login_reports_sdk_errors_without_a_traceback(
     monkeypatch.setattr(FakeAuthClient, "from_env", staticmethod(failing))
     assert cli.main(["login", "--redirect-url", REDIRECT]) == 1
     captured = capsys.readouterr()
-    assert captured.err.strip() == "error: state does not match"
+    assert "error: state does not match" in captured.err
     assert "C0DE" not in captured.out + captured.err
 
 

@@ -107,10 +107,13 @@ def fill_reports(
 
 
 def _quantity(value: Any) -> Decimal:
+    if value is None or isinstance(value, bool):
+        return Decimal(0)
     try:
-        return Decimal(str(value or 0))
+        parsed = Decimal(str(value))
     except ArithmeticError:
         return Decimal(0)
+    return parsed if parsed.is_finite() else Decimal(0)
 
 
 def position_reports(
@@ -119,9 +122,11 @@ def position_reports(
     account_id: AccountId,
     ts_init: int,
 ) -> list[PositionStatusReport]:
-    """One report per equity or option position in a Schwab account.
+    """One report per equity, ETF or option position in a Schwab account.
 
-    Nautilus nets, so a position is long or short by the larger side. Other
+    Nautilus nets, so a position is long or short by the larger side. Sub-share
+    fractional DRIP positions (``0 < abs(net) < 1``) are skipped because this
+    whole-share adapter cannot report them without emitting quantity 0. Other
     asset types (mutual funds, bonds, cash equivalents) are not modelled and
     are left out.
     """
@@ -130,10 +135,16 @@ def position_reports(
     for position in positions:
         instrument = position.get("instrument") or {}
         symbol = instrument.get("symbol")
-        if instrument.get("assetType") not in ("EQUITY", "OPTION") or not isinstance(symbol, str):
+        if (
+            instrument.get("assetType") not in ("EQUITY", "COLLECTIVE_INVESTMENT", "OPTION")
+            or not isinstance(symbol, str)
+        ):
             continue
         long_qty, short_qty = _quantity(position.get("longQuantity")), _quantity(position.get("shortQuantity"))
         net = long_qty - short_qty
+        abs_net = abs(net)
+        if 0 < abs_net < 1:
+            continue
         if net > 0:
             side, average = PositionSide.LONG, position.get("averageLongPrice") or position.get("averagePrice")
         elif net < 0:
@@ -146,7 +157,7 @@ def position_reports(
                 account_id=account_id,
                 instrument_id=instrument_id_for(symbol),
                 position_side=side,
-                quantity=make_quantity(abs(net)),
+                quantity=make_quantity(abs_net),
                 report_id=UUID4(),
                 ts_last=ts_init,
                 ts_init=ts_init,
@@ -160,7 +171,12 @@ def _first(values: Mapping[str, Any], *names: str) -> Decimal | None:
     for name in names:
         value = values.get(name)
         if value is not None and not isinstance(value, bool):
-            return Decimal(str(value))
+            try:
+                parsed = Decimal(str(value))
+            except ArithmeticError:
+                continue
+            if parsed.is_finite():
+                return parsed
     return None
 
 
@@ -185,11 +201,14 @@ def account_balances(
     if total is None or free is None:
         raise ValueError("Schwab's account balances lack a liquidation value or available funds")
     total = max(total, Decimal(0))
-    free = min(max(free, Decimal(0)), total)
+    free = max(free, Decimal(0))
+    total_m = Money(total, SCHWAB_CURRENCY)
+    free_m = Money(min(free, total_m.as_decimal()), SCHWAB_CURRENCY)
+    locked_m = Money(total_m.as_decimal() - free_m.as_decimal(), SCHWAB_CURRENCY)
     balance = AccountBalance(
-        total=Money(total, SCHWAB_CURRENCY),
-        locked=Money(total - free, SCHWAB_CURRENCY),
-        free=Money(free, SCHWAB_CURRENCY),
+        total=total_m,
+        locked=locked_m,
+        free=free_m,
     )
     info = {
         name: str(balances[name])

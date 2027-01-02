@@ -416,3 +416,114 @@ def test_chart_render_filters_non_finite_points() -> None:
     )
     assert "NaN" not in html_out.split("</pre>", 1)[1]
     assert "inf" not in html_out.split("</pre>", 1)[1].lower()
+
+
+async def test_backtest_delivers_intraday_quotes_before_completed_bar(store: HistoryStore) -> None:
+    await store.record(
+        [
+            {
+                "kind": "LEVELONE_EQUITIES",
+                "symbol": "ABC",
+                "at_ms": OPEN + 30_000,
+                "payload": {"key": "ABC", "bidPrice": 10.01, "askPrice": 10.03},
+            }
+        ]
+    )
+    seen_types: list[tuple[str, int]] = []
+
+    def strategy(tc: Context, events: list[Event]) -> None:
+        for ev in events:
+            seen_types.append((ev["type"], ev["time"]))
+
+    await Trader(cache=store).backtest(strategy, "ABC", cash=1_000, level1=True, **window())
+    assert seen_types[0] == ("quote", OPEN + 30_000)
+    assert seen_types[1] == ("candle", OPEN)
+
+
+async def test_backtest_passes_extended_hours_and_default_quote_max_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rustyschwab.trader import _backtest
+
+    captured: dict[str, Any] = {}
+    real_open = _backtest.PaperBroker.open
+
+    async def spy_open(path: Any, cfg: Any) -> Any:
+        captured["paper_config"] = cfg
+        return await real_open(path, cfg)
+
+    monkeypatch.setattr(_backtest.PaperBroker, "open", spy_open)
+
+    class SpyStore:
+        async def candles(self, symbol: str, start_ms: int, end_ms: int, **kwargs: Any) -> list[dict[str, Any]]:
+            captured["extended_hours"] = kwargs.get("extended_hours")
+            day_ms = 86_400_000
+            return [
+                {
+                    "datetime": OPEN + i * day_ms,
+                    "open": 10.0,
+                    "high": 10.5,
+                    "low": 9.5,
+                    "close": 10.2,
+                    "volume": 1_000,
+                }
+                for i in range(2)
+            ]
+
+    await _backtest.run_backtest(
+        lambda tc, ev: None,
+        ("ABC",),
+        client=None,
+        store=SpyStore(),  # type: ignore[arg-type]
+        start_ms=OPEN,
+        end_ms=OPEN + 2 * 86_400_000,
+        frequency_type="daily",
+        cash=Decimal(1000),
+        simulation=Simulation(regular_hours_only=False),
+        level1=False,
+        level2=False,
+        keep_state=None,
+        limits=None,
+        max_candles=None,
+    )
+    assert captured["extended_hours"] is True
+    assert captured["paper_config"]["quote_max_age_ms"] == 86_400_000
+
+
+async def test_daily_backtest_expires_carried_day_order_after_next_bar(tmp_path: Path) -> None:
+    store = await HistoryStore.open(tmp_path / "cache" / "daily_day.sqlite3")
+    day_ms = 86_400_000
+    base = 1_767_225_600_000
+    daily_bars = [
+        {
+            "datetime": base + i * day_ms,
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.0,
+            "volume": 1_000_000,
+        }
+        for i in range(4)
+    ]
+    await store.put_candles(
+        "SPY",
+        daily_bars,
+        frequency_type="daily",
+        frequency=1,
+        complete=(base, base + 3 * day_ms),
+    )
+
+    def resting_day_limit(tc: Context, events: list[Event]) -> None:
+        if len(tc.candles["SPY"]) == 1 and not tc.orders:
+            tc.order(orders.equity_buy_limit("SPY", 5, "50.00", tag="far-day"))
+
+    result = await Trader(cache=store).backtest(
+        resting_day_limit,
+        ["SPY"],
+        start=base,
+        end=base + 3 * day_ms,
+        frequency_type="daily",
+        cash=10_000,
+    )
+    assert result.fills == []
+    assert result.orders["far-day"].status == "CANCELED"

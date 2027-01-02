@@ -876,3 +876,132 @@ def test_on_quote_coalesces_per_instrument_and_bounds_memory(
     assert len(live_exec._latest_quotes) == 1
     assert str(live_exec._latest_quotes[aapl.id].bid_price) == "100.04"
     assert _MAX_PENDING_QUOTES > 0
+
+
+async def test_modify_order_checks_venue_filled_quantity_and_refetches_progress(
+    stack: Stack, live_exec: SchwabExecutionClient, server: MockSchwab, aapl: Any
+) -> None:
+    order = limit(stack, aapl)
+    await place(stack, live_exec, server, order, order_id=400)
+    # Broker reports partial fill even though local cache/progress has not seen it yet.
+    server.on("GET", f"{ORDERS}/400", schwab_order(400, tag=order.client_order_id.value, filled=3))
+    await live_exec._modify_order(
+        ModifyOrder(
+            trader_id=TestIdStubs.trader_id(),
+            strategy_id=order.strategy_id,
+            instrument_id=aapl.id,
+            client_order_id=order.client_order_id,
+            venue_order_id=VenueOrderId("400"),
+            quantity=None,
+            price=Price.from_str("190.00"),
+            trigger_price=None,
+            command_id=UUID4(),
+            ts_init=0,
+        )
+    )
+    (rejected,) = stack.engine.of_type(OrderModifyRejected)
+    assert "partly filled" in rejected.reason
+    assert server.calls("PUT", f"{ORDERS}/400") == []
+
+    # Drop _progress entry before modify to simulate a restarted/evicted entry.
+    live_exec._progress.pop(order.client_order_id, None)
+    server.on("GET", f"{ORDERS}/400", schwab_order(400, tag=order.client_order_id.value, filled=0))
+    server.on("PUT", f"{ORDERS}/400", status=201, headers=location(401))
+    await live_exec._modify_order(
+        ModifyOrder(
+            trader_id=TestIdStubs.trader_id(),
+            strategy_id=order.strategy_id,
+            instrument_id=aapl.id,
+            client_order_id=order.client_order_id,
+            venue_order_id=VenueOrderId("400"),
+            quantity=None,
+            price=Price.from_str("190.00"),
+            trigger_price=None,
+            command_id=UUID4(),
+            ts_init=0,
+        )
+    )
+    assert live_exec._progress[order.client_order_id].venue_order_id == "401"
+
+
+async def test_apply_rejected_replacement_emits_modify_rejected_without_closing(
+    stack: Stack, live_exec: SchwabExecutionClient, server: MockSchwab, book: Book, aapl: Any
+) -> None:
+    order = limit(stack, aapl)
+    await place(stack, live_exec, server, order, order_id=500)
+    cid = order.client_order_id.value
+    # Poll returns superseded original and rejected R1 in ascending order; sorting
+    # must evaluate R1 first, emit OrderModifyRejected once, and keep order 500 open.
+    book.show(
+        schwab_order(500, tag=cid, status="WORKING"),
+        schwab_order(501, tag=f"{cid}-R1", status="REJECTED"),
+    )
+    assert await live_exec._poll_orders() is True
+    assert len(stack.engine.of_type(OrderModifyRejected)) == 1
+    assert stack.engine.of_type(OrderUpdated) == []
+    progress = live_exec._progress[order.client_order_id]
+    assert progress.venue_order_id == "500"
+    assert progress.closed is False
+    # Repeated poll does not re-emit OrderModifyRejected.
+    await live_exec._poll_orders()
+    assert len(stack.engine.of_type(OrderModifyRejected)) == 1
+
+
+async def test_emit_terminal_waits_fill_grace_window_and_passes_price_precision(
+    stack: Stack,
+    live_exec: SchwabExecutionClient,
+    server: MockSchwab,
+    aapl: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rustyschwab.nautilus import execution as exec_mod
+    from rustyschwab.nautilus.orders import parse_order
+
+    order = limit(stack, aapl)
+    await place(stack, live_exec, server, order, order_id=600)
+    progress = live_exec._progress[order.client_order_id]
+    view = parse_order(
+        schwab_order(600, tag=order.client_order_id.value, status="CANCELED", quantity=10, filled=4)
+    )
+    assert view is not None
+    sent_reports: list[Any] = []
+    monkeypatch.setattr(live_exec, "_send_order_status_report", sent_reports.append)
+    clock_now = [100.0]
+    monkeypatch.setattr(exec_mod.time, "monotonic", lambda: clock_now[0])
+
+    # Within grace window: progress stays open and nothing is emitted.
+    assert live_exec._emit_terminal(order, view, progress, 1) is False
+    assert progress.closed is False and sent_reports == []
+
+    # After grace window: status report is emitted with instrument price_precision.
+    clock_now[0] += exec_mod._FILL_GRACE_SECONDS + 1.0
+    assert live_exec._emit_terminal(order, view, progress, 2) is True
+    assert progress.closed is True
+    (report,) = sent_reports
+    assert report.price.precision == aapl.price_precision
+
+
+def test_reason_redacts_raw_broker_errors() -> None:
+    from rustyschwab.errors import BrokerError
+    from rustyschwab.nautilus.execution import _reason
+
+    err = BrokerError(
+        "Order rejected",
+        status=400,
+        request_id="req-1",
+        errors=[{"detail": "sensitive account 123456789"}],
+    )
+    reason = _reason(err)
+    assert "123456789" not in reason
+    assert "status=400" in reason and "request_id=req-1" in reason and "redacted" in reason
+
+
+async def test_generate_order_status_report_matches_exact_tag_with_r_suffix(
+    stack: Stack, live_exec: SchwabExecutionClient, book: Book, aapl: Any
+) -> None:
+    cid = ClientOrderId("O-20261012-R1")
+    book.show(schwab_order(700, tag=cid.value))
+    report = await live_exec.generate_order_status_report(
+        GenerateOrderStatusReport(aapl.id, cid, None, UUID4(), 0)
+    )
+    assert report is not None and report.venue_order_id == VenueOrderId("700")

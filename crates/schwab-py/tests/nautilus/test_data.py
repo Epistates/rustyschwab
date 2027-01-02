@@ -657,3 +657,99 @@ async def test_unexpected_read_error_disconnects_data_client(harness: DataHarnes
         seq = harness.client._stream_seq
     await harness.client._read(bad, seq)  # type: ignore[arg-type]
     assert not harness.client.is_connected
+
+
+def test_trade_triggers_on_volume_or_trade_time_change_and_rejects_non_finite_decimal(
+    aapl: Equity,
+) -> None:
+    from rustyschwab.nautilus.parsing import _decimal
+
+    for bad in ("NaN", "Infinity", "-Infinity", float("nan")):
+        assert _decimal(bad) is None
+
+    decoder = LevelOneDecoder(aapl, size_lot=100)
+    _, first = decoder.update(
+        {"lastPrice": 189.50, "lastSize": 10, "totalVolume": 100, "tradeTime": 1_000}, 1_000, 1
+    )
+    assert first is not None
+    # Identical tradeTime and volume restated: not a new trade.
+    assert decoder.update({"lastPrice": 189.50, "tradeTime": 1_000, "totalVolume": 100}, 1_001, 2)[1] is None
+    # Only totalVolume changed: emits trade using remembered lastPrice/lastSize.
+    _, vol_only = decoder.update({"totalVolume": 110}, 1_002, 3)
+    assert vol_only is not None and int(vol_only.size) == 10
+    # Only tradeTime changed: emits trade using remembered lastPrice/lastSize.
+    _, time_only = decoder.update({"tradeTime": 2_000}, 2_000, 4)
+    assert time_only is not None and time_only.ts_event == 2_000 * 1_000_000
+
+
+async def test_request_bars_sets_period_type_chunks_minutes_drops_future_and_catches_errors(
+    harness: DataHarness, aapl: Equity
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    end = datetime(2026, 1, 26, 12, 0, tzinfo=timezone.utc)
+    start = end - timedelta(days=25)
+    request = RequestBars(
+        bar_type=bar_type("1-MINUTE-LAST", aapl),
+        start=start, end=end, limit=0, client_id=ClientId("SCHWAB"), venue=Venue("SCHWAB"),
+        callback=None, request_id=UUID4(), ts_init=0, params=None,
+    )
+    harness.fake.history_reply = {
+        "candles": [
+            {"datetime": int(start.timestamp() * 1000), "open": 10, "high": 11, "low": 9, "close": 10, "volume": 1}
+        ]
+    }
+    await harness.client._request_bars(request)
+    assert len(harness.fake.history_calls) == 3
+    assert all(call["periodType"] == "day" for call in harness.fake.history_calls)
+    assert len(harness.bus.responses[-1].data) == 1  # deduplicated boundary candle
+
+    # Daily bars use periodType="year" and drop future-stamped in-progress bars when end is None.
+    harness.fake.history_calls.clear()
+    now_ms = harness.clock.timestamp_ns() // 1_000_000
+    harness.fake.history_reply = {
+        "candles": [
+            {"datetime": now_ms - 172_800_000, "open": 10, "high": 11, "low": 9, "close": 10, "volume": 1},
+            {"datetime": now_ms, "open": 10, "high": 11, "low": 9, "close": 10, "volume": 1},
+        ]
+    }
+    daily_req = RequestBars(
+        bar_type=bar_type("1-DAY-LAST", aapl),
+        start=None, end=None, limit=0, client_id=ClientId("SCHWAB"), venue=Venue("SCHWAB"),
+        callback=None, request_id=UUID4(), ts_init=0, params=None,
+    )
+    await harness.client._request_bars(daily_req)
+    assert harness.fake.history_calls[0]["periodType"] == "year"
+    assert len(harness.bus.responses[-1].data) == 1
+
+    # SchwabError returns an empty bar response instead of propagating.
+    async def fail_history(_params: Mapping[str, Any]) -> dict[str, Any]:
+        raise rustyschwab.NetworkError("offline")
+
+    harness.fake.price_history = fail_history  # type: ignore[method-assign]
+    await harness.client._request_bars(daily_req)
+    assert harness.bus.responses[-1].data == []
+
+
+async def test_rebaseline_retries_transient_error_and_disconnect_resets_state(
+    harness: DataHarness,
+) -> None:
+    await harness.client._subscribe_quote_ticks(quote_command())
+    attempts = 0
+
+    async def flaky_quotes(symbols: Sequence[str], **_: Any) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise rustyschwab.NetworkError("temporary", retryable=True)
+        return {"AAPL": {"quote": {"bidPrice": 190.0, "askPrice": 190.1, "bidSize": 1, "askSize": 1}}}
+
+    harness.fake.quotes = flaky_quotes  # type: ignore[method-assign]
+    harness.stream.push(state(generation=1), state(generation=2, lost=4))
+    await until(lambda: len(harness.bus.of(QuoteTick)) == 1, timeout=5)
+    assert attempts == 2
+
+    await harness.client._disconnect()
+    assert harness.client._generation is None
+    assert harness.client._lost == 0
+    assert harness.client._ended_reason is None

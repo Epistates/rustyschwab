@@ -248,7 +248,7 @@ async def test_a_restarted_node_finds_the_resting_order_in_the_venue(
     await paper_exec._submit_order(submit(stack, order))
     await paper_exec._submit_order(submit(stack, day))
     await paper_exec._disconnect()  # the session ends, and DAY orders with it
-    PaperVenue._venues.pop(paper_settings.state_path, None)
+    PaperVenue._venues.pop(PaperVenue._canonical_path(paper_settings.state_path), None)
 
     # A new process: new components, same state file. The GTC order survives.
     second = make_stack()
@@ -277,7 +277,7 @@ async def test_a_restarted_node_finds_the_resting_order_in_the_venue(
         }
     finally:
         await client._disconnect()
-        PaperVenue._venues.pop(paper_settings.state_path, None)
+        PaperVenue._venues.pop(PaperVenue._canonical_path(paper_settings.state_path), None)
 
 
 async def test_the_venue_ignores_a_quote_it_cannot_use(
@@ -342,3 +342,73 @@ def test_a_paper_snapshot_becomes_a_schwab_cash_account() -> None:
     balances = account["currentBalances"]
     assert balances["cashAvailableForTrading"] == "979.96"
     assert balances["liquidationValue"] == "1000.00"  # no mark: positions at cost
+
+
+async def test_paper_backend_orders_only_advances_settled_when_recent(
+    paper_exec: SchwabExecutionClient, stack: Stack, aapl: Any
+) -> None:
+    from datetime import datetime, timezone
+
+    backend = paper_exec._backend
+    await fresh_quote(stack, paper_exec, aapl)
+    order = limit(stack, aapl, price="190.00")
+    await paper_exec._submit_order(submit(stack, order))
+    await asyncio.sleep(0.05)
+    publish_quote(stack, aapl)
+    await until(lambda: stack.cache.order(order.client_order_id).status == OrderStatus.FILLED)
+    now = datetime.now(timezone.utc)
+    backend._settled_through = 0  # type: ignore[attr-defined]
+    await backend.orders(now, now, recent=False)
+    assert backend._settled_through == 0  # type: ignore[attr-defined]
+    await backend.orders(now, now, recent=True)
+    assert backend._settled_through >= 1  # type: ignore[attr-defined]
+
+
+async def test_paper_venue_canonicalizes_path_and_refcounts_open_close(
+    tmp_path: Any,
+) -> None:
+    from rustyschwab.nautilus.paper import PaperBackend, PaperVenue
+
+    state_dir = tmp_path / "refcount"
+    state_dir.mkdir(mode=0o700)
+    state_file = state_dir / "refcount.sqlite3"
+    base_cfg = SchwabPaperConfig(state_path=str(state_file), cancel_latency_ms=10)
+    alt_cfg = SchwabPaperConfig(
+        state_path=str(state_dir / "." / "refcount.sqlite3"),
+        cancel_latency_ms=10,
+    )
+    first = PaperVenue.shared(base_cfg)
+    second = PaperVenue.shared(alt_cfg)
+    assert first is second
+    await first.open()
+    await second.open()
+    await first.close()
+    assert first._broker is not None
+    await second.close()
+    assert first._broker is None
+    assert PaperVenue._canonical_path(str(state_file)) not in PaperVenue._venues
+
+    events: list[dict[str, Any]] = []
+
+    class FakeBroker:
+        config = {"clock": "wall", "cancel_latency_ms": 10}
+
+        async def cancel_order(self, _account: str, _order_id: str) -> None:
+            return None
+
+        async def append_live(self, event: dict[str, Any]) -> dict[str, Any]:
+            events.append(event)
+            return {"fills": []}
+
+    class FakeVenue:
+        config = base_cfg
+        broker = FakeBroker()
+
+        async def close(self) -> None:
+            return None
+
+    backend = PaperBackend(FakeVenue())  # type: ignore[arg-type]
+    await backend.cancel_order("1")
+    await asyncio.sleep(0.05)
+    assert events == [{"kind": "clock"}]
+    await backend.close()

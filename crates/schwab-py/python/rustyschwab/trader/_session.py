@@ -113,6 +113,10 @@ class _QuoteFeed:
         self.book: dict[str, dict[str, Any]] = {}
         self._last_quote: dict[str, tuple[Decimal, Decimal, Decimal, Decimal]] = {}
 
+    def reset(self) -> None:
+        self.book.clear()
+        self._last_quote.clear()
+
     def update(self, symbol: str, at_ms: int, content: Mapping[str, Any]) -> dict[str, Any] | None:
         merged = self.book.setdefault(symbol, {})
         bbo_present = any(
@@ -133,7 +137,7 @@ class _QuoteFeed:
             return None
         self._last_quote[symbol] = snapshot
         quote_time = content.get("quoteTime")
-        source_ms = int(quote_time) if quote_time is not None else at_ms
+        source_ms = int(quote_time) if quote_time is not None and int(quote_time) > 0 else at_ms
         return {
             "kind": "quote",
             "symbol": symbol,
@@ -195,6 +199,8 @@ class Session:
         self.sync_existing_orders = sync_existing_orders
         self._stop = asyncio.Event()
         self._started = 0
+        self._generation: int | None = None
+        self._lost = 0
         self.tc: Context | None = None
         self.runner: Runner | None = None
 
@@ -260,6 +266,8 @@ class Session:
         background: list[asyncio.Task[None]] = []
         started = 0
         started_runner = False
+        self._generation = None
+        self._lost = 0
         try:
             if self.mode == "paper":
                 directory = self.state or Path(tempfile.mkdtemp(prefix="rustyschwab-paper-"))
@@ -341,6 +349,8 @@ class Session:
                             await venue.sync(tc, runner)
                         runner.mark_equity()
             finally:
+                if isinstance(venue, PaperVenue):
+                    await venue.close()
                 if stream is not None:
                     await stream.close()
                 if directory is not None and self.state is None:
@@ -370,6 +380,33 @@ class Session:
         feed: _QuoteFeed,
         state_lock: asyncio.Lock,
     ) -> None:
+        if message.get("type") == "state":
+            generation = message.get("generation")
+            lost_total = int(message.get("lost_messages") or 0)
+            ended = message.get("ended")
+            lost = lost_total - self._lost
+            self._lost = lost_total
+            gap = (
+                lost > 0
+                or not message.get("ready", True)
+                or bool(ended)
+                or (
+                    self._generation is not None
+                    and generation is not None
+                    and int(generation) != self._generation
+                )
+            )
+            if generation is not None:
+                self._generation = int(generation)
+            if gap:
+                async with state_lock:
+                    feed.reset()
+                    if broker is not None:
+                        try:
+                            await broker.append_live({"kind": "disconnect"})
+                        except SchwabError as error:
+                            log.warning("paper disconnect notification failed: %s", error)
+            return
         parsed = parse(message)
         async with state_lock:
             tc.now = now_ms()

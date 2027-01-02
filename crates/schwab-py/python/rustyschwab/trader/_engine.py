@@ -8,7 +8,7 @@ import time
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Protocol
 
-from ..errors import PendingSubmissionError, SchwabError
+from ..errors import SchwabError, SubmissionUnknown
 from ._context import OPEN_STATUSES, Context, Event, Fill, Strategy, TrackedOrder, call_hook, call_strategy, log
 
 if TYPE_CHECKING:
@@ -16,7 +16,10 @@ if TYPE_CHECKING:
 
 
 def dec(value: Any) -> Decimal:
-    return value if isinstance(value, Decimal) else Decimal(str(value))
+    parsed = value if isinstance(value, Decimal) else Decimal(str(value))
+    if not parsed.is_finite():
+        raise ValueError(f"expected finite decimal, got {value!r}")
+    return parsed
 
 
 class Venue(Protocol):
@@ -91,7 +94,7 @@ class Runner:
     async def _place(self, tracked: TrackedOrder) -> None:
         try:
             order_id = await self.venue.submit(tracked.order)
-        except PendingSubmissionError as error:
+        except SubmissionUnknown as error:
             tracked.status = "UNKNOWN"
             tracked.reason = str(error)
             log.warning("order %s: outcome unknown (%s); reconciling", tracked.tag, error)
@@ -179,19 +182,69 @@ class PaperVenue:
         self.broker = broker
         self.account = account
         self._carry_day_orders = carry_day_orders
+        self._carried_day_orders: set[str] = set()
+        self._clock_tasks: set[asyncio.Task[None]] = set()
 
     async def submit(self, order: Mapping[str, Any]) -> str | None:
         payload: Mapping[str, Any] = order
-        if self._carry_day_orders and order.get("duration") in (None, "DAY"):
+        carry = self._carry_day_orders and order.get("duration") in (None, "DAY")
+        if carry:
             # Multi-bar daily/weekly/monthly replays open a new session per bar;
             # carrying DAY orders as GOOD_TILL_CANCEL allows orders placed at
-            # bar close to execute against the next bar rather than expiring.
+            # bar close to execute against the next bar, after which the
+            # backtest loop cancels them via `expire_carried`.
             payload = {**order, "duration": "GOOD_TILL_CANCEL"}
         submitted = await self.broker.place_order(self.account, payload)
-        return submitted["order_id"]
+        order_id = submitted["order_id"]
+        if carry and order_id is not None:
+            self._carried_day_orders.add(order_id)
+        return order_id
+
+    async def expire_carried(self, due: set[str], runner: Runner) -> None:
+        """Cancel carried DAY orders that did not fill during their target bar."""
+        for order_id in due:
+            self._carried_day_orders.discard(order_id)
+            tracked = runner.open.get(order_id)
+            if tracked is None or not tracked.is_open:
+                continue
+            try:
+                await self.cancel(order_id)
+            except SchwabError as error:
+                log.info("expiring carried DAY order %s refused: %s", tracked.tag, error)
+                continue
+            if tracked.status == "WORKING":
+                tracked.status = "PENDING_CANCEL"
+
+    def _schedule_cancel_clock(self) -> None:
+        if self.broker.config.get("clock") != "wall":
+            return
+        latency_ms = int(self.broker.config.get("cancel_latency_ms") or 0)
+        delay = max(latency_ms, 0) / 1000.0 + 0.005
+
+        async def advance() -> None:
+            try:
+                await asyncio.sleep(delay)
+                await self.broker.append_live({"kind": "clock"})
+            except asyncio.CancelledError:
+                raise
+            except (SchwabError, RuntimeError):
+                pass
+
+        task = asyncio.get_running_loop().create_task(advance(), name="rustyschwab-paper-clock")
+        self._clock_tasks.add(task)
+        task.add_done_callback(self._clock_tasks.discard)
 
     async def cancel(self, order_id: str) -> None:
         await self.broker.cancel_order(self.account, order_id)
+        self._schedule_cancel_clock()
+
+    async def close(self) -> None:
+        tasks = list(self._clock_tasks)
+        self._clock_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def fills_from(self, runner: Runner, results: Iterable[Mapping[str, Any]]) -> int:
         """Record the fills in event results; how many there were."""
@@ -211,6 +264,8 @@ class PaperVenue:
         ledger = snapshot["ledger"]
         tc.cash = dec(snapshot["available_cash"])
         tc._ledger_cash = dec(ledger["cash"])
+        tc._liquidation_value = None
+        tc._liquidation_marks = {}
         tc.positions = {
             symbol: dec(position["quantity"])
             for symbol, position in (ledger.get("positions") or {}).items()
@@ -392,7 +447,9 @@ class LiveVenue:
         for order in orders:
             if order.get("tag") == tracked.tag and order.get("orderId") is not None:
                 runner.bind(tracked, str(order["orderId"]))
-                tracked.status = str(order.get("status") or "WORKING")
+                status = str(order.get("status") or "WORKING")
+                # Keep non-open matches working until `sync` fetches their order details and fills.
+                tracked.status = status if status in OPEN_STATUSES else "WORKING"
                 return
 
     @staticmethod
@@ -405,7 +462,9 @@ class LiveVenue:
                 continue
             if activity.get("executionType", "FILL") != "FILL":
                 continue
-            base = activity.get("activityId", index)
+            base = activity.get("activityId")
+            if base is None:
+                base = index
             for leg_index, leg in enumerate(activity.get("executionLegs") or ()):
                 if leg.get("quantity") is None or leg.get("price") is None:
                     continue
@@ -457,8 +516,12 @@ def apply_account(tc: Context, account: Mapping[str, Any]) -> None:
         if balances.get(name) is not None:
             tc.cash = dec(balances[name])
             break
-    if balances.get("cashBalance") is not None:
-        tc._ledger_cash = dec(balances["cashBalance"])
+    cash_fields = ("cashBalance", "marginBalance", "shortBalance")
+    if any(balances.get(name) is not None for name in cash_fields):
+        tc._ledger_cash = sum(
+            (dec(balances[name]) for name in cash_fields if balances.get(name) is not None),
+            Decimal(0),
+        )
     positions: dict[str, Decimal] = {}
     for position in securities.get("positions") or ():
         instrument = position.get("instrument") or {}
@@ -486,4 +549,10 @@ def apply_account(tc: Context, account: Mapping[str, Any]) -> None:
             and sym not in tc._market_marked
         ):
             tc._marks[sym] = abs(dec(position["marketValue"]) / (quantity * mult))
+    if balances.get("liquidationValue") is not None:
+        tc._liquidation_value = dec(balances["liquidationValue"])
+        tc._liquidation_marks = dict(tc._marks)
+    else:
+        tc._liquidation_value = None
+        tc._liquidation_marks = {}
     tc.positions = positions
