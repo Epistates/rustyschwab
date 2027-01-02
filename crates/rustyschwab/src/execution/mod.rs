@@ -70,11 +70,16 @@ const SELECT_SUBMISSIONS_SINCE: &str = "SELECT id,account,operation,created_at,r
 const DELETE_ORDER_PLACEHOLDER: &str = "DELETE FROM orders WHERE account=?1 AND order_id=?2 \
      AND json_extract(payload,'$.status')='UNKNOWN' AND json_extract(payload,'$.orderType') IS NULL";
 /// Terminal broker orders last observed before `?1` that no held
-/// reservation still refers to. Their tags stay spent in `used_order_tags`.
+/// reservation or unpruned accepted submission still refers to. Their tags
+/// stay spent in `used_order_tags`.
 const SELECT_PRUNABLE_ORDERS: &str = "SELECT account,order_id FROM orders WHERE observed_at<?1 \
      AND json_extract(payload,'$.status') IN ('FILLED','CANCELED','REJECTED','EXPIRED','REPLACED') \
      AND NOT EXISTS(SELECT 1 FROM reservations r JOIN submissions s ON s.id=r.id \
        WHERE r.state='held' AND s.account=orders.account \
+         AND json_extract(s.outcome,'$.order_id')=orders.order_id) \
+     AND NOT EXISTS(SELECT 1 FROM submissions s \
+       WHERE s.account=orders.account \
+         AND json_extract(s.outcome,'$.status')='accepted' \
          AND json_extract(s.outcome,'$.order_id')=orders.order_id)";
 pub(crate) const DELETE_ORDER: &str = "DELETE FROM orders WHERE account=?1 AND order_id=?2";
 /// An order's observed activities are keyed `{order_id}:{digest}`; `;`
@@ -87,6 +92,8 @@ const PRUNE_RELEASED_RESERVATIONS: &str = "DELETE FROM reservations WHERE state=
        AND (s.outcome IS NULL OR s.created_at>=?1))";
 const SELECT_AUDIT_PAGE: &str = "SELECT sequence,at,kind,subject,payload,prev_hash,hash FROM audit \
      WHERE sequence>?1 ORDER BY sequence LIMIT ?2";
+const SELECT_AUDIT_RANGE: &str = "SELECT sequence,at,kind,subject,payload,prev_hash,hash FROM audit \
+     WHERE sequence>?1 AND sequence<=?2 ORDER BY sequence";
 /// Resolved submissions older than `?1` whose audit trail is exported through
 /// `?2`, hold no reservation, and are rejected/reconciled or whose broker
 /// order reached a terminal status.
@@ -112,7 +119,63 @@ pub(crate) const SELECT_RECONCILIATION_TARGETS: &str = "SELECT order_id FROM ord
          WHERE o.account=s.account AND o.order_id=json_extract(s.outcome,'$.order_id') \
            AND json_extract(o.payload,'$.status') \
              IN ('FILLED','CANCELED','REJECTED','EXPIRED','REPLACED'))";
-const OPERATOR_HALT_KEY: &str = "operator_halt";
+pub(crate) const OPERATOR_HALT_KEY: &str = "operator_halt";
+
+fn map_audit_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(i64, i64, String, String, String, String, String)> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+    ))
+}
+
+fn finish_audit_row(
+    row: rusqlite::Result<(i64, i64, String, String, String, String, String)>,
+) -> Result<AuditEvent> {
+    let (sequence, at, kind, subject, payload, prev_hash, hash) = row.map_err(sql)?;
+    Ok(AuditEvent {
+        sequence,
+        at,
+        kind,
+        subject,
+        payload: serde_json::from_str(&payload)?,
+        prev_hash,
+        hash,
+    })
+}
+
+pub(crate) fn query_audit_page(
+    conn: &rusqlite::Connection,
+    after: i64,
+    limit: u32,
+) -> Result<Vec<AuditEvent>> {
+    let mut stmt = conn.prepare(SELECT_AUDIT_PAGE).map_err(sql)?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![after, limit.clamp(1, 10000)],
+            map_audit_row,
+        )
+        .map_err(sql)?;
+    rows.map(finish_audit_row).collect()
+}
+
+pub(crate) fn query_audit_range(
+    conn: &rusqlite::Connection,
+    after: i64,
+    through: i64,
+) -> Result<Vec<AuditEvent>> {
+    let mut stmt = conn.prepare(SELECT_AUDIT_RANGE).map_err(sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params![after, through], map_audit_row)
+        .map_err(sql)?;
+    rows.map(finish_audit_row).collect()
+}
 
 /// Whether `id` can name a broker order. Schwab's order IDs, and the paper
 /// venue's, are whole numbers that fit in a `u64`, and `id` must be one
@@ -696,36 +759,7 @@ impl OrderJournal {
     /// Ordered, bounded pages for an external immutable audit sink.
     pub async fn audit_page(&self, after: i64, limit: u32) -> Result<Vec<AuditEvent>> {
         self.database
-            .run(move |conn| {
-                let mut stmt = conn.prepare(SELECT_AUDIT_PAGE).map_err(sql)?;
-                let rows = stmt
-                    .query_map(rusqlite::params![after, limit.clamp(1, 10000)], |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get::<_, String>(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                        ))
-                    })
-                    .map_err(sql)?;
-                rows.map(|row| {
-                    let (sequence, at, kind, subject, payload, prev_hash, hash) =
-                        row.map_err(sql)?;
-                    Ok(AuditEvent {
-                        sequence,
-                        at,
-                        kind,
-                        subject,
-                        payload: serde_json::from_str(&payload)?,
-                        prev_hash,
-                        hash,
-                    })
-                })
-                .collect()
-            })
+            .run(move |conn| query_audit_page(conn, after, limit))
             .await
     }
     /// Check the audit table's hash chain end to end and report where it

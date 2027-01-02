@@ -1532,7 +1532,7 @@ async fn a_clock_step_back_delays_requests_by_a_window_at_most() {
     assert_eq!(db.quota("credential", 2, 2).await.unwrap(), Duration::ZERO);
     // As if the clock had been ten minutes ahead when two attempts were made.
     let ahead = common::now_ms(db) + 600_000;
-    let connection = rusqlite::Connection::open(journal.path()).unwrap();
+    let connection = rusqlite::Connection::open(db.quota_db_path()).unwrap();
     connection
         .execute(
             "INSERT INTO quota VALUES('credential',?1),('credential',?1)",
@@ -1561,7 +1561,7 @@ async fn the_wait_lasts_until_the_window_is_below_its_cap() {
     let db = journal.database();
     assert_eq!(db.quota("credential", 2, 2).await.unwrap(), Duration::ZERO);
     let now = common::now_ms(db);
-    let connection = rusqlite::Connection::open(journal.path()).unwrap();
+    let connection = rusqlite::Connection::open(db.quota_db_path()).unwrap();
     connection
         .execute_batch(&format!(
             "DELETE FROM quota;
@@ -2582,4 +2582,147 @@ async fn approval_digest_validation_and_refund_hardening() {
             .as_deref(),
         Some(lower3.as_str())
     );
+}
+
+#[tokio::test]
+async fn replacement_fails_closed_when_replaced_order_is_missing_terminal_invalid_or_partially_filled()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = common::stopped_journal(dir.path().join("replace.json"));
+    let base = json!({
+        "currentBalances": {"availableFunds": 50_000},
+        "positions": [{"longQuantity": 100, "instrument": {"symbol": "AAPL", "assetType": "EQUITY"}}]
+    });
+    let risk = risk(&journal, limits());
+    let moved = order("SELL", "AAPL", 10, "135");
+
+    // Missing replaced order fails closed with BaselineStale.
+    baseline(&journal, base.clone(), vec![]).await;
+    assert!(matches!(
+        risk.reserve_replacement("A", "rep-missing", &moved, "10")
+            .await,
+        Err(rustyschwab::Error::BaselineStale { .. })
+    ));
+
+    // Terminal replaced order fails closed with RiskDenied.
+    baseline(
+        &journal,
+        base.clone(),
+        vec![json!({
+            "orderId": 11, "status": "FILLED", "orderStrategyType": "SINGLE",
+            "orderType": "LIMIT", "quantity": 10, "filledQuantity": 10, "remainingQuantity": 0,
+            "price": 135, "orderLegCollection": [{"instruction": "SELL", "quantity": 10,
+                "instrument": {"assetType": "EQUITY", "symbol": "AAPL"}}]
+        })],
+    )
+    .await;
+    assert!(matches!(
+        risk.reserve_replacement("A", "rep-term", &moved, "11")
+            .await,
+        Err(rustyschwab::Error::RiskDenied(_))
+    ));
+
+    // Missing/inconsistent filledQuantity/remainingQuantity fails closed with RiskDenied.
+    baseline(
+        &journal,
+        base.clone(),
+        vec![json!({
+            "orderId": 12, "status": "WORKING", "orderStrategyType": "SINGLE",
+            "orderType": "LIMIT", "quantity": 10, "filledQuantity": 2, "remainingQuantity": 9,
+            "price": 135, "orderLegCollection": [{"instruction": "SELL", "quantity": 10,
+                "instrument": {"assetType": "EQUITY", "symbol": "AAPL"}}]
+        })],
+    )
+    .await;
+    assert!(matches!(
+        risk.reserve_replacement("A", "rep-bad-qty", &moved, "12")
+            .await,
+        Err(rustyschwab::Error::RiskDenied(_))
+    ));
+
+    // Partially filled replaced order fails closed with BaselineStale.
+    baseline(
+        &journal,
+        base,
+        vec![json!({
+            "orderId": 13, "status": "WORKING", "orderStrategyType": "SINGLE",
+            "orderType": "LIMIT", "quantity": 10, "filledQuantity": 4, "remainingQuantity": 6,
+            "price": 135, "orderLegCollection": [{"instruction": "SELL", "quantity": 10,
+                "instrument": {"assetType": "EQUITY", "symbol": "AAPL"}}]
+        })],
+    )
+    .await;
+    assert!(matches!(
+        risk.reserve_replacement("A", "rep-partial", &moved, "13")
+            .await,
+        Err(rustyschwab::Error::BaselineStale { .. })
+    ));
+}
+
+#[tokio::test]
+async fn revoke_approval_rejects_blank_operator_and_legacy_refund_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = common::stopped_journal(dir.path().join("revoke.json"));
+    let digest = "a".repeat(64);
+    for blank in ["", "   ", "\t\n"] {
+        assert!(matches!(
+            journal.revoke_approval(&digest, blank).await,
+            Err(rustyschwab::Error::InvalidParameter(_))
+        ));
+    }
+
+    let id = journal
+        .begin_once(
+            "A",
+            "place_order",
+            json!({"tag": "leg-1"}),
+            Some(digest.clone()),
+        )
+        .await
+        .unwrap();
+    journal
+        .finish(&id, SubmissionOutcome::Rejected)
+        .await
+        .unwrap();
+    // Simulate a legacy schema lacking the `armed` column.
+    let conn = rusqlite::Connection::open(journal.path()).unwrap();
+    conn.execute("ALTER TABLE submissions DROP COLUMN armed", [])
+        .unwrap();
+    drop(conn);
+    let err = journal.refund_approval(&id).await.unwrap_err();
+    assert!(
+        matches!(err, rustyschwab::Error::InvalidParameter(_)),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn prune_history_keeps_terminal_orders_referenced_by_unpruned_accepted_submissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = common::stopped_journal(dir.path().join("prune_ref.json"));
+    let id = journal
+        .begin("A", "place_order", json!({"tag": "kept"}))
+        .await
+        .unwrap();
+    journal
+        .finish(
+            &id,
+            SubmissionOutcome::Accepted {
+                order_id: Some("55".into()),
+            },
+        )
+        .await
+        .unwrap();
+    baseline(
+        &journal,
+        json!({}),
+        vec![json!({"orderId": 55, "status": "FILLED", "tag": "kept"})],
+    )
+    .await;
+    let future = common::now_ms(journal.database()) + 1;
+    assert_eq!(journal.prune_history(future).await.unwrap(), 0);
+    // Once the accepted submission itself is pruned, the terminal order may be pruned.
+    let through = journal.verify_audit().await.unwrap().last_sequence.unwrap();
+    assert_eq!(journal.prune_resolved(future, through).await.unwrap(), 1);
+    assert_eq!(journal.prune_history(future).await.unwrap(), 1);
 }

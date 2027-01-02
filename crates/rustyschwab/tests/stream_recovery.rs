@@ -614,7 +614,38 @@ async fn replay_delivers_its_snapshots_and_drops_a_refused_service() {
 #[tokio::test]
 async fn replay_keeps_service_on_transient_error_24() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (client, _dir) = client(format!("ws://{}", listener.local_addr().unwrap()), 64);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokens.json");
+    FileTokenStore::new(path.clone())
+        .save(&TokenSet::new(
+            "access".into(),
+            "refresh".into(),
+            "".into(),
+            "Bearer".into(),
+            1800,
+            "".into(),
+            jiff::Timestamp::now(),
+        ))
+        .unwrap();
+    let auth = AuthManager::new(OAuthConfig {
+        app_key: "k".repeat(32),
+        app_secret: "s".repeat(16),
+        tokens_file: path,
+        token_store_kind: TokenStoreKind::File,
+        auto_refresh: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut cfg = StreamConfig {
+        websocket_url: format!("ws://{}", listener.local_addr().unwrap()),
+        channel_kind: ChannelKind::Bounded(64),
+        ..Default::default()
+    };
+    cfg.reconnect.initial_backoff = Duration::from_millis(10);
+    cfg.reconnect.max_backoff = Duration::from_millis(20);
+    cfg.reconnect.max_retries = Some(3);
+    let client = StreamClient::new(cfg, auth, StreamerIdentity::new("customer", "correl")).unwrap();
+    let (saw_24_tx, saw_24_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let mut ws = login(&listener).await;
         let req = request(&mut ws).await;
@@ -624,11 +655,23 @@ async fn replay_keeps_service_on_transient_error_24() {
         .await
         .unwrap();
         drop(ws);
+        // First reconnect: transient failure 24 must fail reconnect without marking ready.
         let mut ws = login(&listener).await;
         let chart = request(&mut ws).await;
         assert_eq!(chart["requests"][0]["service"], "CHART_EQUITY");
         ws.send(Message::Text(
             json!({"response":[ack(&chart,24)]}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        let _ = saw_24_tx.send(());
+        drop(ws);
+        // Second reconnect: ack succeeds (code 26), stream finally becomes ready.
+        let mut ws = login(&listener).await;
+        let chart = request(&mut ws).await;
+        assert_eq!(chart["requests"][0]["service"], "CHART_EQUITY");
+        ws.send(Message::Text(
+            json!({"response":[ack(&chart,26)]}).to_string().into(),
         ))
         .await
         .unwrap();
@@ -640,20 +683,34 @@ async fn replay_keeps_service_on_transient_error_24() {
         .subscribe(StreamService::ChartEquity, vec!["AAPL".into()])
         .await
         .unwrap();
+    saw_24_rx.await.unwrap();
+    // While transient error 24 keeps failing replay, subscription is retained
+    // and stream must NOT claim ready for the unacknowledged session.
+    assert!(
+        client
+            .confirmed_subscriptions()
+            .contains_key("CHART_EQUITY")
+    );
+    // Wait for the retry reconnect that gets code 26 to become ready.
+    let mut saw_unready = false;
+    let mut ready_gen = None;
     tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let StreamMessage::Response(response) = rx.recv().await.unwrap()
-                && response
-                    .response
-                    .iter()
-                    .any(|r| r.service == "CHART_EQUITY" && r.content.code == 24)
-            {
-                break;
+        while let Some(msg) = rx.recv().await {
+            if let StreamMessage::State(state) = msg {
+                if !state.ready && state.generation >= 2 {
+                    saw_unready = true;
+                }
+                if state.ready && state.generation >= 3 {
+                    ready_gen = Some(state.generation);
+                    break;
+                }
             }
         }
     })
     .await
     .unwrap();
+    assert!(saw_unready, "session must remain not-ready on transient 24");
+    assert!(ready_gen.is_some(), "retry reconnect must recover to ready");
     assert!(
         client
             .confirmed_subscriptions()
@@ -864,4 +921,168 @@ async fn a_second_login_denial_much_later_is_retried_too() {
     client.disconnect().await;
     server.abort();
     tokens.verify().await;
+}
+
+#[tokio::test]
+async fn combined_stream_frame_dispatches_response_notify_and_data_in_order() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, _dir) = client(format!("ws://{}", listener.local_addr().unwrap()), 64);
+    let server = tokio::spawn(async move {
+        let mut ws = login(&listener).await;
+        let req = request(&mut ws).await;
+        // Single combined frame carrying response, notify, and data together.
+        let combined = json!({
+            "response": [ack(&req, 26)],
+            "notify": [{"heartbeat": "123"}],
+            "data": [{
+                "service": "LEVELONE_EQUITIES",
+                "timestamp": 1,
+                "command": "SUBS",
+                "content": [{"key": "AAPL", "1": 100.0}]
+            }]
+        });
+        ws.send(Message::Text(combined.to_string().into()))
+            .await
+            .unwrap();
+        let _ = ws.next().await;
+    });
+    client.connect().await.unwrap();
+    let mut rx = client.get_receiver().unwrap();
+    client
+        .subscribe(StreamService::LeveloneEquities, vec!["AAPL".into()])
+        .await
+        .unwrap();
+    let mut order = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while order.len() < 3 {
+            match rx.recv().await.unwrap() {
+                StreamMessage::Response(_) => order.push("response"),
+                StreamMessage::Notify(_) => order.push("notify"),
+                StreamMessage::Data(_) => order.push("data"),
+                StreamMessage::State(_) => {}
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(order, vec!["response", "notify", "data"]);
+    client.disconnect().await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn login_transient_code_returns_connection_failed_not_auth_failed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, _dir) = client(format!("ws://{}", listener.local_addr().unwrap()), 16);
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let req = request(&mut ws).await;
+        ws.send(Message::Text(
+            json!({"response":[ack(&req, 11)]}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    });
+    let err = client.connect().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            rustyschwab::Error::Stream(rustyschwab::error::StreamError::ConnectionFailed(_))
+        ),
+        "expected ConnectionFailed for transient login code 11, got {err:?}"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_followed_immediately_by_connect_succeeds_without_lease_busy() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, _dir) = client(format!("ws://{}", listener.local_addr().unwrap()), 16);
+    let server = tokio::spawn(async move {
+        let _ws1 = login(&listener).await;
+        let _ws2 = login(&listener).await;
+        std::future::pending::<()>().await;
+    });
+    client.connect().await.unwrap();
+    client.disconnect().await;
+    client.connect().await.unwrap();
+    client.disconnect().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn streamer_info_provider_refreshes_on_reconnect_and_validates_url() {
+    use rustyschwab::{auth::OAuthConfig, config::StreamConfig, types::accounts::StreamerInfo};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let u1 = format!("ws://{}", l1.local_addr().unwrap());
+    let u2 = format!("ws://{}", l2.local_addr().unwrap());
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let calls_cb = calls.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokens.json");
+    FileTokenStore::new(path.clone())
+        .save(&TokenSet::new(
+            "access".into(),
+            "refresh".into(),
+            "".into(),
+            "Bearer".into(),
+            1800,
+            "".into(),
+            jiff::Timestamp::now(),
+        ))
+        .unwrap();
+    let auth = rustyschwab::auth::AuthManager::new(OAuthConfig {
+        app_key: "12345678901234567890123456789012".into(),
+        app_secret: "1234567890123456".into(),
+        tokens_file: path,
+        token_store_kind: rustyschwab::auth::TokenStoreKind::File,
+        auto_refresh: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut cfg = StreamConfig::default();
+    cfg.set_socket_url(&u1).unwrap();
+    cfg.reconnect.initial_backoff = Duration::from_millis(20);
+    cfg.reconnect.max_backoff = Duration::from_millis(50);
+    let client = rustyschwab::StreamClient::builder()
+        .config(cfg)
+        .auth_manager(auth)
+        .streamer_info_provider(move || {
+            let n = calls_cb.fetch_add(1, Ordering::SeqCst);
+            let url = if n == 0 { u1.clone() } else { u2.clone() };
+            async move {
+                let info: StreamerInfo = serde_json::from_value(json!({
+                    "streamerSocketUrl": url,
+                    "schwabClientCustomerId": "cust",
+                    "schwabClientCorrelId": "correl",
+                    "schwabClientChannel": "N9",
+                    "schwabClientFunctionId": "APIAPP"
+                }))
+                .unwrap();
+                Ok(info)
+            }
+        })
+        .build()
+        .unwrap();
+    let server = tokio::spawn(async move {
+        let ws1 = login(&l1).await;
+        drop(ws1);
+        let _ws2 = login(&l2).await;
+        std::future::pending::<()>().await;
+    });
+    client.connect().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while calls.load(Ordering::SeqCst) < 2 || !client.status().ready {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client.disconnect().await;
+    server.abort();
 }

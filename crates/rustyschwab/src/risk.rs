@@ -578,6 +578,65 @@ impl PortfolioRisk {
                         }
                     }
                 };
+                if let Some(replaced_id) = replaces.as_deref() {
+                    let payload: Option<String> = tx
+                        .query_row(
+                            "SELECT payload FROM orders WHERE account=?1 AND order_id=?2",
+                            rusqlite::params![account, replaced_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(sql)?;
+                    let payload = payload.ok_or_else(|| {
+                        stale("Replaced order is missing from the local order store")
+                    })?;
+                    let replaced_order: serde_json::Value = serde_json::from_str(&payload)?;
+                    let status = replaced_order
+                        .get("status")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            Error::RiskDenied("Replaced order lacks a valid status".into())
+                        })?;
+                    if matches!(
+                        status,
+                        "FILLED" | "CANCELED" | "REJECTED" | "EXPIRED" | "REPLACED"
+                    ) {
+                        return Err(Error::RiskDenied("Replaced order is already terminal".into()));
+                    }
+                    let total = decimal(replaced_order.get("quantity"))
+                        .or_else(|| {
+                            decimal(replaced_order.pointer("/orderLegCollection/0/quantity"))
+                        })
+                        .ok_or_else(|| {
+                            Error::RiskDenied("Replaced order lacks a valid quantity".into())
+                        })?;
+                    let filled = decimal(replaced_order.get("filledQuantity")).ok_or_else(|| {
+                        Error::RiskDenied("Replaced order lacks a valid filledQuantity".into())
+                    })?;
+                    let remaining =
+                        decimal(replaced_order.get("remainingQuantity")).ok_or_else(|| {
+                            Error::RiskDenied(
+                                "Replaced order lacks a valid remainingQuantity".into(),
+                            )
+                        })?;
+                    if total <= Decimal::ZERO
+                        || filled < Decimal::ZERO
+                        || filled > total
+                        || remaining < Decimal::ZERO
+                        || remaining > total
+                        || filled.checked_add(remaining) != Some(total)
+                    {
+                        return Err(Error::RiskDenied(
+                            "Replaced order has inconsistent filledQuantity/remainingQuantity"
+                                .into(),
+                        ));
+                    }
+                    if filled > Decimal::ZERO {
+                        return Err(stale(
+                            "Replaced order has partial fills; reconcile account baseline before replacing",
+                        ));
+                    }
+                }
                 let invalid = || Error::Storage("Invalid risk reservation".into());
                 let mut outstanding = Outstanding::default();
                 let mut stmt = tx.prepare(SELECT_OTHER_HELD_RESERVATIONS).map_err(sql)?;

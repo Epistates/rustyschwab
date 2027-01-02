@@ -105,11 +105,25 @@ async fn transactions_join_types_with_commas() {
         .and(path("/trader/v1/accounts/HASH/transactions"))
         .and(query_param("startDate", "2025-01-01T00:00:00.000Z"))
         .and(query_param("endDate", "2025-01-31T00:00:00.000Z"))
-        .and(query_param("types", "TRADE,DIVIDEND_OR_INTEREST"))
+        .and(query_param("types", "TRADE"))
         .and(query_param("symbol", "AAPL"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
-            "activityId": 1, "type": "TRADE", "transferItems": []
-        }])))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "activityId": 1, "type": "TRADE", "transferItems": [] },
+            { "activityId": 2, "type": "TRADE", "transferItems": [] }
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/trader/v1/accounts/HASH/transactions"))
+        .and(query_param("startDate", "2025-01-01T00:00:00.000Z"))
+        .and(query_param("endDate", "2025-01-31T00:00:00.000Z"))
+        .and(query_param("types", "DIVIDEND_OR_INTEREST"))
+        .and(query_param("symbol", "AAPL"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "activityId": 2, "type": "TRADE", "transferItems": [] },
+            { "activityId": 3, "type": "DIVIDEND_OR_INTEREST", "transferItems": [] }
+        ])))
         .expect(1)
         .mount(&server)
         .await;
@@ -129,7 +143,12 @@ async fn transactions_join_types_with_commas() {
         )
         .await
         .unwrap();
+    assert_eq!(transactions.len(), 3);
     assert_eq!(transactions[0].type_, Some(TransactionType::Trade));
+    assert_eq!(
+        transactions[2].type_,
+        Some(TransactionType::DividendOrInterest)
+    );
 }
 
 #[tokio::test]

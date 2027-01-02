@@ -136,7 +136,7 @@ async fn default_breaker_recovers_after_sequential_successful_probes() {
             .call(|| async { Err::<(), _>(Error::ConnectionClosed) })
             .await;
     }
-    assert_eq!(breaker.state(), CircuitState::Open);
+    assert_eq!(breaker.state(), CircuitState::HalfOpen);
     assert!(breaker.call(|| async { Ok(()) }).await.is_ok());
     assert!(breaker.call(|| async { Ok(()) }).await.is_ok());
     for _ in 0..10 {
@@ -1646,4 +1646,129 @@ async fn a_cancel_is_sent_through_an_open_breaker_and_never_retried() {
     let error = client.cancel_order("hash", "42").await.unwrap_err();
     assert!(!matches!(error, Error::CircuitOpen), "{error:?}");
     server.verify().await;
+}
+
+#[tokio::test]
+async fn working_orders_bypasses_open_breaker_unions_targets_and_skips_cancelable_children() {
+    use rustyschwab::broker::TradingBackend;
+    use serde_json::json;
+    let server = MockServer::start().await;
+    // Trip the circuit breaker using a failing read endpoint.
+    Mock::given(method("GET"))
+        .and(path("/trader/v1/accounts/accountNumbers"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/trader/v1/accounts/hash/orders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "orderId": 100, "status": "WORKING", "cancelable": true,
+                "childOrderStrategies": [
+                    {"orderId": 101, "status": "WORKING", "cancelable": true}
+                ]
+            },
+            {
+                "orderId": 200, "status": "FILLED", "cancelable": false,
+                "childOrderStrategies": [
+                    {"orderId": 201, "status": "WORKING", "cancelable": true}
+                ]
+            }
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/trader/v1/accounts/hash/orders/999"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "orderId": 999, "status": "WORKING", "cancelable": true
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (client, _dir, _) = common::mock_client_with(&server, false, |config| {
+        config.client.circuit_breaker.failure_threshold = 1;
+        config.client.retry.max_retries = 0;
+    });
+    client
+        .execution_store()
+        .track_order("hash", "999")
+        .await
+        .unwrap();
+    assert!(client.get_account_numbers().await.is_err());
+    assert_eq!(client.circuit_state(), CircuitState::Open);
+    let mut ids = client.working_orders("hash").await.unwrap();
+    ids.sort();
+    // 100 collected without descending into 101; 200 terminal so descended to 201; 999 unioned from targets.
+    assert_eq!(ids, vec!["100", "201", "999"]);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn submission_408_and_unexpected_status_are_unknown_and_half_open_probe_records_post_transition_gen()
+ {
+    use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    for status in [408u16, 409u16, 502u16] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/trader/v1/accounts/hash/orders"))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (client, _dir, _) = common::mock_client_with(&server, false, |config| {
+            config.client.retry.max_retries = 0;
+        });
+        let err = client
+            .place_order("hash", &limit_order())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::SubmissionUnknown { .. }),
+            "HTTP {status} must be SubmissionUnknown, got {err:?}"
+        );
+        server.verify().await;
+    }
+
+    // Half-open probe timeout records against post-transition generation and re-opens breaker.
+    let server = MockServer::start().await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_cb = hits.clone();
+    Mock::given(method("GET"))
+        .and(path("/trader/v1/accounts/accountNumbers"))
+        .respond_with(move |_: &wiremock::Request| {
+            if hits_cb.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([]))
+                    .set_delay(Duration::from_millis(250))
+            }
+        })
+        .mount(&server)
+        .await;
+    let (client, _dir, _) = common::mock_client_with(&server, false, |config| {
+        config.client.circuit_breaker.failure_threshold = 1;
+        config.client.circuit_breaker.open_duration = Duration::from_millis(30);
+        config.client.timeout = Duration::from_millis(100);
+        config.client.retry.max_retries = 0;
+    });
+    assert!(client.get_account_numbers().await.is_err());
+    assert_eq!(client.circuit_state(), CircuitState::Open);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(client.circuit_state(), CircuitState::HalfOpen);
+    let err = client.get_account_numbers().await.unwrap_err();
+    assert!(
+        matches!(err, Error::Timeout { .. } | Error::Network(_)),
+        "expected Timeout/Network on slow half-open probe, got {err:?}"
+    );
+    assert_eq!(
+        client.circuit_state(),
+        CircuitState::Open,
+        "timed-out HalfOpen probe must re-open the breaker"
+    );
 }

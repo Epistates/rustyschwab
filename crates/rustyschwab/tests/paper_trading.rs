@@ -1362,7 +1362,7 @@ fn feed_requires_realtime_identity_side_timestamps_and_explicit_size_units() {
         ..
     } = event
     {
-        assert_eq!(source_at_ms, 100);
+        assert_eq!(source_at_ms, 101);
         assert_eq!(bid_size, d("200"));
         assert_eq!(ask_size, d("300"));
     } else {
@@ -1802,4 +1802,264 @@ async fn pending_cash_coalesces_and_zero_positions_are_pruned() {
     assert_eq!(snap.ledger.pending_cash.len(), 1);
     assert!(!snap.ledger.positions.contains_key("ABC"));
     b.verify_integrity().await.unwrap();
+}
+
+#[tokio::test]
+async fn submit_with_daily_loss_requires_complete_mark_and_halts_on_breach() {
+    let mut cfg = config();
+    cfg.accounts
+        .get_mut("paper-test")
+        .unwrap()
+        .limits
+        .max_daily_loss = Some(d("5"));
+    let (_dir, b) = configured_setup(cfg).await;
+    b.place_order("paper-test", &order("dl-buy", "BUY", "2", "11"))
+        .await
+        .unwrap();
+    b.apply(quote(3, 200, "10.00", "10.01", "2")).await.unwrap();
+    // Drop below daily loss cap (loss = ~20.02 - 14.00 = 6.02 > 5.00);
+    // submit must trip halt and return Halted even before another event?
+    // Apply a quote that breaches cap, clear halt, then submit must re-trip!
+    b.apply(quote(4, 300, "7.00", "7.01", "2")).await.unwrap();
+    assert!(b.operator_halt().await.unwrap().is_some());
+    b.clear_operator_halt("ops").await.unwrap();
+    let err = b
+        .place_order("paper-test", &order("dl-buy-2", "BUY", "1", "8"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Halted(_)), "{err:?}");
+    assert!(b.operator_halt().await.unwrap().is_some());
+
+    // With held position unmarkable (disconnected, only ABC re-quoted while XYZ held),
+    // submit fails closed with BaselineStale.
+    let mut cfg2 = config();
+    cfg2.accounts
+        .get_mut("paper-test")
+        .unwrap()
+        .limits
+        .max_daily_loss = Some(d("100"));
+    let (_dir2, b2) = configured_setup(cfg2).await;
+    b2.apply(PaperEvent {
+        sequence: 3,
+        at_ms: 200,
+        kind: PaperEventKind::Quote {
+            symbol: "XYZ".into(),
+            source_at_ms: 200,
+            bid: d("10"),
+            ask: d("10.01"),
+            bid_size: d("10"),
+            ask_size: d("10"),
+        },
+    })
+    .await
+    .unwrap();
+    b2.place_order("paper-test", &order("buy-abc", "BUY", "1", "11"))
+        .await
+        .unwrap();
+    b2.apply(quote(4, 300, "10.00", "10.01", "10"))
+        .await
+        .unwrap();
+    // Disconnect clears both quotes; re-quote only XYZ so held ABC cannot be marked.
+    b2.apply(PaperEvent {
+        sequence: 5,
+        at_ms: 400,
+        kind: PaperEventKind::Disconnect,
+    })
+    .await
+    .unwrap();
+    b2.apply(PaperEvent {
+        sequence: 6,
+        at_ms: 500,
+        kind: PaperEventKind::Quote {
+            symbol: "XYZ".into(),
+            source_at_ms: 500,
+            bid: d("10"),
+            ask: d("10.01"),
+            bid_size: d("10"),
+            ask_size: d("10"),
+        },
+    })
+    .await
+    .unwrap();
+    let mut xyz_order = order("buy-xyz", "BUY", "1", "11");
+    xyz_order.order_leg_collection[0].instrument.symbol = "XYZ".into();
+    let err = b2.place_order("paper-test", &xyz_order).await.unwrap_err();
+    assert!(matches!(err, Error::BaselineStale { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn gap_down_sell_stop_rebases_collar_and_partial_collar_breach_cancels() {
+    let mut cfg = config();
+    cfg.market_collar_bps = d("100"); // 1%
+    let (_dir, b) = configured_setup(cfg).await;
+    b.place_order("paper-test", &order("seed", "BUY", "4", "11"))
+        .await
+        .unwrap();
+    b.apply(quote(3, 200, "10.00", "10.01", "4")).await.unwrap();
+    b.apply(quote(4, 250, "100.00", "100.01", "4"))
+        .await
+        .unwrap();
+    // Protective sell stop at 95 on a gap down to 80 must rebase and execute.
+    let stop_sell: OrderRequest = serde_json::from_value(json!({
+        "orderStrategyType": "SINGLE",
+        "orderType": "STOP",
+        "stopPrice": "95",
+        "session": "NORMAL",
+        "duration": "DAY",
+        "tag": "stop-gap",
+        "orderLegCollection": [{
+            "instruction": "SELL",
+            "quantity": "2",
+            "instrument": {"symbol": "ABC", "assetType": "EQUITY"}
+        }]
+    }))
+    .unwrap();
+    let id = b
+        .place_order("paper-test", &stop_sell)
+        .await
+        .unwrap()
+        .order_id
+        .unwrap();
+    // Trigger on gap down to 80; fills on the following event at 80.
+    b.apply(quote(5, 300, "80.00", "80.10", "10"))
+        .await
+        .unwrap();
+    b.apply(quote(6, 400, "80.00", "80.10", "10"))
+        .await
+        .unwrap();
+    let filled = b.get_order("paper-test", &id).await.unwrap();
+    assert_eq!(filled.status, PaperOrderStatus::Filled);
+
+    // Partially filled market order breaching collar ends as Canceled (not Rejected).
+    let market_sell: OrderRequest = serde_json::from_value(json!({
+        "orderStrategyType": "SINGLE",
+        "orderType": "MARKET",
+        "session": "NORMAL",
+        "duration": "DAY",
+        "tag": "mkt-partial",
+        "orderLegCollection": [{
+            "instruction": "SELL",
+            "quantity": "2",
+            "instrument": {"symbol": "ABC", "assetType": "EQUITY"}
+        }]
+    }))
+    .unwrap();
+    let mkt_id = b
+        .place_order("paper-test", &market_sell)
+        .await
+        .unwrap()
+        .order_id
+        .unwrap();
+    b.apply(quote(7, 500, "80.00", "80.10", "1")).await.unwrap();
+    b.apply(quote(8, 600, "70.00", "70.10", "10"))
+        .await
+        .unwrap();
+    let mkt = b.get_order("paper-test", &mkt_id).await.unwrap();
+    assert_eq!(mkt.filled_quantity, d("1"));
+    assert_eq!(mkt.status, PaperOrderStatus::Canceled);
+}
+
+#[tokio::test]
+async fn cancel_due_at_session_close_beats_day_expiry_and_read_only_readiness_works() {
+    let mut cfg = config();
+    cfg.cancel_latency_ms = 100;
+    let (dir, b) = configured_setup(cfg.clone()).await;
+    let id = b
+        .place_order("paper-test", &order("cxl-day", "BUY", "1", "10"))
+        .await
+        .unwrap()
+        .order_id
+        .unwrap();
+    b.cancel_order("paper-test", &id).await.unwrap();
+    // Session closes at t=200 (when cancel_at_ms=200 is due): Canceled wins over Expired.
+    b.apply(PaperEvent {
+        sequence: 3,
+        at_ms: 200,
+        kind: PaperEventKind::Session {
+            session_id: "session-1".into(),
+            open: false,
+        },
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        b.get_order("paper-test", &id).await.unwrap().status,
+        PaperOrderStatus::Canceled
+    );
+
+    // Read-only readiness and operator_halt never touch write.lock.
+    let db_path = b.order_journal().path().to_path_buf();
+    let lock_path = db_path.with_extension("write.lock");
+    drop(b);
+    let _ = std::fs::remove_file(&lock_path);
+    let _keep = dir;
+    let ro = PaperBroker::open_read_only(cfg, &db_path).await.unwrap();
+    let _ = ro.operator_halt().await.unwrap();
+    let _ = ro.readiness(&["paper-test".into()], 5000).await.unwrap();
+    assert!(
+        !lock_path.exists(),
+        "read-only readiness/operator_halt must not touch write.lock"
+    );
+}
+
+#[tokio::test]
+async fn wall_submit_reject_fault_does_not_persist_mutated_clock_at_ms() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.clock = PaperClockMode::Wall;
+    let b = PaperBroker::open(dir.path().join("wall.json"), cfg)
+        .await
+        .unwrap();
+    let now = jiff::Timestamp::now().as_millisecond();
+    b.apply(PaperEvent {
+        sequence: 1,
+        at_ms: now,
+        kind: PaperEventKind::Session {
+            session_id: "s-wall".into(),
+            open: true,
+        },
+    })
+    .await
+    .unwrap();
+    b.apply(PaperEvent {
+        sequence: 2,
+        at_ms: now,
+        kind: PaperEventKind::Quote {
+            symbol: "ABC".into(),
+            source_at_ms: now,
+            bid: d("10.00"),
+            ask: d("10.01"),
+            bid_size: d("10"),
+            ask_size: d("10"),
+        },
+    })
+    .await
+    .unwrap();
+    b.apply(PaperEvent {
+        sequence: 3,
+        at_ms: now,
+        kind: PaperEventKind::Fault {
+            fault: PaperFault::RejectNext,
+        },
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    assert!(
+        b.place_order("paper-test", &order("fault-rej", "BUY", "1", "11"))
+            .await
+            .is_err()
+    );
+    let stored_at: i64 = rusqlite::Connection::open(b.order_journal().path())
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(value, '$.at_ms') FROM meta WHERE key='paper_clock'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        stored_at, now,
+        "submit() must not advance stored paper_clock.at_ms"
+    );
 }

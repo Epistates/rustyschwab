@@ -185,7 +185,6 @@ impl CircuitBreaker {
     }
     /// Like [`call`](Self::call), storing the acquired generation into
     /// `gen_slot` right after `ready()` transitions and acquires the permit.
-    #[allow(dead_code)] // Wired in Wave 2 by `client.rs`.
     pub(crate) async fn call_with_generation<F, Fut, T>(
         &self,
         gen_slot: &std::sync::atomic::AtomicU64,
@@ -242,6 +241,7 @@ impl CircuitBreaker {
     }
     /// Current state-machine generation, used to guard asynchronous
     /// failure accounting such as [`record_unanswered`](Self::record_unanswered).
+    #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {
         self.state.lock().generation
     }

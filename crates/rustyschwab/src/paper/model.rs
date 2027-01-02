@@ -273,6 +273,10 @@ pub(super) struct Clock {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Quote {
     pub source_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bid_source_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_source_at_ms: Option<i64>,
     pub bid: Decimal,
     pub ask: Decimal,
 }

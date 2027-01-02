@@ -113,15 +113,14 @@ async fn deleted_oldest_rows_without_an_anchor_are_found() {
 }
 
 #[tokio::test]
-async fn row_deleted_from_the_tail_leaves_a_gap_the_next_append_exposes() {
+async fn row_deleted_from_the_tail_is_detected_by_sqlite_sequence() {
     let dir = tempfile::tempdir().unwrap();
     let journal = journal_with_events(&dir, 6).await;
     raw(&journal)
         .execute("DELETE FROM audit WHERE sequence=6", [])
         .unwrap();
-    // Nothing follows the deleted row yet, so only a recorded head hash
-    // would reveal it.
-    journal.verify_audit().await.unwrap();
+    let message = broken_at(journal.verify_audit().await.unwrap_err());
+    assert!(message.contains("sequence 6:"), "{message}");
     journal
         .record_event("note", "test", json!({"n": 7}))
         .await
@@ -433,4 +432,28 @@ async fn settings_are_audited_and_namespaced() {
         )
     );
     journal.verify_audit().await.unwrap();
+}
+
+#[tokio::test]
+async fn verify_rejects_rows_at_or_before_anchor_and_missing_sequence_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = journal_with_events(&dir, 5).await;
+    let conn = raw(&journal);
+    let hash_3 = journal.audit_page(2, 1).await.unwrap()[0].hash.clone();
+    conn.execute("INSERT INTO audit_anchor VALUES(1, 3, ?1)", [hash_3])
+        .unwrap();
+    // Rows 1..=3 still exist at or before anchor sequence 3 -> must fail.
+    let err = broken_at(journal.verify_audit().await.unwrap_err());
+    assert!(err.contains("anchor"), "{err}");
+
+    // Without an anchor, a chain whose first row is not sequence 1 must fail
+    // even if its prev_hash is GENESIS_HASH.
+    let dir2 = tempfile::tempdir().unwrap();
+    let j2 = journal_with_events(&dir2, 2).await;
+    let conn2 = raw(&j2);
+    conn2
+        .execute("DELETE FROM audit WHERE sequence=1", [])
+        .unwrap();
+    let err2 = broken_at(j2.verify_audit().await.unwrap_err());
+    assert!(err2.contains("sequence 2:"), "{err2}");
 }

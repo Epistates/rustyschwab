@@ -95,6 +95,10 @@ pub(crate) enum OpClass {
     /// Cancels an order: sent once, and let through an open breaker, since
     /// it only reduces risk.
     Cancel,
+    /// Reads needed for protective controls (such as discovering working
+    /// orders for a kill switch): retried within their deadline, let through
+    /// an open breaker, and admitted from the critical budget share.
+    ProtectiveRead,
 }
 
 /// An operation: the name that labels its metrics, spans and journal
@@ -118,6 +122,12 @@ impl Op {
         Self {
             name,
             class: OpClass::Recovery,
+        }
+    }
+    pub(crate) const fn protective_read(name: &'static str) -> Self {
+        Self {
+            name,
+            class: OpClass::ProtectiveRead,
         }
     }
     const fn submission(name: &'static str) -> Self {
@@ -756,18 +766,21 @@ impl SchwabClient {
         let start = std::time::Instant::now();
         let timeout = self.inner.config.timeout;
         let submission = op.class == OpClass::Submission;
-        // A cancel only ever reduces risk: it must not be refused because
-        // read traffic tripped the breaker, and it is never retried, since
-        // a retry after a cancel that landed answers 4xx and hides it.
-        let protective = op.class == OpClass::Cancel;
+        // Cancels and protective reads only ever serve risk reduction: they
+        // must not be refused because read traffic tripped the breaker.
+        // Cancels are never retried, since a retry after a cancel that landed
+        // answers 4xx and hides it; protective reads are safe GETs and retry.
+        let protective = matches!(op.class, OpClass::Cancel | OpClass::ProtectiveRead);
         // Writes and the reconciliation that keeps the risk baseline fresh
         // keep a share of the request budget reads cannot take.
         let priority = match op.class {
-            OpClass::Submission | OpClass::Cancel => crate::request_budget::Priority::Critical,
+            OpClass::Submission | OpClass::Cancel | OpClass::ProtectiveRead => {
+                crate::request_budget::Priority::Critical
+            }
             OpClass::Recovery => crate::request_budget::Priority::Recovery,
             OpClass::Read => crate::request_budget::Priority::Normal,
         };
-        let attempt_id = uuid::Uuid::new_v4().to_string();
+        let attempt_id = submission.then(|| uuid::Uuid::new_v4().to_string());
         let sent = std::sync::atomic::AtomicBool::new(false);
         let in_flight = std::sync::atomic::AtomicBool::new(false);
         let breaker_generation = std::sync::atomic::AtomicU64::new(0);
@@ -852,16 +865,17 @@ impl SchwabClient {
                         in_flight.store(false, std::sync::atomic::Ordering::Relaxed);
                         outcome
                     };
-                    let result = if protective {
+                    let result = if op.class == OpClass::Cancel {
                         attempt().await
+                    } else if op.class == OpClass::ProtectiveRead {
+                        self.inner
+                            .retry_policy
+                            .execute_until_recording(Some(deadline), &last_failure, attempt)
+                            .await
                     } else {
-                        breaker_generation.store(
-                            self.inner.circuit_breaker.generation(),
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
                         self.inner
                             .circuit_breaker
-                            .call(|| async {
+                            .call_with_generation(&breaker_generation, || async {
                                 if submission {
                                     attempt().await
                                 } else {
@@ -930,13 +944,27 @@ impl SchwabClient {
         }
         .await;
         let result = result.map_err(|e| {
+            let definite_non_acceptance = matches!(
+                e.http_status(),
+                Some(
+                    StatusCode::BAD_REQUEST
+                        | StatusCode::UNAUTHORIZED
+                        | StatusCode::FORBIDDEN
+                        | StatusCode::NOT_FOUND
+                        | StatusCode::METHOD_NOT_ALLOWED
+                        | StatusCode::UNPROCESSABLE_ENTITY
+                        | StatusCode::TOO_MANY_REQUESTS
+                )
+            ) || matches!(e, Error::RateLimit { .. });
             let ambiguous = sent.load(std::sync::atomic::Ordering::Relaxed)
-                && ((e.is_retryable() && !matches!(e, Error::RateLimit { .. }))
-                    || matches!(e, Error::OwnershipLost));
+                && (matches!(e, Error::OwnershipLost)
+                    || matches!(e.http_status(), Some(StatusCode::REQUEST_TIMEOUT))
+                    || (e.http_status().is_some() && !definite_non_acceptance)
+                    || (e.is_retryable() && !matches!(e, Error::RateLimit { .. })));
             if submission && ambiguous {
                 metrics::counter!(crate::metrics::SUBMISSION_UNKNOWN_TOTAL).increment(1);
                 Error::SubmissionUnknown {
-                    attempt_id,
+                    attempt_id: attempt_id.unwrap_or_default(),
                     source: Box::new(e),
                 }
             } else {
@@ -1055,7 +1083,7 @@ impl SchwabClient {
             params.push(("fields", fields));
         }
         let encoded_symbol = urlencoding::encode(symbol);
-        let response: QuotesResponse = self
+        let mut response: QuotesResponse = self
             .request_with_query(
                 Op::read("get_quote_with_options"),
                 Method::GET,
@@ -1066,8 +1094,8 @@ impl SchwabClient {
 
         // The requested symbol should be the exact key; allow the sole
         // entry only when Schwab normalized a single-symbol response key.
-        if let Some(item) = response.quotes.get(symbol) {
-            return Ok(item.clone());
+        if let Some(item) = response.quotes.remove(symbol) {
+            return Ok(item);
         }
         if response.quotes.len() == 1
             && let Some(item) = response.quotes.into_values().next()
@@ -1462,13 +1490,34 @@ impl SchwabClient {
         params: &TransactionsParams,
     ) -> Result<Vec<Transaction>> {
         params.validate()?;
-        self.request_with_query(
-            op,
-            Method::GET,
-            &account_path(account_hash, "/transactions")?,
-            params,
-        )
-        .await
+        let path = account_path(account_hash, "/transactions")?;
+        if params.types.len() <= 1 {
+            return self
+                .request_with_query(op, Method::GET, &path, params)
+                .await;
+        }
+        // Schwab documents `types` as a single value per request; issue one
+        // request per type and merge/deduplicate by `activity_id`.
+        let mut merged = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for kind in &params.types {
+            let single = TransactionsParams {
+                types: vec![*kind],
+                ..params.clone()
+            };
+            let batch: Vec<Transaction> = self
+                .request_with_query(op, Method::GET, &path, &single)
+                .await?;
+            for transaction in batch {
+                if let Some(id) = transaction.activity_id
+                    && !seen.insert(id)
+                {
+                    continue;
+                }
+                merged.push(transaction);
+            }
+        }
+        Ok(merged)
     }
 
     /// Get a specific transaction
@@ -1579,10 +1628,11 @@ pub(crate) fn order_path(account_hash: &str, order_id: &str) -> Result<String> {
 /// segment of the order resource URL, when it is a broker order ID
 /// ([`is_broker_order_id`](crate::execution::is_broker_order_id)).
 fn order_id_from_location(location: &str) -> Option<String> {
-    location
-        .trim_end_matches('/')
+    let path = location.split(['?', '#']).next()?.trim();
+    path.trim_end_matches('/')
         .rsplit('/')
         .next()
+        .map(str::trim)
         .filter(|s| crate::execution::is_broker_order_id(s))
         .map(str::to_string)
 }
@@ -1737,6 +1787,18 @@ mod tests {
         assert_eq!(
             super::order_id_from_location(
                 "https://api.schwabapi.com/trader/v1/accounts/ABC123/orders/456789/"
+            ),
+            Some("456789".to_string())
+        );
+        assert_eq!(
+            super::order_id_from_location(
+                "  https://api.schwabapi.com/trader/v1/accounts/ABC123/orders/456789/?foo=bar#frag  "
+            ),
+            Some("456789".to_string())
+        );
+        assert_eq!(
+            super::order_id_from_location(
+                "https://api.schwabapi.com/trader/v1/accounts/ABC123/orders/456789#frag"
             ),
             Some("456789".to_string())
         );

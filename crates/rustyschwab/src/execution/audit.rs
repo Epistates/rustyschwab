@@ -224,8 +224,10 @@ impl OrderJournal {
                     .optional()
                     .map_err(sql)?
                 } else {
+                    // Fail closed on legacy schemas lacking `armed`: treat as
+                    // possibly dispatched so an approval cannot be refunded.
                     tx.query_row(
-                        "SELECT dedup_key, json_extract(outcome,'$.status'), 0 \
+                        "SELECT dedup_key, json_extract(outcome,'$.status'), 1 \
                          FROM submissions WHERE id=?1",
                         [&id],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -342,9 +344,10 @@ impl OrderJournal {
             .await
     }
     pub async fn revoke_approval(&self, digest: &str, operator: &str) -> Result<()> {
-        if !is_intent_digest(digest) {
+        if operator.trim().is_empty() || !is_intent_digest(digest) {
             return Err(Error::InvalidParameter(
-                "Approval revocation requires a lowercase SHA-256 intent digest".into(),
+                "Approval revocation requires a nonempty operator and a lowercase SHA-256 intent digest"
+                    .into(),
             ));
         }
         let digest = digest.to_owned();

@@ -72,6 +72,10 @@ const SELECT_LINKED_HELD_RESERVATIONS: &str = "SELECT r.id,r.quantity,r.notional
      FROM reservations r JOIN submissions s ON s.id=r.id \
      JOIN orders o ON o.account=s.account AND o.order_id=json_extract(s.outcome,'$.order_id') \
      WHERE r.state='held' AND s.account=?1";
+const SELECT_RISK_RESERVED_AUDIT: &str = "SELECT payload FROM audit \
+     WHERE kind='risk_reserved' AND subject=?1 ORDER BY sequence DESC LIMIT 1";
+const SELECT_LAST_RESERVATION_FILL_AUDIT: &str = "SELECT payload FROM audit \
+     WHERE kind='risk_reservation_filled' AND subject=?1 ORDER BY sequence DESC LIMIT 1";
 const SHRINK_HELD_RESERVATION: &str =
     "UPDATE reservations SET quantity=?1,notional=?2 WHERE id=?3 AND state='held'";
 const SELECT_ORDER_ROW: &str =
@@ -790,12 +794,12 @@ fn baseline_observed_at(started_at: i64, now: i64) -> Result<i64> {
     }
     Ok(started_at.min(now))
 }
-/// Cut each held reservation down to what its working order can still fill.
-/// A partial fill is already out of the broker's available funds, so a
-/// reservation for the full size would count the filled part twice. The
-/// reservation's price is its notional over its quantity, so the remainder is
-/// valued at the same limit. Unreadable or non-shrinking payloads are left
-/// alone: holding too much is the safe error.
+/// Scale held reservations down by the unfilled fraction `remaining / total`
+/// of their linked broker order (matching `external_strategy_exposure`), and
+/// only when `filledQuantity > 0` with validated `filled + remaining == total`
+/// so unfilled multi-leg option strategy reservations are never shrunk by
+/// comparing spread units against total leg contracts. Unreadable, ambiguous,
+/// or non-shrinking payloads are left alone: holding too much is safe.
 fn shrink_filled_reservations(tx: &rusqlite::Transaction<'_>, account: &str) -> Result<usize> {
     use rust_decimal::Decimal;
     let rows = {
@@ -813,31 +817,108 @@ fn shrink_filled_reservations(tx: &rusqlite::Transaction<'_>, account: &str) -> 
         .map_err(sql)?
     };
     let decimal = |v: Option<&Value>| crate::risk::parse_decimal(v);
+    let scale = |amount: Decimal, num: Decimal, den: Decimal| -> Option<Decimal> {
+        amount
+            .checked_mul(num)
+            .and_then(|product| product.checked_div(den))
+            .or_else(|| amount.checked_mul(num.checked_div(den)?))
+    };
     let mut shrunk = 0;
     for (id, quantity, notional, payload) in rows {
-        let (Ok(quantity), Ok(notional), Ok(order)) = (
+        let (Ok(current_qty), Ok(current_notional), Ok(order)) = (
             quantity.parse::<Decimal>(),
             notional.parse::<Decimal>(),
             serde_json::from_str::<Value>(&payload),
         ) else {
             continue;
         };
-        let remaining = decimal(order.get("remainingQuantity")).or_else(|| {
-            let total = decimal(order.get("quantity"))?;
-            total.checked_sub(decimal(order.get("filledQuantity"))?)
-        });
-        let Some(remaining) = remaining.filter(|r| *r >= Decimal::ZERO && *r < quantity) else {
+        if current_qty <= Decimal::ZERO || current_notional < Decimal::ZERO {
+            continue;
+        }
+        let Some(total) = decimal(order.get("quantity")).filter(|t| *t > Decimal::ZERO) else {
             continue;
         };
-        let Some(price) = notional.checked_div(quantity) else {
+        let Some(filled) = decimal(order.get("filledQuantity")).filter(|f| *f > Decimal::ZERO)
+        else {
             continue;
         };
-        let Some(left) = remaining.checked_mul(price) else {
+        let Some(remaining) =
+            decimal(order.get("remainingQuantity")).or_else(|| total.checked_sub(filled))
+        else {
             continue;
         };
+        if filled > total
+            || remaining < Decimal::ZERO
+            || remaining >= total
+            || filled.checked_add(remaining) != Some(total)
+        {
+            continue;
+        }
+        // Prefer the original reservation recorded in `risk_reserved` so
+        // repeated reconciliation passes are exact and idempotent.
+        let orig = tx
+            .query_row(SELECT_RISK_RESERVED_AUDIT, [&id], |r| r.get::<_, String>(0))
+            .optional()
+            .map_err(sql)?
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|v| {
+                Some((
+                    decimal(v.get("quantity")).filter(|q| *q > Decimal::ZERO)?,
+                    decimal(v.get("notional")).filter(|n| *n >= Decimal::ZERO)?,
+                ))
+            });
+        let (new_qty, new_notional) = match orig {
+            Some((orig_qty, orig_notional)) => {
+                let Some(new_qty) = scale(orig_qty, remaining, total) else {
+                    continue;
+                };
+                let Some(new_notional) = scale(orig_notional, remaining, total) else {
+                    continue;
+                };
+                (new_qty, new_notional)
+            }
+            None => {
+                let prev_fill = tx
+                    .query_row(SELECT_LAST_RESERVATION_FILL_AUDIT, [&id], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()
+                    .map_err(sql)?
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+                let den = if let Some(prev) = prev_fill {
+                    let prev_remaining = decimal(prev.get("order_remaining"));
+                    let prev_total = decimal(prev.get("order_total"));
+                    if prev_total == Some(total) && prev_remaining.is_some_and(|pr| remaining >= pr)
+                    {
+                        continue;
+                    }
+                    match prev_remaining.filter(|pr| *pr > remaining) {
+                        Some(pr) if prev_total == Some(total) => pr,
+                        _ => continue,
+                    }
+                } else {
+                    total
+                };
+                let Some(new_qty) = scale(current_qty, remaining, den) else {
+                    continue;
+                };
+                let Some(new_notional) = scale(current_notional, remaining, den) else {
+                    continue;
+                };
+                (new_qty, new_notional)
+            }
+        };
+        if new_qty < Decimal::ZERO
+            || new_notional < Decimal::ZERO
+            || new_qty > current_qty
+            || new_notional > current_notional
+            || (new_qty == current_qty && new_notional == current_notional)
+        {
+            continue;
+        }
         tx.execute(
             SHRINK_HELD_RESERVATION,
-            params![remaining.to_string(), left.to_string(), id],
+            params![new_qty.to_string(), new_notional.to_string(), id],
         )
         .map_err(sql)?;
         audit(
@@ -845,8 +926,11 @@ fn shrink_filled_reservations(tx: &rusqlite::Transaction<'_>, account: &str) -> 
             "risk_reservation_filled",
             &id,
             &serde_json::json!({
-                "quantity": remaining.to_string(),
-                "notional": left.to_string(),
+                "quantity": new_qty.to_string(),
+                "notional": new_notional.to_string(),
+                "order_total": total.to_string(),
+                "order_filled": filled.to_string(),
+                "order_remaining": remaining.to_string(),
             }),
         )?;
         shrunk += 1;
@@ -881,21 +965,119 @@ pub(crate) fn broker_id(value: Option<&Value>) -> Option<String> {
     is_broker_order_id(&id).then_some(id)
 }
 fn matches_request(request: &Value, order: &Value) -> bool {
-    // Match explicit request fields recursively, tolerating broker-added fields
-    // and decimal number/string representation, never match on symbol alone.
-    match (request, order) {
-        (Value::Object(a), Value::Object(b)) => a
-            .iter()
-            .all(|(k, v)| b.get(k).is_some_and(|other| matches_request(v, other))),
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| matches_request(a, b))
-        }
-        _ if request == order => true,
-        _ => {
-            let decimal = |v: &Value| crate::risk::parse_decimal(Some(v));
-            matches!((decimal(request),decimal(order)),(Some(a),Some(b)) if a==b)
+    let (Some(req), Some(ord)) = (request.as_object(), order.as_object()) else {
+        return false;
+    };
+    if let Some(tag) = req.get("tag").filter(|v| !v.is_null())
+        && ord.get("tag").and_then(Value::as_str) != tag.as_str()
+    {
+        return false;
+    }
+    for key in ["orderStrategyType", "orderType", "session", "duration"] {
+        if let Some(expected) = req.get(key).filter(|v| !v.is_null()) {
+            let Some(expected_str) = expected.as_str() else {
+                return false;
+            };
+            if ord.get(key).and_then(Value::as_str) != Some(expected_str) {
+                return false;
+            }
         }
     }
+    for key in ["price", "stopPrice"] {
+        if let Some(expected) = req.get(key).filter(|v| !v.is_null()) {
+            let Some(expected_dec) = crate::risk::parse_decimal(Some(expected)) else {
+                return false;
+            };
+            if crate::risk::parse_decimal(ord.get(key)) != Some(expected_dec) {
+                return false;
+            }
+        }
+    }
+    let normalized_legs = |obj: &serde_json::Map<String, Value>| -> Option<
+        Vec<(String, String, String, rust_decimal::Decimal)>,
+    > {
+        let Some(value) = obj.get("orderLegCollection").filter(|v| !v.is_null()) else {
+            return Some(Vec::new());
+        };
+        let items = value.as_array()?;
+        let mut legs = Vec::with_capacity(items.len());
+        for leg in items {
+            let symbol = leg
+                .pointer("/instrument/symbol")
+                .and_then(Value::as_str)?
+                .to_owned();
+            let asset_type = leg
+                .pointer("/instrument/assetType")
+                .and_then(Value::as_str)?
+                .to_owned();
+            let instruction = leg.get("instruction").and_then(Value::as_str)?.to_owned();
+            let quantity = crate::risk::parse_decimal(leg.get("quantity"))?;
+            legs.push((symbol, asset_type, instruction, quantity));
+        }
+        legs.sort();
+        Some(legs)
+    };
+    let (Some(req_legs), Some(ord_legs)) = (normalized_legs(req), normalized_legs(ord)) else {
+        return false;
+    };
+    if req_legs != ord_legs {
+        return false;
+    }
+    fn children_of(obj: &serde_json::Map<String, Value>) -> Option<&[Value]> {
+        match obj.get("childOrderStrategies") {
+            None | Some(Value::Null) => Some(&[]),
+            Some(Value::Array(items)) => Some(items.as_slice()),
+            Some(_) => None,
+        }
+    }
+    let (Some(req_children), Some(ord_children)) = (children_of(req), children_of(ord)) else {
+        return false;
+    };
+    if req_children.len() != ord_children.len() {
+        return false;
+    }
+    if req_children.is_empty() {
+        return true;
+    }
+    // Order-independent 1-to-1 matching of child strategies.
+    fn match_bipartite(
+        i: usize,
+        adj: &[Vec<usize>],
+        matched_right: &mut [Option<usize>],
+        seen: &mut [bool],
+    ) -> bool {
+        for &j in &adj[i] {
+            if seen[j] {
+                continue;
+            }
+            seen[j] = true;
+            if matched_right[j].is_none()
+                || match_bipartite(matched_right[j].unwrap(), adj, matched_right, seen)
+            {
+                matched_right[j] = Some(i);
+                return true;
+            }
+        }
+        false
+    }
+    let adj: Vec<Vec<usize>> = req_children
+        .iter()
+        .map(|rc| {
+            ord_children
+                .iter()
+                .enumerate()
+                .filter_map(|(j, oc)| matches_request(rc, oc).then_some(j))
+                .collect()
+        })
+        .collect();
+    let mut matched_right = vec![None; ord_children.len()];
+    for i in 0..req_children.len() {
+        let mut seen = vec![false; ord_children.len()];
+        if !match_bipartite(i, &adj, &mut matched_right, &mut seen) {
+            return false;
+        }
+    }
+    true
 }
 pub(crate) fn persist_order(
     c: &rusqlite::Connection,
@@ -1008,6 +1190,76 @@ impl SchwabClient {
         self.day_transfers().lock().remove(account);
     }
 
+    /// Fetch all orders on `account` in `[from, to]`, splitting 59-day chunks
+    /// and bisecting any page returning 3,000 rows until complete or `max_pages`
+    /// is exhausted.
+    pub(crate) async fn fetch_order_windows(
+        &self,
+        account: &str,
+        from: jiff::Timestamp,
+        to: jiff::Timestamp,
+        max_pages: usize,
+        op: Op,
+    ) -> Result<std::collections::BTreeMap<String, Value>> {
+        let mut windows = vec![(from, to)];
+        let mut orders = std::collections::BTreeMap::new();
+        let mut pages = 0;
+        let path = crate::client::account_path(account, "/orders")?;
+        // Each turn reads one page and counts it against the budget, so the
+        // loop ends within the budget however its windows are cut.
+        while let Some((from, to)) = windows.pop() {
+            pages += 1;
+            if pages > max_pages {
+                return Err(Error::Storage(
+                    "Reconciliation page budget exhausted".into(),
+                ));
+            }
+            // One day inside Schwab's 60-day order list horizon (allowing the
+            // 60-second forward clock-skew margin on a 59-day lookback without
+            // splitting it into a second request). A wider window is answered
+            // with what it holds, so the rest of it is read next rather than
+            // silently missed.
+            let span = jiff::SignedDuration::from_hours(59 * 24);
+            let skew_span = span + jiff::SignedDuration::from_secs(60);
+            let end = if to.duration_since(from) <= skew_span {
+                to
+            } else {
+                from + span
+            };
+            if end < to {
+                windows.push((end, to));
+            }
+            let page: Vec<Value> = self
+                .request_with_query(
+                    op,
+                    reqwest::Method::GET,
+                    &path,
+                    &OrdersParams {
+                        max_results: Some(3000),
+                        ..OrdersParams::new(from, end)
+                    },
+                )
+                .await?;
+            if page.len() >= 3000 {
+                if end.duration_since(from).as_millis() <= 1000 {
+                    return Err(Error::Storage(
+                        "Order history remains truncated at minimum interval".into(),
+                    ));
+                }
+                let mid = from + end.duration_since(from) / 2;
+                windows.push((mid, end));
+                windows.push((from, mid));
+                continue;
+            }
+            for order in page {
+                let id = broker_id(order.get("orderId"))
+                    .ok_or_else(|| Error::Storage("Broker order ID missing".into()))?;
+                orders.insert(id, order);
+            }
+        }
+        Ok(orders)
+    }
+
     /// The account's net cash transfers in (deposits less withdrawals) since
     /// the start of the New York trading day, reused for
     /// [`DAY_TRANSFERS_TTL`]. `None` when it cannot be read: an older
@@ -1040,6 +1292,10 @@ impl SchwabClient {
                     }
                 };
                 for transaction in transactions {
+                    if transaction.status == Some(crate::types::trading::TransactionStatus::Invalid)
+                    {
+                        continue;
+                    }
                     let Some(amount) = transaction.net_amount.filter(|v| v.is_finite()) else {
                         tracing::warn!(
                             account = %account,
@@ -1132,53 +1388,19 @@ impl SchwabClient {
                     .map_err(|_| Error::Storage("Invalid intent timestamp".into()))?;
                 from = from.min(at - jiff::SignedDuration::from_secs(1));
             }
-            let mut windows = vec![(from, started)];
-            let mut orders = std::collections::BTreeMap::new();
-            let mut pages = 0;
-            // Each turn reads one page and counts it against the budget, so
-            // the loop ends within the budget however its windows are cut.
-            while let Some((from, to)) = windows.pop() {
-                pages += 1;
-                if pages > options.max_pages {
-                    return Err(Error::Storage(
-                        "Reconciliation page budget exhausted".into(),
-                    ));
-                }
-                // One day inside Schwab's 60-day order list horizon. A wider
-                // window is answered with what it holds, so the rest of it is
-                // read next rather than silently missed.
-                let end = to.min(from + jiff::SignedDuration::from_hours(59 * 24));
-                if end < to {
-                    windows.push((end, to));
-                }
-                let page: Vec<Value> = self
-                    .request_with_query(
-                        Op::recovery("reconcile_orders"),
-                        reqwest::Method::GET,
-                        &crate::client::account_path(account, "/orders")?,
-                        &OrdersParams {
-                            max_results: Some(3000),
-                            ..OrdersParams::new(from, end)
-                        },
-                    )
-                    .await?;
-                if page.len() >= 3000 {
-                    if end.duration_since(from).as_millis() <= 1000 {
-                        return Err(Error::Storage(
-                            "Order history remains truncated at minimum interval".into(),
-                        ));
-                    }
-                    let mid = from + end.duration_since(from) / 2;
-                    windows.push((mid, end));
-                    windows.push((from, mid));
-                    continue;
-                }
-                for order in page {
-                    let id = broker_id(order.get("orderId"))
-                        .ok_or_else(|| Error::Storage("Broker order ID missing".into()))?;
-                    orders.insert(id, order);
-                }
-            }
+            // Forward clock-skew margin so fills/orders just ahead of this
+            // host's clock are still observed, while keeping `accounts.observed_at`
+            // anchored at `started`.
+            let to = started + jiff::SignedDuration::from_secs(60);
+            let mut orders = self
+                .fetch_order_windows(
+                    account,
+                    from,
+                    to,
+                    options.max_pages,
+                    Op::recovery("reconcile_orders"),
+                )
+                .await?;
             // A target the list just returned is already current; fetching it
             // again would cost one request per working order per pass. This
             // store holds only broker order IDs, but one that was never
@@ -1247,7 +1469,12 @@ impl SchwabClient {
                 .is_some_and(|risk| risk.needs_day_transfers(account))
             {
                 if previous_state.as_ref().is_some_and(|prev| {
-                    should_invalidate_day_transfers(&prev.snapshot, &snapshot, &orders)
+                    should_invalidate_day_transfers(
+                        &prev.snapshot,
+                        &snapshot,
+                        &orders,
+                        prev.observed_at,
+                    )
                 }) {
                     tracing::warn!(
                         account = %crate::utils::mask_account(account),
@@ -1321,30 +1548,18 @@ impl SchwabClient {
     }
 }
 
-/// Sum of holdings market values reported on `securitiesAccount`, if present.
+/// Sum of non-overlapping holdings market values reported on
+/// `securitiesAccount` (`longMarketValue + shortMarketValue`), if present.
 fn total_holdings_value(account: &Value) -> Option<rust_decimal::Decimal> {
     let balances = account.get("currentBalances")?;
-    let fields = [
-        "longMarketValue",
-        "shortMarketValue",
-        "longOptionMarketValue",
-        "shortOptionMarketValue",
-        "longStockValue",
-        "shortStockValue",
-        "longNonMarginableMarketValue",
-        "mutualFundValue",
-        "bondValue",
-        "moneyMarketFund",
-    ];
-    let mut sum = rust_decimal::Decimal::ZERO;
-    let mut saw_any = false;
-    for field in fields {
-        if let Some(v) = crate::risk::parse_decimal(balances.get(field)) {
-            saw_any = true;
-            sum = sum.checked_add(v)?;
-        }
+    let long = crate::risk::parse_decimal(balances.get("longMarketValue"));
+    let short = crate::risk::parse_decimal(balances.get("shortMarketValue"));
+    match (long, short) {
+        (Some(l), Some(s)) => l.checked_add(s),
+        (Some(l), None) => Some(l),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
     }
-    saw_any.then_some(sum)
 }
 
 /// Cash balance reported on `securitiesAccount`, checking `cashBalance` then
@@ -1354,10 +1569,20 @@ fn cash_balance(account: &Value) -> Option<rust_decimal::Decimal> {
         .or_else(|| crate::risk::parse_decimal(account.pointer("/currentBalances/totalCash")))
 }
 
-/// Upper bound on gross proceeds from filled/partially-filled sell orders in
-/// `orders`, used to avoid invalidating `day_transfers` on routine sales.
+fn parse_ms(value: Option<&Value>) -> Option<i64> {
+    let text = value?.as_str()?;
+    crate::types::common::parse_schwab_time(text)
+        .ok()
+        .map(|ts| ts.as_millisecond())
+}
+
+/// Upper bound on gross proceeds from sell executions dated at or after
+/// `since_ms` (`prev.observed_at`), used to avoid invalidating `day_transfers`
+/// on routine sales without letting older fills in the scan window mask a
+/// fresh deposit.
 fn observed_sell_proceeds(
     orders: &std::collections::BTreeMap<String, Value>,
+    since_ms: i64,
 ) -> rust_decimal::Decimal {
     use rust_decimal::Decimal;
     let mut total = Decimal::ZERO;
@@ -1365,38 +1590,86 @@ fn observed_sell_proceeds(
         let Some(legs) = order.get("orderLegCollection").and_then(Value::as_array) else {
             continue;
         };
-        let is_sell = legs.iter().any(|leg| {
+        let is_sell_leg = |leg: &Value| {
             matches!(
                 leg.get("instruction").and_then(Value::as_str),
                 Some("SELL" | "SELL_SHORT")
             )
-        });
-        if !is_sell {
+        };
+        if !legs.iter().any(is_sell_leg) {
             continue;
         }
-        let filled =
-            crate::risk::parse_decimal(order.get("filledQuantity")).filter(|q| *q > Decimal::ZERO);
-        let Some(qty) = filled else {
+        let sell_leg_ids: std::collections::BTreeSet<i64> = legs
+            .iter()
+            .filter(|leg| is_sell_leg(leg))
+            .filter_map(|leg| leg.get("legId").and_then(Value::as_i64))
+            .collect();
+        let fallback_price = crate::risk::parse_decimal(order.get("price"));
+        if let Some(activities) = order
+            .get("orderActivityCollection")
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty())
+        {
+            for activity in activities {
+                if let Some(kind) = activity.get("activityType").and_then(Value::as_str)
+                    && kind != "EXECUTION"
+                {
+                    continue;
+                }
+                let Some(exec_legs) = activity.get("executionLegs").and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                for exec_leg in exec_legs {
+                    if let Some(leg_id) = exec_leg.get("legId").and_then(Value::as_i64)
+                        && !sell_leg_ids.is_empty()
+                        && !sell_leg_ids.contains(&leg_id)
+                    {
+                        continue;
+                    }
+                    let Some(at_ms) = parse_ms(exec_leg.get("time")) else {
+                        continue;
+                    };
+                    if at_ms < since_ms {
+                        continue;
+                    }
+                    let Some(qty) = crate::risk::parse_decimal(exec_leg.get("quantity"))
+                        .filter(|q| *q > Decimal::ZERO)
+                    else {
+                        continue;
+                    };
+                    let Some(price) = crate::risk::parse_decimal(exec_leg.get("price"))
+                        .or(fallback_price)
+                        .filter(|p| *p > Decimal::ZERO)
+                    else {
+                        continue;
+                    };
+                    if let Some(proceeds) = qty.checked_mul(price) {
+                        total = total.saturating_add(proceeds);
+                    }
+                }
+            }
+            continue;
+        }
+        // Without per-execution records, only credit proceeds when the order
+        // itself is dated at or after `since_ms`.
+        let Some(order_at_ms) =
+            parse_ms(order.get("closeTime")).or_else(|| parse_ms(order.get("enteredTime")))
+        else {
             continue;
         };
-        let price = crate::risk::parse_decimal(order.get("price"))
-            .or_else(|| {
-                order
-                    .get("orderActivityCollection")
-                    .and_then(Value::as_array)
-                    .and_then(|acts| {
-                        acts.iter().find_map(|a| {
-                            a.get("executionLegs")
-                                .and_then(Value::as_array)
-                                .and_then(|legs| legs.first())
-                                .and_then(|leg| crate::risk::parse_decimal(leg.get("price")))
-                        })
-                    })
-            })
-            .filter(|p| *p > Decimal::ZERO);
-        if let Some(p) = price
-            && let Some(proceeds) = qty.checked_mul(p)
-        {
+        if order_at_ms < since_ms {
+            continue;
+        }
+        let Some(qty) =
+            crate::risk::parse_decimal(order.get("filledQuantity")).filter(|q| *q > Decimal::ZERO)
+        else {
+            continue;
+        };
+        let Some(price) = fallback_price.filter(|p| *p > Decimal::ZERO) else {
+            continue;
+        };
+        if let Some(proceeds) = qty.checked_mul(price) {
             total = total.saturating_add(proceeds);
         }
     }
@@ -1404,17 +1677,19 @@ fn observed_sell_proceeds(
 }
 
 /// Whether `curr` shows an unexplained positive `liquidationValue` jump or
-/// cash inflow relative to `prev` and `orders`, requiring `day_transfers` to
-/// be re-read immediately instead of waiting for `DAY_TRANSFERS_TTL`.
+/// cash inflow relative to `prev` and sell fills since `prev_observed_at`,
+/// requiring `day_transfers` to be re-read immediately instead of waiting for
+/// `DAY_TRANSFERS_TTL`.
 fn should_invalidate_day_transfers(
     prev: &Value,
     curr: &Value,
     orders: &std::collections::BTreeMap<String, Value>,
+    prev_observed_at: i64,
 ) -> bool {
     use rust_decimal::Decimal;
     let prev_acct = &prev["securitiesAccount"];
     let curr_acct = &curr["securitiesAccount"];
-    let sell_proceeds = observed_sell_proceeds(orders);
+    let sell_proceeds = observed_sell_proceeds(orders, prev_observed_at);
     if let (Some(prev_cash), Some(curr_cash)) = (cash_balance(prev_acct), cash_balance(curr_acct))
         && curr_cash > prev_cash
         && curr_cash.saturating_sub(prev_cash) > sell_proceeds
@@ -1575,7 +1850,8 @@ mod tests {
         assert!(should_invalidate_day_transfers(
             &prev,
             &deposit_jump,
-            &empty
+            &empty,
+            1_000_000
         ));
 
         // Deposit masking simultaneous mark-to-market loss.
@@ -1588,7 +1864,12 @@ mod tests {
                 }
             }
         });
-        assert!(should_invalidate_day_transfers(&prev, &masked_loss, &empty));
+        assert!(should_invalidate_day_transfers(
+            &prev,
+            &masked_loss,
+            &empty,
+            1_000_000
+        ));
 
         // Pure market value appreciation does not invalidate.
         let appreciation = serde_json::json!({
@@ -1603,23 +1884,194 @@ mod tests {
         assert!(!should_invalidate_day_transfers(
             &prev,
             &appreciation,
-            &empty
+            &empty,
+            1_000_000
         ));
 
-        // Sale proceeds explaining cash increase do not invalidate.
+        // Sale proceeds explaining cash increase since prev_observed_at do not invalidate.
+        let prev_at = crate::types::common::parse_schwab_time("2026-01-05T15:00:00Z")
+            .unwrap()
+            .as_millisecond();
         let mut orders = std::collections::BTreeMap::new();
         orders.insert(
             "1".into(),
             serde_json::json!({
                 "filledQuantity": 10,
                 "price": 300,
-                "orderLegCollection": [{"instruction": "SELL"}]
+                "orderLegCollection": [{"legId": 1, "instruction": "SELL"}],
+                "orderActivityCollection": [{
+                    "activityType": "EXECUTION",
+                    "executionLegs": [{"legId": 1, "quantity": 10, "price": 300, "time": "2026-01-05T15:00:05Z"}]
+                }]
             }),
         );
         assert!(!should_invalidate_day_transfers(
             &prev,
             &masked_loss,
-            &orders
+            &orders,
+            prev_at
         ));
+
+        // Stale sell execution before prev_observed_at must not mask a deposit.
+        let mut stale_orders = std::collections::BTreeMap::new();
+        stale_orders.insert(
+            "1".into(),
+            serde_json::json!({
+                "filledQuantity": 10,
+                "price": 300,
+                "orderLegCollection": [{"legId": 1, "instruction": "SELL"}],
+                "orderActivityCollection": [{
+                    "activityType": "EXECUTION",
+                    "executionLegs": [{"legId": 1, "quantity": 10, "price": 300, "time": "2026-01-05T14:59:59Z"}]
+                }]
+            }),
+        );
+        assert!(should_invalidate_day_transfers(
+            &prev,
+            &masked_loss,
+            &stale_orders,
+            prev_at
+        ));
+
+        // Non-overlapping holdings totals ignore sub-category breakdowns.
+        let detailed = serde_json::json!({
+            "securitiesAccount": {
+                "currentBalances": {
+                    "longMarketValue": "8000",
+                    "longStockValue": "8000",
+                    "shortMarketValue": "-1000",
+                    "shortOptionMarketValue": "-1000"
+                }
+            }
+        });
+        assert_eq!(
+            total_holdings_value(&detailed["securitiesAccount"]),
+            Some(rust_decimal::Decimal::from(7000))
+        );
+    }
+
+    #[test]
+    fn matches_request_uses_normalized_semantic_identity_and_order_independent_sets() {
+        let req = serde_json::json!({
+            "orderStrategyType": "TRIGGER",
+            "orderType": "NET_DEBIT",
+            "session": "NORMAL",
+            "duration": "DAY",
+            "price": "1.50",
+            "tag": "rs-spread",
+            "orderLegCollection": [
+                {
+                    "instruction": "BUY_TO_OPEN",
+                    "quantity": "1",
+                    "instrument": {"symbol": "AAPL  260116C00200000", "assetType": "OPTION"}
+                },
+                {
+                    "instruction": "SELL_TO_OPEN",
+                    "quantity": 1,
+                    "instrument": {"symbol": "AAPL  260116C00205000", "assetType": "OPTION"}
+                }
+            ],
+            "childOrderStrategies": [
+                {
+                    "orderStrategyType": "SINGLE",
+                    "orderType": "LIMIT",
+                    "session": "NORMAL",
+                    "duration": "GTC",
+                    "price": "3.00",
+                    "orderLegCollection": [{
+                        "instruction": "SELL_TO_CLOSE",
+                        "quantity": 1,
+                        "instrument": {"symbol": "AAPL  260116C00200000", "assetType": "OPTION"}
+                    }]
+                },
+                {
+                    "orderStrategyType": "SINGLE",
+                    "orderType": "STOP",
+                    "session": "NORMAL",
+                    "duration": "GTC",
+                    "stopPrice": "0.50",
+                    "orderLegCollection": [{
+                        "instruction": "SELL_TO_CLOSE",
+                        "quantity": 1,
+                        "instrument": {"symbol": "AAPL  260116C00200000", "assetType": "OPTION"}
+                    }]
+                }
+            ]
+        });
+        let broker_reordered = serde_json::json!({
+            "orderId": 1001,
+            "status": "WORKING",
+            "editable": true,
+            "cancelable": true,
+            "complexOrderStrategyType": "VERTICAL",
+            "orderStrategyType": "TRIGGER",
+            "orderType": "NET_DEBIT",
+            "session": "NORMAL",
+            "duration": "DAY",
+            "price": 1.5,
+            "tag": "rs-spread",
+            "orderLegCollection": [
+                {
+                    "legId": 2,
+                    "positionEffect": "OPENING",
+                    "instruction": "SELL_TO_OPEN",
+                    "quantity": 1.0,
+                    "instrument": {"symbol": "AAPL  260116C00205000", "assetType": "OPTION", "cusip": "X"}
+                },
+                {
+                    "legId": 1,
+                    "positionEffect": "OPENING",
+                    "instruction": "BUY_TO_OPEN",
+                    "quantity": 1.0,
+                    "instrument": {"symbol": "AAPL  260116C00200000", "assetType": "OPTION", "cusip": "Y"}
+                }
+            ],
+            "childOrderStrategies": [
+                {
+                    "orderId": 1003,
+                    "orderStrategyType": "SINGLE",
+                    "orderType": "STOP",
+                    "session": "NORMAL",
+                    "duration": "GTC",
+                    "stopPrice": 0.5,
+                    "orderLegCollection": [{
+                        "legId": 1,
+                        "instruction": "SELL_TO_CLOSE",
+                        "quantity": 1.0,
+                        "instrument": {"symbol": "AAPL  260116C00200000", "assetType": "OPTION"}
+                    }]
+                },
+                {
+                    "orderId": 1002,
+                    "orderStrategyType": "SINGLE",
+                    "orderType": "LIMIT",
+                    "session": "NORMAL",
+                    "duration": "GTC",
+                    "price": 3,
+                    "orderLegCollection": [{
+                        "legId": 1,
+                        "instruction": "SELL_TO_CLOSE",
+                        "quantity": 1.0,
+                        "instrument": {"symbol": "AAPL  260116C00200000", "assetType": "OPTION"}
+                    }]
+                }
+            ]
+        });
+        assert!(matches_request(&req, &broker_reordered));
+
+        let mut wrong_price = broker_reordered.clone();
+        wrong_price["price"] = serde_json::json!(1.75);
+        assert!(!matches_request(&req, &wrong_price));
+
+        let mut extra_child = broker_reordered.clone();
+        extra_child["childOrderStrategies"]
+            .as_array_mut()
+            .unwrap()
+            .push(broker_reordered["childOrderStrategies"][0].clone());
+        assert!(!matches_request(&req, &extra_child));
+
+        let mut wrong_leg_qty = broker_reordered;
+        wrong_leg_qty["orderLegCollection"][0]["quantity"] = serde_json::json!(2.0);
+        assert!(!matches_request(&req, &wrong_leg_qty));
     }
 }

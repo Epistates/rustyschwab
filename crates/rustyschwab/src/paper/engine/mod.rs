@@ -678,6 +678,31 @@ impl PaperBroker {
             draining: Arc::new(AtomicBool::new(false)),
         })
     }
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only.is_some()
+    }
+    pub(crate) async fn read_only_healthcheck(&self) -> Result<()> {
+        self.db_read(|c| c.query_row("SELECT 1", [], |_| Ok(())).map_err(sql))
+            .await
+    }
+    pub(crate) async fn operator_halt_read(&self) -> Result<Option<String>> {
+        self.db_read(|c| meta::get(c, crate::execution::OPERATOR_HALT_KEY))
+            .await
+    }
+    pub(crate) async fn pending_count_for_read(&self, accounts: &[String]) -> Result<usize> {
+        let accounts = serde_json::to_string(accounts)?;
+        self.db_read(move |c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM submissions WHERE outcome IS NULL \
+                 AND account IN (SELECT value FROM json_each(?1))",
+                [accounts],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n as usize)
+            .map_err(sql)
+        })
+        .await
+    }
     fn ensure_writable(&self) -> Result<()> {
         if self.read_only.is_some() {
             return Err(Error::Config("Paper broker was opened read-only".into()));
@@ -786,7 +811,8 @@ impl PaperBroker {
                     .map_err(sql)?;
                 let now = this.journal.database().clock().now().as_millisecond();
                 check_admission(&tx, fence.as_ref(), this.is_draining(), now)?;
-                let mut clock = effective_clock(get(&tx, "paper_clock")?, &this.config)?;
+                let mut stored_clock: Clock = get(&tx, "paper_clock")?;
+                let clock = effective_clock(stored_clock.clone(), &this.config)?;
                 let tag = request
                     .tag
                     .as_ref()
@@ -824,11 +850,47 @@ impl PaperBroker {
                         reason: "Paper account quote freshness limit exceeded".into(),
                     });
                 }
+                if let Some(cap) = limits.max_daily_loss {
+                    let (market, _) = mark_positions(&tx, &account_state, &clock, &this.config)?;
+                    let current_equity =
+                        equity(&account_state, market)?.ok_or_else(|| Error::BaselineStale {
+                            account: account.clone(),
+                            reason: "Cannot mark all held paper positions for daily-loss check"
+                                .into(),
+                        })?;
+                    let opened = account_state
+                        .session_mark
+                        .as_ref()
+                        .filter(|mark| mark.session_id == clock.session_id)
+                        .map(|mark| mark.equity)
+                        .or_else(|| {
+                            account_state
+                                .last_mark
+                                .as_ref()
+                                .filter(|mark| mark.session_id != clock.session_id)
+                                .map(|mark| mark.equity)
+                        })
+                        .unwrap_or(current_equity);
+                    let loss = sub(opened, current_equity)?;
+                    if loss > cap {
+                        let reason = daily_loss_reason(
+                            &account,
+                            "equity",
+                            opened,
+                            current_equity,
+                            loss,
+                            cap,
+                        );
+                        trip_halt(&tx, &reason, DAILY_LOSS_CONTROL)?;
+                        tx.commit().map_err(sql)?;
+                        return Err(Error::Halted(reason));
+                    }
+                }
                 // Like a live broker rejection, this leaves the tag free for a
                 // retry; only accepted orders consume tags.
-                if clock.fault == Some(PaperFault::RejectNext) {
-                    clock.fault = None;
-                    put(&tx, "paper_clock", &clock)?;
+                if stored_clock.fault == Some(PaperFault::RejectNext) {
+                    stored_clock.fault = None;
+                    put(&tx, "paper_clock", &stored_clock)?;
                     audit(
                         &tx,
                         "paper_injected_rejection",
@@ -1022,8 +1084,10 @@ impl PaperBroker {
                     &order.order_id,
                     &serde_json::to_value(&order)?,
                 )?;
-                let lost = clock.fault.take() == Some(PaperFault::LoseNextAcknowledgement);
-                put(&tx, "paper_clock", &clock)?;
+                let lost = stored_clock.fault.take() == Some(PaperFault::LoseNextAcknowledgement);
+                if lost {
+                    put(&tx, "paper_clock", &stored_clock)?;
+                }
                 let response = OrderSubmitResponse {
                     order_id: Some(order.order_id.clone()),
                     location: Some(format!("paper://{account}/orders/{}", order.order_id)),
@@ -1305,6 +1369,63 @@ impl PaperBroker {
             })
             .await
     }
+    /// Attribute a live quote event with independent bid/ask source timestamps.
+    pub(super) async fn append_live_quote_with_sides(
+        &self,
+        kind: PaperEventKind,
+        bid_source_at_ms: i64,
+        ask_source_at_ms: i64,
+        source: PaperEventSource,
+    ) -> Result<PaperEventResult> {
+        self.ensure_writable()?;
+        validate_source(&source)?;
+        if self.config.clock != PaperClockMode::Wall {
+            return Err(Error::Config(
+                "Live ingestion requires wall clock mode".into(),
+            ));
+        }
+        let config = self.config.clone();
+        self.journal
+            .database()
+            .write(move |c| {
+                let tx = c
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(sql)?;
+                let result = apply_in_with_sides(
+                    &tx,
+                    &config,
+                    PaperEvent {
+                        sequence: 0,
+                        at_ms: 0,
+                        kind,
+                    },
+                    source,
+                    Some((bid_source_at_ms, ask_source_at_ms)),
+                )?;
+                tx.commit().map_err(sql)?;
+                Ok(result)
+            })
+            .await
+    }
+    pub(super) async fn quote_side_watermarks(&self, symbol: &str) -> Result<Option<(i64, i64)>> {
+        let symbol = symbol.to_owned();
+        self.db_read(move |c| {
+            let key = format!("paper_quote_sides:{symbol}");
+            if let Some(sides) = meta::get_json::<(i64, i64)>(c, &key)? {
+                return Ok(Some(sides));
+            }
+            let ts: Option<i64> = c
+                .query_row(
+                    "SELECT source_at FROM paper_quote_watermarks WHERE symbol=?1",
+                    [symbol],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql)?;
+            Ok(ts.map(|t| (t, t)))
+        })
+        .await
+    }
     /// The venue's time: the wall clock in wall mode, the replayed clock in
     /// replay mode (a backtest lives in its own past).
     pub async fn venue_time(&self) -> Result<jiff::Timestamp> {
@@ -1457,6 +1578,16 @@ fn apply_in(
     event: PaperEvent,
     source: PaperEventSource,
 ) -> Result<PaperEventResult> {
+    apply_in_with_sides(tx, config, event, source, None)
+}
+
+fn apply_in_with_sides(
+    tx: &Connection,
+    config: &PaperConfig,
+    event: PaperEvent,
+    source: PaperEventSource,
+    side_times: Option<(i64, i64)>,
+) -> Result<PaperEventResult> {
     let mut event = event;
     if event.sequence == 0 {
         let clock: Clock = get(tx, "paper_clock")?;
@@ -1530,13 +1661,23 @@ fn apply_in(
             bid_size,
             ask_size,
         } => {
+            let (bid_time, ask_time) = match side_times {
+                Some((b, a)) => (b, a),
+                None => (*source_at_ms, *source_at_ms),
+            };
+            let wall_now = (config.clock == PaperClockMode::Wall)
+                .then(|| jiff::Timestamp::now().as_millisecond());
             if *source_at_ms < 0
+                || bid_time < 0
+                || ask_time < 0
+                || *source_at_ms != bid_time.max(ask_time)
+                || bid_time > clock.at_ms
+                || ask_time > clock.at_ms
                 || *source_at_ms > clock.at_ms
-                || (config.clock == PaperClockMode::Wall
-                    && jiff::Timestamp::now()
-                        .as_millisecond()
-                        .checked_sub(*source_at_ms)
-                        .is_none_or(|age| age < 0 || age > config.quote_max_age_ms))
+                || wall_now.is_some_and(|now| {
+                    now.checked_sub(*source_at_ms)
+                        .is_none_or(|age| age < 0 || age > config.quote_max_age_ms)
+                })
                 || !clock.open
                 || !symbol_valid(symbol)
                 || clock.at_ms - source_at_ms > config.quote_max_age_ms
@@ -1561,33 +1702,66 @@ fn apply_in(
                 )
                 .optional()
                 .map_err(sql)?;
-            if previous.is_some_and(|previous| *source_at_ms <= previous) {
-                return Err(invalid(
-                    "Quote source time must advance; do not reuse snapshot liquidity",
-                ));
+            let sides_key = format!("paper_quote_sides:{symbol}");
+            let previous_sides: Option<(i64, i64)> =
+                meta::get_json(tx, &sides_key)?.or_else(|| previous.map(|ts| (ts, ts)));
+            let mut eff_bid_size = *bid_size;
+            let mut eff_ask_size = *ask_size;
+            if let Some((prev_bid, prev_ask)) = previous_sides {
+                if side_times.is_some() {
+                    if bid_time < prev_bid
+                        || ask_time < prev_ask
+                        || (bid_time <= prev_bid && ask_time <= prev_ask)
+                    {
+                        return Err(invalid(
+                            "Quote source time must advance; do not reuse snapshot liquidity",
+                        ));
+                    }
+                    if bid_time <= prev_bid || clock.at_ms - bid_time > config.quote_max_age_ms {
+                        eff_bid_size = Decimal::ZERO;
+                    }
+                    if ask_time <= prev_ask || clock.at_ms - ask_time > config.quote_max_age_ms {
+                        eff_ask_size = Decimal::ZERO;
+                    }
+                } else if *source_at_ms <= prev_bid.max(prev_ask) {
+                    return Err(invalid(
+                        "Quote source time must advance; do not reuse snapshot liquidity",
+                    ));
+                }
+            } else if side_times.is_some() {
+                if clock.at_ms - bid_time > config.quote_max_age_ms {
+                    eff_bid_size = Decimal::ZERO;
+                }
+                if clock.at_ms - ask_time > config.quote_max_age_ms {
+                    eff_ask_size = Decimal::ZERO;
+                }
             }
             tx.execute(UPSERT_QUOTE_WATERMARK, params![symbol, source_at_ms])
                 .map_err(sql)?;
+            meta::put_json(tx, &sides_key, &(bid_time, ask_time))?;
             let quote = Quote {
                 source_at_ms: *source_at_ms,
+                bid_source_at_ms: side_times.map(|_| bid_time),
+                ask_source_at_ms: side_times.map(|_| ask_time),
                 bid: *bid,
                 ask: *ask,
             };
             tx.execute(UPSERT_QUOTE, params![symbol, encode(&quote)?])
                 .map_err(sql)?;
-            quotes = Some((symbol.clone(), quote, *bid_size, *ask_size));
+            quotes = Some((symbol.clone(), quote, eff_bid_size, eff_ask_size));
         }
     }
     settle_cash(tx, config, clock.at_ms)?;
     let mut orders = open_orders(tx)?;
-    // A cancel effective exactly at this event wins over a fill at this event.
+    // A cancel effective at or before this event wins over both DAY expiry
+    // and any fill at this event.
     for order in &mut orders {
-        if order.request.duration == Some(OrderDuration::Day)
+        if order.cancel_at_ms.is_some_and(|at| at <= clock.at_ms) {
+            end_order(tx, order, PaperOrderStatus::Canceled, clock.at_ms)?;
+        } else if order.request.duration == Some(OrderDuration::Day)
             && (!clock.open || order.session_id != clock.session_id)
         {
             end_order(tx, order, PaperOrderStatus::Expired, clock.at_ms)?;
-        } else if order.cancel_at_ms.is_some_and(|at| at <= clock.at_ms) {
-            end_order(tx, order, PaperOrderStatus::Canceled, clock.at_ms)?;
         }
     }
     let mut fills = Vec::new();
@@ -1598,11 +1772,18 @@ fn apply_in(
                 || symbol(order) != ticker
                 || clock.sequence <= order.accepted_sequence
                 || clock.at_ms < order.eligible_at_ms
-                || quote.source_at_ms <= order.accepted_at_ms
             {
                 continue;
             }
             let is_buy = buy(order);
+            let side_source_at_ms = if is_buy {
+                quote.ask_source_at_ms.unwrap_or(quote.source_at_ms)
+            } else {
+                quote.bid_source_at_ms.unwrap_or(quote.source_at_ms)
+            };
+            if side_source_at_ms <= order.accepted_at_ms {
+                continue;
+            }
             if let Some(stop) = order.request.stop_price
                 && !order.triggered
             {
@@ -1610,7 +1791,28 @@ fn apply_in(
                     continue;
                 }
                 order.triggered = true;
-                save_order(tx, order)?;
+                if order.request.order_type == Some(OrderType::Stop) {
+                    let collar = div(config.market_collar_bps, Decimal::from(10000))?;
+                    if is_buy {
+                        let rebased = mul(quote.ask, add(Decimal::ONE, collar)?)?;
+                        // Never raise a buy stop's reserved cash bound past what
+                        // was already validated and reserved at submission.
+                        order.price_bound = order.price_bound.min(rebased);
+                        order.reserved_cash = reserve_cash(order, config)?;
+                    } else {
+                        let rebased = mul(quote.bid, sub(Decimal::ONE, collar)?)?;
+                        let kept = mul(
+                            rebased,
+                            sub(
+                                Decimal::ONE,
+                                bps(add(config.fee_bps, config.sell_fee_bps)?)?,
+                            )?,
+                        )?;
+                        if kept >= add(config.fee_per_share, config.sell_fee_per_share)? {
+                            order.price_bound = rebased;
+                        }
+                    }
+                }
                 audit(
                     tx,
                     "paper_stop_triggered",
@@ -1641,7 +1843,12 @@ fn apply_in(
                     order.request.order_type,
                     Some(OrderType::Market | OrderType::Stop)
                 ) {
-                    end_order(tx, order, PaperOrderStatus::Rejected, clock.at_ms)?;
+                    let terminal = if order.filled_quantity > Decimal::ZERO {
+                        PaperOrderStatus::Canceled
+                    } else {
+                        PaperOrderStatus::Rejected
+                    };
+                    end_order(tx, order, terminal, clock.at_ms)?;
                 }
                 continue;
             }

@@ -142,10 +142,18 @@ impl Drop for StreamOwner {
     }
 }
 
+/// Async provider invoked before each connection/reconnect attempt to refresh
+/// `StreamerInfo` (identity and socket URL).
+pub type StreamerInfoProvider = Arc<
+    dyn Fn()
+            -> futures_util::future::BoxFuture<'static, Result<crate::types::accounts::StreamerInfo>>
+        + Send
+        + Sync,
+>;
+
 type InitialAuthSlot =
     Arc<RwLock<Option<oneshot::Sender<std::result::Result<(), (bool, String)>>>>>;
 
-#[derive(Debug)]
 struct StreamClientInner {
     coordinator: RwLock<Arc<dyn crate::coordination::Coordinator>>,
     config: StreamConfig,
@@ -154,12 +162,14 @@ struct StreamClientInner {
     subscription_lock: tokio::sync::Mutex<()>,
     reconnect_requested: tokio::sync::Notify,
     auth_manager: AuthManager,
-    transport: WebSocketTransport,
+    transport: RwLock<WebSocketTransport>,
     subscriptions: Arc<SubscriptionManager>,
     message_tx: MessageSender,
     message_rx: Arc<RwLock<Option<MessageReceiver>>>,
     connection_state: Arc<RwLock<ConnectionState>>,
-    identity: StreamerIdentity,
+    identity: RwLock<StreamerIdentity>,
+    info_provider: Option<StreamerInfoProvider>,
+    active_lease: parking_lot::Mutex<Option<crate::coordination::Lease>>,
     /// Exponential backoff delay (starts at 2s, caps at 128s)
     backoff_delay: Arc<RwLock<Duration>>,
     /// Sender for the writer task's frames, swapped on each connection. The
@@ -205,6 +215,16 @@ struct StreamClientInner {
     /// call), so `disconnect()` can abort it cleanly instead of leaking
     /// the task for the lifetime of the process.
     connection_task: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl std::fmt::Debug for StreamClientInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamClientInner")
+            .field("config", &self.config)
+            .field("identity", &*self.identity.read())
+            .field("has_info_provider", &self.info_provider.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -290,6 +310,15 @@ impl StreamClient {
         auth_manager: AuthManager,
         identity: StreamerIdentity,
     ) -> Result<Self> {
+        Self::new_with_provider(config, auth_manager, identity, None)
+    }
+
+    fn new_with_provider(
+        config: StreamConfig,
+        auth_manager: AuthManager,
+        identity: StreamerIdentity,
+        info_provider: Option<StreamerInfoProvider>,
+    ) -> Result<Self> {
         // The LOGIN carries the access token: only to Schwab's streamer (or
         // loopback), however the configuration was built.
         crate::config::SchwabConfig::validate_url_domain(&config.websocket_url, "websocket_url")?;
@@ -335,9 +364,7 @@ impl StreamClient {
             ChannelKind::Unbounded => MAX_CHANNEL_CAPACITY,
         };
         let (health, status_rx) = tokio::sync::watch::channel(StreamStatus::default());
-        let (tx, rx) = mpsc::channel(capacity);
-        let message_tx = MessageSender::new(tx, health.clone());
-        let message_rx = MessageReceiver::new(rx, status_rx);
+        let (message_tx, message_rx) = MessageSender::channel(capacity, health.clone(), status_rx);
 
         let coordinator = crate::storage::StateDatabase::new(
             auth_manager
@@ -354,12 +381,14 @@ impl StreamClient {
             subscription_lock: tokio::sync::Mutex::new(()),
             reconnect_requested: tokio::sync::Notify::new(),
             auth_manager,
-            transport,
+            transport: RwLock::new(transport),
             subscriptions: Arc::new(SubscriptionManager::new()),
             message_tx,
             message_rx: Arc::new(RwLock::new(Some(message_rx))),
             connection_state: Arc::new(RwLock::new(ConnectionState::Disconnected)),
-            identity,
+            identity: RwLock::new(identity),
+            info_provider,
+            active_lease: parking_lot::Mutex::new(None),
             backoff_delay: Arc::new(RwLock::new(initial_backoff)),
             outgoing_tx: Arc::new(RwLock::new(None)),
             writer_task: Arc::new(RwLock::new(None)),
@@ -700,7 +729,16 @@ impl StreamClient {
                     debug!(timeout = ?CLOSE_TIMEOUT, "Streamer didn't answer the close; dropping it");
                 }
                 task.abort();
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, &mut task).await;
             }
+        }
+        // Release any lease left behind if the loop task was aborted before
+        // `LeaseSession::hold`'s background release completed, so an immediate
+        // `connect()` does not hit a spurious `LeaseBusy`.
+        let active_lease = self.inner.active_lease.lock().take();
+        if let Some(lease) = active_lease {
+            let coordinator = self.inner.coordinator.read().clone();
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, coordinator.release(&lease)).await;
         }
         if let Some(handle) = self.inner.writer_task.write().take() {
             handle.abort();
@@ -1031,14 +1069,37 @@ impl StreamClientInner {
         service: &StreamService,
         parameters: StreamParameters,
     ) -> StreamRequest {
+        let identity = self.identity.read();
         StreamRequest {
             requestid: self.request_id(),
             service: service.as_str().to_string(),
             command,
-            schwab_client_customer_id: self.identity.customer_id.clone(),
-            schwab_client_correl_id: self.identity.correl_id.clone(),
+            schwab_client_customer_id: identity.customer_id.clone(),
+            schwab_client_correl_id: identity.correl_id.clone(),
             parameters,
         }
+    }
+
+    async fn refresh_streamer_info(&self) -> Result<()> {
+        let Some(provider) = &self.info_provider else {
+            return Ok(());
+        };
+        let info = provider().await?;
+        let new_transport = if !info.streamer_socket_url.is_empty() {
+            crate::config::SchwabConfig::validate_url_domain(
+                &info.streamer_socket_url,
+                "websocket_url",
+            )?;
+            Some(WebSocketTransport::new(&info.streamer_socket_url)?)
+        } else {
+            None
+        };
+        let new_identity = StreamerIdentity::from_streamer_info(&info);
+        if let Some(transport) = new_transport {
+            *self.transport.write() = transport;
+        }
+        *self.identity.write() = new_identity;
+        Ok(())
     }
 
     fn cleanup(&self) {
@@ -1073,20 +1134,29 @@ impl StreamClientInner {
             }
 
             let logins = self.logins.load(Ordering::SeqCst);
-            let coordinator = self.coordinator.read().clone();
-            let ownership = crate::coordination::LeaseSession::acquire(
-                coordinator,
-                &format!("stream:{}", self.identity.customer_id),
-            )
-            .await;
-            let result = match ownership {
-                Ok(mut lease) => {
-                    // Never backwards: an overflow recovery may already have
-                    // advanced the generation past this lease's epoch.
-                    let base = lease.lease().epoch.saturating_sub(1);
-                    self.health
-                        .send_modify(|s| s.generation = s.generation.max(base));
-                    lease.run(self.connect_and_run()).await
+            let result = match self.refresh_streamer_info().await {
+                Ok(()) => {
+                    let coordinator = self.coordinator.read().clone();
+                    let customer_id = self.identity.read().customer_id.clone();
+                    let ownership = crate::coordination::LeaseSession::acquire(
+                        coordinator,
+                        &format!("stream:{customer_id}"),
+                    )
+                    .await;
+                    match ownership {
+                        Ok(mut lease) => {
+                            *self.active_lease.lock() = Some(lease.lease().clone());
+                            // Never backwards: an overflow recovery may already have
+                            // advanced the generation past this lease's epoch.
+                            let base = lease.lease().epoch.saturating_sub(1);
+                            self.health
+                                .send_modify(|s| s.generation = s.generation.max(base));
+                            let out = lease.run(self.connect_and_run()).await;
+                            *self.active_lease.lock() = None;
+                            out
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
                 Err(error) => Err(error),
             };
@@ -1225,7 +1295,8 @@ impl StreamClientInner {
         *self.closing.lock() = None;
         self.message_tx.begin_session();
 
-        let ws_stream = tokio::time::timeout(Duration::from_secs(5), self.transport.connect())
+        let transport = self.transport.read().clone();
+        let ws_stream = tokio::time::timeout(Duration::from_secs(5), transport.connect())
             .await
             .map_err(|_| {
                 Error::Stream(StreamError::ConnectionFailed(
@@ -1364,6 +1435,10 @@ impl StreamClientInner {
             .map_err(Error::Auth)?;
         *self.login_token.lock() = Some(secrecy::SecretString::from(access_token.clone()));
 
+        let (channel, function_id) = {
+            let identity = self.identity.read();
+            (identity.channel.clone(), identity.function_id.clone())
+        };
         let login_request = self.build_request(
             StreamCommand::Login,
             &StreamService::Admin,
@@ -1371,8 +1446,8 @@ impl StreamClientInner {
                 keys: None,
                 fields: None,
                 authorization: Some(access_token),
-                schwab_client_channel: Some(self.identity.channel.clone()),
-                schwab_client_function_id: Some(self.identity.function_id.clone()),
+                schwab_client_channel: Some(channel),
+                schwab_client_function_id: Some(function_id),
             },
         );
 
@@ -1398,9 +1473,12 @@ impl StreamClientInner {
                 }
                 _ => continue,
             };
-            {
-                if let Ok(stream_msg) = serde_json::from_str::<StreamMessage>(text.as_ref()) {
-                    self.note_frame_closing(&stream_msg);
+            if let Ok(frame) = serde_json::from_str::<StreamFrame>(text.as_ref()) {
+                let messages = frame.into_messages();
+                for stream_msg in &messages {
+                    self.note_frame_closing(stream_msg);
+                }
+                for stream_msg in messages {
                     if let StreamMessage::Response(response) = stream_msg
                         && let Some(item) = response.response.iter().find(|item| {
                             item.requestid == login_id
@@ -1411,17 +1489,27 @@ impl StreamClientInner {
                         if item.content.code == 0 {
                             info!("Authentication successful");
                             return Ok(());
-                        } else {
+                        }
+                        if matches!(
+                            StreamResponseCode::from_code(item.content.code),
+                            Some(StreamResponseCode::LoginDenied)
+                        ) {
                             return Err(Error::Stream(StreamError::AuthenticationFailed(
                                 item.content.msg.clone(),
                             )));
                         }
+                        // Transient codes (9/11/20) and any non-LoginDenied failure
+                        // reconnect with exponential backoff instead of permanently failing.
+                        return Err(Error::Stream(StreamError::ConnectionFailed(format!(
+                            "Login failed (code {}): {}",
+                            item.content.code, item.content.msg
+                        ))));
                     }
                 }
             }
         }
 
-        Err(Error::Stream(StreamError::AuthenticationFailed(
+        Err(Error::Stream(StreamError::ConnectionFailed(
             "Login response timeout".to_string(),
         )))
     }
@@ -1495,12 +1583,16 @@ impl StreamClientInner {
                 .get_service_fields(&service)
                 .or_else(|| StreamService::from_api_str(&service).map(|s| s.default_fields()))
                 .unwrap_or_else(LevelOneEquityFields::default_fields);
+            let (customer_id, correl_id) = {
+                let identity = self.identity.read();
+                (identity.customer_id.clone(), identity.correl_id.clone())
+            };
             let request = StreamRequest {
                 requestid: self.request_id(),
                 service: service.clone(),
                 command: subscribe_command(&service),
-                schwab_client_customer_id: self.identity.customer_id.clone(),
-                schwab_client_correl_id: self.identity.correl_id.clone(),
+                schwab_client_customer_id: customer_id,
+                schwab_client_correl_id: correl_id,
                 parameters: StreamParameters {
                     keys: Some(symbols.join(",")),
                     fields: Some(fields),
@@ -1519,7 +1611,7 @@ impl StreamClientInner {
                 loop {
                     match read_half.next().await {
                         Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
-                            let Ok(message) = serde_json::from_str::<StreamMessage>(text.as_ref())
+                            let Ok(frame) = serde_json::from_str::<StreamFrame>(text.as_ref())
                             else {
                                 warn!(
                                     frame_bytes = text.len(),
@@ -1528,28 +1620,39 @@ impl StreamClientInner {
                                 self.message_tx.record_unparsed();
                                 continue;
                             };
-                            self.note_frame_closing(&message);
-                            let code = match &message {
-                                StreamMessage::Response(response) => response
-                                    .response
-                                    .iter()
-                                    .find(|item| item.requestid == id)
-                                    .map(|item| item.content.code),
-                                _ => None,
-                            };
-                            // The replay's own acknowledgement is not news;
-                            // its refusal is.
-                            let succeeded = code
-                                .and_then(StreamResponseCode::from_code)
-                                .is_some_and(|c| c.is_success());
-                            if !succeeded {
-                                if held.len() < REPLAY_HOLD_LIMIT {
-                                    held.push(message);
-                                } else {
-                                    self.message_tx.record_dropped();
+                            let mut matched_code = None;
+                            for message in frame.into_messages() {
+                                self.note_frame_closing(&message);
+                                let code = match &message {
+                                    StreamMessage::Response(response) => response
+                                        .response
+                                        .iter()
+                                        .find(|item| item.requestid == id)
+                                        .map(|item| item.content.code),
+                                    _ => None,
+                                };
+                                if let Some(code) = code {
+                                    matched_code = Some(code);
+                                }
+                                // The replay's own acknowledgement is not news;
+                                // its refusal and any co-delivered notify/data
+                                // sections are.
+                                let is_only_success_ack = code
+                                    .and_then(StreamResponseCode::from_code)
+                                    .is_some_and(|c| c.is_success())
+                                    && matches!(
+                                        &message,
+                                        StreamMessage::Response(r) if r.response.len() == 1
+                                    );
+                                if !is_only_success_ack {
+                                    if held.len() < REPLAY_HOLD_LIMIT {
+                                        held.push(message);
+                                    } else {
+                                        self.message_tx.record_dropped();
+                                    }
                                 }
                             }
-                            if let Some(code) = code {
+                            if let Some(code) = matched_code {
                                 return Ok(code);
                             }
                         }
@@ -1578,7 +1681,14 @@ impl StreamClientInner {
                         | StreamResponseCode::FailedCommandAdd
                 )
             );
-            if !parsed_code.is_some_and(|c| c.is_success()) && !transient {
+            if transient {
+                // Fail reconnect so `session_ready()` is never called while a
+                // retained subscription remains unacknowledged.
+                return Err(Error::Stream(StreamError::ConnectionFailed(format!(
+                    "Transient failure replaying subscription for {service} (code {answer})"
+                ))));
+            }
+            if !parsed_code.is_some_and(|c| c.is_success()) {
                 warn!(
                     service = %service,
                     code = answer,
@@ -1594,51 +1704,57 @@ impl StreamClientInner {
         while let Some(msg) = read_half.next().await {
             match msg {
                 Ok(tokio_tungstenite::tungstenite::Message::Text(text)) => {
-                    match serde_json::from_str::<StreamMessage>(text.as_ref()) {
-                        Ok(stream_msg) => {
-                            // Resolve acks for response frames and track closing notices.
-                            self.note_frame_closing(&stream_msg);
-                            if let StreamMessage::Response(resp) = &stream_msg {
-                                for item in &resp.response {
-                                    let req_id = item.requestid.clone();
-                                    if let Some(tx) = self.pending_acks.write().remove(&req_id) {
-                                        let outcome = if let Some(code) =
-                                            StreamResponseCode::from_code(item.content.code)
+                    match serde_json::from_str::<StreamFrame>(text.as_ref()) {
+                        Ok(frame) => {
+                            for stream_msg in frame.into_messages() {
+                                // Resolve acks for response frames and track closing notices.
+                                self.note_frame_closing(&stream_msg);
+                                if let StreamMessage::Response(resp) = &stream_msg {
+                                    for item in &resp.response {
+                                        let req_id = item.requestid.clone();
+                                        if let Some(tx) = self.pending_acks.write().remove(&req_id)
                                         {
-                                            if code.is_success() {
-                                                Ok(())
+                                            let outcome = if let Some(code) =
+                                                StreamResponseCode::from_code(item.content.code)
+                                            {
+                                                if code.is_success() {
+                                                    Ok(())
+                                                } else {
+                                                    Err(Error::Stream(
+                                                        StreamError::SubscriptionFailed {
+                                                            service: item.service.clone(),
+                                                            code: item.content.code,
+                                                            message: item.content.msg.clone(),
+                                                        },
+                                                    ))
+                                                }
                                             } else {
                                                 Err(Error::Stream(
                                                     StreamError::SubscriptionFailed {
                                                         service: item.service.clone(),
-                                                        code: item.content.code,
-                                                        message: item.content.msg.clone(),
+                                                        code: -1,
+                                                        message: "Unknown response code"
+                                                            .to_string(),
                                                     },
                                                 ))
-                                            }
-                                        } else {
-                                            Err(Error::Stream(StreamError::SubscriptionFailed {
-                                                service: item.service.clone(),
-                                                code: -1,
-                                                message: "Unknown response code".to_string(),
-                                            }))
-                                        };
-                                        let _ = tx.send(outcome);
+                                            };
+                                            let _ = tx.send(outcome);
+                                        }
                                     }
                                 }
-                            }
 
-                            // Bucket the frame by (service, kind) before
-                            // consuming — Data frames carry per-service
-                            // payloads; Response/Notify are control-plane.
-                            record_stream_frame(&stream_msg);
+                                // Bucket the frame by (service, kind) before
+                                // consuming — Data frames carry per-service
+                                // payloads; Response/Notify are control-plane.
+                                record_stream_frame(&stream_msg);
 
-                            // A full queue is handled inside `send` (the
-                            // stream stays up and resumes under a new
-                            // generation); only a dropped receiver ends it.
-                            if self.message_tx.send(stream_msg).is_err() {
-                                warn!("Stream receiver dropped; closing the session");
-                                return Ok(LoopExit::ReceiverClosed);
+                                // A full queue is handled inside `send` (the
+                                // stream stays up and resumes under a new
+                                // generation); only a dropped receiver ends it.
+                                if self.message_tx.send(stream_msg).is_err() {
+                                    warn!("Stream receiver dropped; closing the session");
+                                    return Ok(LoopExit::ReceiverClosed);
+                                }
                             }
                         }
                         Err(e) => {
@@ -1747,7 +1863,6 @@ impl StreamClientInner {
     }
 }
 
-#[derive(Debug)]
 #[must_use = "a builder does nothing until `build` is called"]
 pub struct StreamClientBuilder {
     config: Option<StreamConfig>,
@@ -1757,6 +1872,18 @@ pub struct StreamClientBuilder {
     channel: Option<String>,
     function_id: Option<String>,
     socket_url: Option<String>,
+    info_provider: Option<StreamerInfoProvider>,
+}
+
+impl std::fmt::Debug for StreamClientBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamClientBuilder")
+            .field("config", &self.config)
+            .field("has_auth_manager", &self.auth_manager.is_some())
+            .field("has_customer_id", &self.customer_id.is_some())
+            .field("has_info_provider", &self.info_provider.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl StreamClientBuilder {
@@ -1769,6 +1896,7 @@ impl StreamClientBuilder {
             channel: None,
             function_id: None,
             socket_url: None,
+            info_provider: None,
         }
     }
 
@@ -1820,6 +1948,20 @@ impl StreamClientBuilder {
         self
     }
 
+    /// Optional async provider invoked before each connection and reconnect
+    /// attempt to refresh `StreamerInfo` (identity and socket URL, validated
+    /// via `validate_url_domain`).
+    pub fn streamer_info_provider<F, Fut>(mut self, provider: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<crate::types::accounts::StreamerInfo>>
+            + Send
+            + 'static,
+    {
+        self.info_provider = Some(Arc::new(move || Box::pin(provider())));
+        self
+    }
+
     pub fn build(self) -> Result<StreamClient> {
         let mut config = self
             .config
@@ -1830,9 +1972,11 @@ impl StreamClientBuilder {
         let auth_manager = self
             .auth_manager
             .ok_or_else(|| Error::Config("Auth manager required".to_string()))?;
-        let customer_id = self
-            .customer_id
-            .ok_or_else(|| Error::Config("Customer ID required".to_string()))?;
+        let customer_id = match self.customer_id {
+            Some(id) => id,
+            None if self.info_provider.is_some() => String::new(),
+            None => return Err(Error::Config("Customer ID required".to_string())),
+        };
         let correl_id = self.correl_id.unwrap_or_else(|| Uuid::new_v4().to_string());
 
         let mut identity = StreamerIdentity::new(customer_id, correl_id);
@@ -1843,7 +1987,7 @@ impl StreamClientBuilder {
             identity.function_id = function_id;
         }
 
-        StreamClient::new(config, auth_manager, identity)
+        StreamClient::new_with_provider(config, auth_manager, identity, self.info_provider)
     }
 }
 

@@ -195,10 +195,22 @@ fn broken(sequence: i64, reason: &str) -> Error {
 pub(crate) fn verify(conn: &mut Connection) -> Result<AuditChainReport> {
     let tx = conn.transaction().map_err(sql)?;
     let anchor = anchor(&tx)?;
+    let anchor_seq = anchor.as_ref().map(|(s, _)| *s);
+    if let Some(offending) = tx
+        .query_row(
+            "SELECT sequence FROM audit WHERE sequence<=?1 ORDER BY sequence LIMIT 1",
+            [anchor_seq.unwrap_or(0)],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(sql)?
+    {
+        return Err(broken(offending, "row exists at or before anchor sequence"));
+    }
     let mut expected_prev = anchor
         .as_ref()
         .map_or_else(|| GENESIS_HASH.to_owned(), |(_, h)| h.clone());
-    let mut previous_sequence = anchor.as_ref().map(|(s, _)| *s);
+    let mut previous_sequence = anchor_seq;
     let mut report = AuditChainReport {
         rows: 0,
         first_sequence: None,
@@ -241,6 +253,27 @@ pub(crate) fn verify(conn: &mut Connection) -> Result<AuditChainReport> {
         report.last_sequence = Some(sequence);
         previous_sequence = Some(sequence);
         expected_prev = hash;
+    }
+    drop(rows);
+    drop(statement);
+    if anchor.is_none() && report.rows > 0 && report.first_sequence != Some(1) {
+        return Err(broken(
+            report.first_sequence.unwrap_or(1),
+            "first audit row must have sequence 1",
+        ));
+    }
+    let expected_high_water = report.last_sequence.or(report.anchor_sequence).unwrap_or(0);
+    if let Some(seq) = tx
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name='audit'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(sql)?
+        && seq > expected_high_water
+    {
+        return Err(broken(seq, "trailing audit rows are missing"));
     }
     report.head_hash = expected_prev;
     Ok(report)

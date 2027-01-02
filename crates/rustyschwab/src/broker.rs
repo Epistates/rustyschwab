@@ -183,27 +183,74 @@ impl TradingBackend for SchwabClient {
         }))
     }
     async fn working_orders(&self, account: &str) -> Result<Vec<String>> {
-        let now = jiff::Timestamp::now();
-        let params = crate::types::trading::OrdersParams::new(
-            now - jiff::SignedDuration::from_hours(59 * 24),
-            now,
-        );
-        fn collect(order: &crate::types::trading::Order, ids: &mut Vec<String>) {
-            if !order.status.is_some_and(|s| s.is_terminal())
-                && order.cancelable != Some(false)
-                && let Some(id) = &order.order_id
+        use crate::{client::Op, types::trading::OrderStatus};
+        use serde_json::Value;
+        use std::collections::BTreeSet;
+
+        fn collect_value(order: &Value, ids: &mut BTreeSet<String>) {
+            let terminal = order
+                .get("status")
+                .and_then(|s| serde_json::from_value::<OrderStatus>(s.clone()).ok())
+                .is_some_and(|s| s.is_terminal());
+            let cancelable = order.get("cancelable").and_then(Value::as_bool) != Some(false);
+            if !terminal
+                && cancelable
+                && let Some(id) = crate::reconciliation::broker_id(order.get("orderId"))
             {
-                ids.push(id.clone());
+                ids.insert(id);
+                // Canceling a cancelable parent already covers its children.
+                return;
             }
-            for child in &order.child_order_strategies {
-                collect(child, ids);
+            if let Some(children) = order.get("childOrderStrategies").and_then(Value::as_array) {
+                for child in children {
+                    collect_value(child, ids);
+                }
             }
         }
-        let mut ids = Vec::new();
-        for order in self.get_account_orders(account, &params).await? {
-            collect(&order, &mut ids);
+
+        let now = self.clock().now();
+        let from = now - jiff::SignedDuration::from_hours(59 * 24);
+        let to = now + jiff::SignedDuration::from_secs(60);
+        let mut orders = self
+            .fetch_order_windows(
+                account,
+                from,
+                to,
+                128,
+                Op::protective_read("working_orders"),
+            )
+            .await?;
+        for stored in self
+            .execution_store()
+            .reconciliation_targets(account)
+            .await?
+        {
+            let Some(id) = crate::execution::canonical_order_id(&stored) else {
+                continue;
+            };
+            if orders.contains_key(&id) {
+                continue;
+            }
+            match self
+                .request::<Value>(
+                    Op::protective_read("working_order"),
+                    reqwest::Method::GET,
+                    &crate::client::order_path(account, &id)?,
+                )
+                .await
+            {
+                Ok(order) => {
+                    orders.insert(id, order);
+                }
+                Err(error) if error.http_status() == Some(reqwest::StatusCode::NOT_FOUND) => {}
+                Err(error) => return Err(error),
+            }
         }
-        Ok(ids)
+        let mut ids = BTreeSet::new();
+        for order in orders.values() {
+            collect_value(order, &mut ids);
+        }
+        Ok(ids.into_iter().collect())
     }
     async fn submission_admission(&self) -> Result<()> {
         self.submission_admission().await
@@ -247,25 +294,46 @@ impl TradingBackend for PaperBroker {
     fn paper(&self) -> Option<&PaperBroker> {
         Some(self)
     }
+    async fn operator_halt(&self) -> Result<Option<String>> {
+        self.operator_halt_read().await
+    }
     async fn readiness(&self, accounts: &[String], _max_age_ms: i64) -> Result<Readiness> {
-        self.execution_store().healthcheck().await?;
+        let storage_healthy = if self.is_read_only() {
+            self.read_only_healthcheck().await.is_ok()
+        } else {
+            self.execution_store().healthcheck().await.is_ok()
+        };
         let mut missing = 0;
         for account in accounts {
             if !self.config().accounts.contains_key(account) {
                 missing += 1;
             }
         }
-        let report = self.status().await?;
+        let (pending_submissions, report, halted) = if storage_healthy {
+            (
+                self.pending_count_for_read(accounts).await?,
+                self.status().await?,
+                self.operator_halt_read().await?,
+            )
+        } else {
+            (0, false, None)
+        };
+        let trading_ready = storage_healthy
+            && pending_submissions == 0
+            && report
+            && missing == 0
+            && !accounts.is_empty()
+            && !self.is_draining()
+            && halted.is_none();
+        metrics::gauge!(crate::metrics::PENDING_SUBMISSIONS).set(pending_submissions as f64);
+        metrics::gauge!(crate::metrics::UNRECONCILED_ACCOUNTS).set(missing as f64);
+        metrics::gauge!(crate::metrics::TRADING_READY).set(if trading_ready { 1.0 } else { 0.0 });
         Ok(Readiness {
-            reads_ready: true,
-            trading_ready: report
-                && missing == 0
-                && !accounts.is_empty()
-                && !self.is_draining()
-                && self.operator_halt().await?.is_none(),
+            reads_ready: storage_healthy,
+            trading_ready,
             tokens_valid: false,
-            storage_healthy: true,
-            pending_submissions: 0,
+            storage_healthy,
+            pending_submissions,
             unreconciled_accounts: missing,
             oldest_baseline_age_ms: None,
             circuit_open: false,

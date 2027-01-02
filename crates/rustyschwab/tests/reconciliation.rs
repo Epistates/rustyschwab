@@ -589,7 +589,10 @@ async fn the_lookback_is_read_in_consecutive_windows_inside_the_horizon() {
             listed.iter().map(|(window, _)| *window).collect::<Vec<_>>(),
             windows
                 .iter()
-                .map(|&(from, to)| (before(from), before(to)))
+                .map(|&(from, to)| {
+                    let end = if to == 0 { start + 60_000 } else { before(to) };
+                    (before(from), end)
+                })
                 .collect::<Vec<_>>(),
             "a lookback of {lookback_days} days"
         );
@@ -661,6 +664,8 @@ async fn a_full_page_is_read_again_as_its_two_halves() {
         .unwrap();
     assert!(report.reconciled);
     let start = report.started_at;
+    let end = start + 60_000;
+    let mid = (start - 2 * DAY_MS) + (end - (start - 2 * DAY_MS)) / 2;
     assert_eq!(
         listed_windows(&server)
             .await
@@ -668,9 +673,9 @@ async fn a_full_page_is_read_again_as_its_two_halves() {
             .map(|(window, _)| window)
             .collect::<Vec<_>>(),
         [
-            (start - 2 * DAY_MS, start),
-            (start - 2 * DAY_MS, start - DAY_MS),
-            (start - DAY_MS, start),
+            (start - 2 * DAY_MS, end),
+            (start - 2 * DAY_MS, mid),
+            (mid, end)
         ]
     );
 }
@@ -705,7 +710,10 @@ async fn an_older_unresolved_intent_widens_the_scan_to_just_before_it() {
     assert_eq!(report.unresolved_attempts, vec![id]);
     let windows = listed_windows(&server).await;
     assert_eq!(windows.len(), 1);
-    assert_eq!(windows[0].0, (created_at - 1000, report.started_at));
+    assert_eq!(
+        windows[0].0,
+        (created_at - 1000, report.started_at + 60_000)
+    );
 }
 
 /// Schwab's "no such order" for a reference this store never saw answered
@@ -897,7 +905,7 @@ impl HeldPass {
             async move { client.reconcile_account("hash", generation).await }
         });
         let started = tokio::select! {
-            started = started.recv() => started.unwrap(),
+            started = started.recv() => started.unwrap() - 60_000,
             ended = &mut pass => panic!("the pass ended before it listed orders: {ended:?}"),
         };
         Self {
@@ -1078,4 +1086,127 @@ async fn a_failed_pass_fails_closed_on_an_older_stored_generation() {
         .unwrap()
         .unwrap();
     assert!(!state.reconciled, "a baseline of an older generation stood");
+}
+
+#[tokio::test]
+async fn multi_leg_strategy_reservation_scales_by_fill_fraction_and_is_idempotent() {
+    let account = Account::new().await;
+    let id = account.accepted("spread", 4, 99).await;
+    // Record original reservation in audit (4 contracts, notional 1000).
+    let conn = rusqlite::Connection::open(account.journal.path()).unwrap();
+    conn.execute(
+        "UPDATE reservations SET quantity='4', notional='1000' WHERE id=?1",
+        [&id],
+    )
+    .unwrap();
+    drop(conn);
+    account
+        .journal
+        .record_event(
+            "risk_reserved",
+            &id,
+            json!({"quantity": "4", "notional": "1000"}),
+        )
+        .await
+        .unwrap();
+
+    // Unfilled spread (quantity=2 spread units vs 4 leg contracts) must NEVER shrink.
+    account
+        .pass(vec![json!({
+            "orderId": 99, "status": "WORKING",
+            "quantity": 2, "filledQuantity": 0, "remainingQuantity": 2
+        })])
+        .await;
+    assert_eq!(account.reservation(&id), (4.into(), 1000.into()));
+
+    // Inconsistent filled + remaining != total must NOT shrink.
+    account
+        .pass(vec![json!({
+            "orderId": 99, "status": "WORKING",
+            "quantity": 2, "filledQuantity": 1, "remainingQuantity": 2
+        })])
+        .await;
+    assert_eq!(account.reservation(&id), (4.into(), 1000.into()));
+
+    // Validated partial fill (1 of 2 spread units filled) scales proportionally to 2 / 500.
+    account
+        .pass(vec![json!({
+            "orderId": 99, "status": "WORKING",
+            "quantity": 2, "filledQuantity": 1, "remainingQuantity": 1
+        })])
+        .await;
+    assert_eq!(account.reservation(&id), (2.into(), 500.into()));
+
+    // Repeating the same reconciliation pass must be idempotent (no double-shrink).
+    account
+        .pass(vec![json!({
+            "orderId": 99, "status": "WORKING",
+            "quantity": 2, "filledQuantity": 1, "remainingQuantity": 1
+        })])
+        .await;
+    assert_eq!(account.reservation(&id), (2.into(), 500.into()));
+    assert_eq!(account.events("risk_reservation_filled").await, 1);
+}
+
+#[tokio::test]
+async fn day_net_transfers_ignores_invalid_transactions() {
+    use rustyschwab::{
+        risk::{PortfolioLimits, PortfolioRisk},
+        types::trading::TransactionType,
+    };
+    let server = MockServer::start().await;
+    let (client, _dir, _) = mock_client(&server, false);
+    let risk = std::sync::Arc::new(PortfolioRisk::new(
+        client.order_journal().database().clone(),
+        std::collections::HashMap::from([(
+            "hash".into(),
+            PortfolioLimits {
+                max_open_quantity: 10.into(),
+                max_open_notional: 1000.into(),
+                max_position_quantity: 10.into(),
+                max_snapshot_age_ms: 5000,
+                max_daily_loss: Some(100.into()),
+                option_multipliers: Default::default(),
+            },
+        )]),
+    ));
+    let client = client.with_risk_provider(risk).unwrap();
+    mount_empty_account(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/trader/v1/accounts/hash/transactions"))
+        .and(wiremock::matchers::query_param("types", "ACH_RECEIPT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"activityId": 1, "status": "VALID", "netAmount": 500.0},
+            {"activityId": 2, "status": "INVALID", "netAmount": 9999.0}
+        ])))
+        .mount(&server)
+        .await;
+    for kind in [
+        TransactionType::AchDisbursement,
+        TransactionType::CashReceipt,
+        TransactionType::CashDisbursement,
+        TransactionType::ElectronicFund,
+        TransactionType::WireIn,
+        TransactionType::WireOut,
+        TransactionType::Journal,
+    ] {
+        let name = serde_json::to_value(kind).unwrap();
+        Mock::given(method("GET"))
+            .and(path("/trader/v1/accounts/hash/transactions"))
+            .and(wiremock::matchers::query_param(
+                "types",
+                name.as_str().unwrap(),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+    }
+    client.reconcile_account("hash", 1).await.unwrap();
+    let state = client
+        .execution_store()
+        .account_state("hash")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.snapshot["_dayNetTransfers"], json!("500"));
 }

@@ -6,9 +6,16 @@
 //! overflow, a frame that could not be parsed) as a state change before
 //! anything produced after it, and drops what the gap made stale.
 
-use crate::types::streaming::{StreamEnd, StreamMessage, StreamStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::types::streaming::{StreamEnd, StreamMessage, StreamService, StreamStatus};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::mpsc;
+
+/// Dedicated bounded capacity for `ACCT_ACTIVITY` and control (`response`,
+/// `notify`, `state`) frames so quote bursts cannot drop them.
+const PRIORITY_LANE_CAPACITY: usize = 1024;
 
 /// A queued message with the stream state it was produced under.
 #[derive(Debug)]
@@ -17,7 +24,54 @@ pub(crate) struct Queued {
     /// Whether the stream was ready. Messages produced while it was not
     /// (between a reconnect and its resubscription) are never delivered.
     ready: bool,
+    /// Control and `ACCT_ACTIVITY` frames ride the dedicated priority lane and
+    /// remain deliverable while only the regular quote lane is overflowed.
+    bypass_overflow: bool,
     message: StreamMessage,
+}
+
+#[derive(Debug)]
+struct SharedDelivery {
+    /// Frames are being dropped until the consumer drains half the queue.
+    overflowed: AtomicBool,
+    /// The current session has logged in and replayed its subscriptions.
+    /// An overflow that drains resumes ready only if it is; a session that
+    /// becomes ready during an overflow is reported ready once it drains.
+    session_ready: AtomicBool,
+}
+
+fn is_protected_control(msg: &StreamMessage) -> bool {
+    matches!(
+        msg,
+        StreamMessage::Response(_) | StreamMessage::Notify(_) | StreamMessage::State(_)
+    )
+}
+
+fn split_message(msg: StreamMessage) -> (Option<StreamMessage>, Option<StreamMessage>) {
+    if is_protected_control(&msg) {
+        return (Some(msg), None);
+    }
+    if let StreamMessage::Data(data) = msg {
+        let mut priority = Vec::new();
+        let mut normal = Vec::new();
+        for item in data.data {
+            if item.service == StreamService::AcctActivity.as_str() {
+                priority.push(item);
+            } else {
+                normal.push(item);
+            }
+        }
+        let priority_msg = (!priority.is_empty()).then_some(StreamMessage::Data(
+            serde_json::from_value(serde_json::json!({ "data": priority }))
+                .expect("StreamData serialization round-trip"),
+        ));
+        let normal_msg = (!normal.is_empty()).then_some(StreamMessage::Data(
+            serde_json::from_value(serde_json::json!({ "data": normal }))
+                .expect("StreamData serialization round-trip"),
+        ));
+        return (priority_msg, normal_msg);
+    }
+    (None, Some(msg))
 }
 
 /// Generation-tagged sender feeding the subscriber queue.
@@ -30,28 +84,57 @@ pub(crate) struct Queued {
 /// has drained half the queue, then delivery resumes under a new generation,
 /// so the consumer re-baselines as after a reconnect without a new LOGIN or
 /// resubscription.
+///
+/// `ACCT_ACTIVITY` and control (`response`, `notify`) frames use a dedicated
+/// bounded lane so quote bursts cannot drop them.
 #[derive(Debug)]
 pub(crate) struct MessageSender {
     tx: mpsc::Sender<Queued>,
-    state: tokio::sync::watch::Sender<StreamStatus>,
-    /// Frames are being dropped until the consumer drains half the queue.
-    overflowed: AtomicBool,
-    /// The current session has logged in and replayed its subscriptions.
-    /// An overflow that drains resumes ready only if it is; a session that
-    /// becomes ready during an overflow is reported ready once it drains.
-    session_ready: AtomicBool,
+    priority_tx: mpsc::Sender<Queued>,
+    state: Arc<tokio::sync::watch::Sender<StreamStatus>>,
+    shared: Arc<SharedDelivery>,
 }
 
 impl MessageSender {
-    pub(crate) fn new(
-        tx: mpsc::Sender<Queued>,
+    pub(crate) fn channel(
+        capacity: usize,
         state: tokio::sync::watch::Sender<StreamStatus>,
-    ) -> Self {
-        Self {
-            tx,
-            state,
+        status_rx: tokio::sync::watch::Receiver<StreamStatus>,
+    ) -> (Self, MessageReceiver) {
+        let (tx, rx) = mpsc::channel(capacity);
+        let (priority_tx, priority_rx) = mpsc::channel(PRIORITY_LANE_CAPACITY);
+        let state = Arc::new(state);
+        let status_tx = Arc::downgrade(&state);
+        let shared = Arc::new(SharedDelivery {
             overflowed: AtomicBool::new(false),
             session_ready: AtomicBool::new(false),
+        });
+        let sender = Self {
+            tx,
+            priority_tx,
+            state,
+            shared: shared.clone(),
+        };
+        let receiver = MessageReceiver::with_shared(rx, priority_rx, status_rx, status_tx, shared);
+        (sender, receiver)
+    }
+
+    fn maybe_recover_overflow(&self) {
+        if self.shared.overflowed.load(Ordering::Acquire)
+            && self.tx.capacity() * 2 >= self.tx.max_capacity()
+            && self
+                .shared
+                .overflowed
+                .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.state.send_modify(|s| {
+                if s.ended.is_none() {
+                    let ready = self.shared.session_ready.load(Ordering::Acquire);
+                    s.generation += 1;
+                    s.ready = ready;
+                }
+            });
         }
     }
 
@@ -60,21 +143,46 @@ impl MessageSender {
     ///
     /// Returns `Err` only if the receiver has been dropped.
     pub(crate) fn send(&self, msg: StreamMessage) -> std::result::Result<(), String> {
-        if self.overflowed.load(Ordering::Acquire) {
+        let (priority_msg, normal_msg) = split_message(msg);
+        if let Some(msg) = priority_msg {
+            self.send_priority(msg)?;
+        }
+        if let Some(msg) = normal_msg {
+            self.send_normal(msg)?;
+        }
+        Ok(())
+    }
+
+    fn send_priority(&self, msg: StreamMessage) -> std::result::Result<(), String> {
+        let generation = self.state.borrow().generation;
+        let queued = Queued {
+            generation,
+            ready: self.shared.session_ready.load(Ordering::Acquire),
+            bypass_overflow: true,
+            message: msg,
+        };
+        match self.priority_tx.try_send(queued) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.record_loss();
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.record_loss();
+                Err("Stream receiver closed".into())
+            }
+        }
+    }
+
+    fn send_normal(&self, msg: StreamMessage) -> std::result::Result<(), String> {
+        if self.shared.overflowed.load(Ordering::Acquire) {
             if self.tx.capacity() * 2 < self.tx.max_capacity() {
                 self.record_loss();
                 return Ok(());
             }
             // Drained: what follows starts a new generation, ready if the
             // session is and the stream has not ended.
-            self.overflowed.store(false, Ordering::Release);
-            self.state.send_modify(|s| {
-                if s.ended.is_none() {
-                    let ready = self.session_ready.load(Ordering::Acquire);
-                    s.generation += 1;
-                    s.ready = ready;
-                }
-            });
+            self.maybe_recover_overflow();
         }
         let (generation, ready) = {
             let state = self.state.borrow();
@@ -83,12 +191,13 @@ impl MessageSender {
         let queued = Queued {
             generation,
             ready,
+            bypass_overflow: false,
             message: msg,
         };
         match self.tx.try_send(queued) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
-                self.overflowed.store(true, Ordering::Release);
+                self.shared.overflowed.store(true, Ordering::Release);
                 self.record_loss();
                 Ok(())
             }
@@ -102,8 +211,8 @@ impl MessageSender {
     /// A new connection starts clean and not ready, under a new generation:
     /// any gap belongs to the old one.
     pub(crate) fn begin_session(&self) {
-        self.session_ready.store(false, Ordering::Release);
-        self.overflowed.store(false, Ordering::Release);
+        self.shared.session_ready.store(false, Ordering::Release);
+        self.shared.overflowed.store(false, Ordering::Release);
         self.state.send_modify(|s| {
             s.generation += 1;
             s.ready = false;
@@ -114,8 +223,8 @@ impl MessageSender {
     /// The session logged in and replayed its subscriptions. During an
     /// overflow the stream turns ready when the queue drains.
     pub(crate) fn session_ready(&self) {
-        self.session_ready.store(true, Ordering::Release);
-        if !self.overflowed.load(Ordering::Acquire) {
+        self.shared.session_ready.store(true, Ordering::Release);
+        if !self.shared.overflowed.load(Ordering::Acquire) {
             self.state.send_modify(|s| {
                 if s.ended.is_none() {
                     s.ready = true;
@@ -126,13 +235,13 @@ impl MessageSender {
 
     /// The session is gone (for now): nothing is ready until the next one.
     pub(crate) fn session_lost(&self) {
-        self.session_ready.store(false, Ordering::Release);
+        self.shared.session_ready.store(false, Ordering::Release);
         self.state.send_modify(|s| s.ready = false);
     }
 
     /// The stream stopped for good; receivers end once drained.
     pub(crate) fn end(&self, reason: StreamEnd) {
-        self.session_ready.store(false, Ordering::Release);
+        self.shared.session_ready.store(false, Ordering::Release);
         self.state.send_if_modified(|s| {
             if s.ended.is_some() {
                 return false;
@@ -156,8 +265,8 @@ impl MessageSender {
         self.state.send_modify(|s| {
             s.lost_messages += 1;
             if s.ended.is_none() {
-                let ready = self.session_ready.load(Ordering::Acquire)
-                    && !self.overflowed.load(Ordering::Acquire);
+                let ready = self.shared.session_ready.load(Ordering::Acquire)
+                    && !self.shared.overflowed.load(Ordering::Acquire);
                 s.generation += 1;
                 s.ready = ready;
             }
@@ -186,8 +295,12 @@ impl MessageSender {
 #[derive(Debug)]
 pub struct MessageReceiver {
     rx: mpsc::Receiver<Queued>,
+    priority_rx: mpsc::Receiver<Queued>,
+    priority_open: bool,
     pending: Option<Queued>,
     state: tokio::sync::watch::Receiver<StreamStatus>,
+    status_tx: Weak<tokio::sync::watch::Sender<StreamStatus>>,
+    shared: Arc<SharedDelivery>,
     /// The status last reported to the consumer (at first, the status when
     /// the receiver was created).
     reported: StreamStatus,
@@ -197,17 +310,48 @@ pub struct MessageReceiver {
 }
 
 impl MessageReceiver {
-    pub(crate) fn new(
+    fn with_shared(
         rx: mpsc::Receiver<Queued>,
+        priority_rx: mpsc::Receiver<Queued>,
         mut state: tokio::sync::watch::Receiver<StreamStatus>,
+        status_tx: Weak<tokio::sync::watch::Sender<StreamStatus>>,
+        shared: Arc<SharedDelivery>,
     ) -> Self {
         let reported = state.borrow_and_update().clone();
         Self {
             rx,
+            priority_rx,
+            priority_open: true,
             pending: None,
             state,
+            status_tx,
+            shared,
             reported,
             unreported: false,
+        }
+    }
+
+    fn maybe_recover_overflow(&self) {
+        if !self.shared.overflowed.load(Ordering::Acquire) {
+            return;
+        }
+        if self.rx.len() * 2 > self.rx.max_capacity() {
+            return;
+        }
+        if self
+            .shared
+            .overflowed
+            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            && let Some(status_tx) = self.status_tx.upgrade()
+        {
+            status_tx.send_modify(|s| {
+                if s.ended.is_none() {
+                    let ready = self.shared.session_ready.load(Ordering::Acquire);
+                    s.generation += 1;
+                    s.ready = ready;
+                }
+            });
         }
     }
 
@@ -220,20 +364,32 @@ impl MessageReceiver {
     /// can keep reading.
     pub async fn recv(&mut self) -> Option<StreamMessage> {
         loop {
-            let next = self.pending.take().or_else(|| self.rx.try_recv().ok());
+            let next = self
+                .pending
+                .take()
+                .or_else(|| self.priority_rx.try_recv().ok())
+                .or_else(|| self.rx.try_recv().ok());
             if let Some(queued) = next {
                 if self.deliverable(&queued) {
+                    if !self.changed() {
+                        self.maybe_recover_overflow();
+                    }
                     return Some(queued.message);
                 }
                 if self.changed() {
                     // Newer than what the consumer knows: report the change
-                    // first, then judge the message against it.
+                    // first (preserving any not-ready gap before recovering
+                    // overflow), then judge the message against it.
                     self.pending = Some(queued);
                     return Some(self.report());
                 }
                 // Produced before a restart the consumer was already told
                 // of, or while the stream was not ready.
+                self.maybe_recover_overflow();
                 continue;
+            }
+            if !self.changed() {
+                self.maybe_recover_overflow();
             }
             if self.reported.ended.is_some()
                 && self.state.borrow().ended.is_some()
@@ -246,6 +402,8 @@ impl MessageReceiver {
             }
             let Self {
                 rx,
+                priority_rx,
+                priority_open,
                 state,
                 unreported,
                 pending,
@@ -253,7 +411,14 @@ impl MessageReceiver {
             } = self;
             if state.has_changed().is_ok() {
                 tokio::select! {
+                    biased;
                     changed = state.changed() => *unreported |= changed.is_ok(),
+                    item = priority_rx.recv(), if *priority_open => {
+                        match item {
+                            Some(item) => *pending = Some(item),
+                            None => *priority_open = false,
+                        }
+                    }
                     item = rx.recv() => *pending = Some(item?),
                 }
             } else {
@@ -269,7 +434,13 @@ impl MessageReceiver {
     }
 
     fn deliverable(&self, queued: &Queued) -> bool {
-        self.reported.ready && queued.ready && queued.generation == self.reported.generation
+        if queued.bypass_overflow {
+            queued.ready
+                && queued.generation == self.reported.generation
+                && self.reported.ended.is_none()
+        } else {
+            self.reported.ready && queued.ready && queued.generation == self.reported.generation
+        }
     }
 
     /// Report the current status, dropping queued messages it makes stale so
@@ -277,17 +448,28 @@ impl MessageReceiver {
     fn report(&mut self) -> StreamMessage {
         self.reported = self.state.borrow_and_update().clone();
         self.unreported = false;
-        let mut next = self.pending.take().or_else(|| self.rx.try_recv().ok());
+        let mut next = self
+            .pending
+            .take()
+            .or_else(|| self.priority_rx.try_recv().ok())
+            .or_else(|| self.rx.try_recv().ok());
         loop {
             match next {
                 Some(queued) if self.deliverable(&queued) => {
                     self.pending = Some(queued);
                     break;
                 }
-                Some(_) => next = self.rx.try_recv().ok(),
+                Some(_) => {
+                    next = self
+                        .priority_rx
+                        .try_recv()
+                        .ok()
+                        .or_else(|| self.rx.try_recv().ok());
+                }
                 None => break,
             }
         }
+        self.maybe_recover_overflow();
         StreamMessage::State(self.reported.clone())
     }
 }
@@ -296,42 +478,128 @@ impl MessageReceiver {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn quote(sym: &str) -> StreamMessage {
+        serde_json::from_value(serde_json::json!({
+            "data": [{
+                "service": "LEVELONE_EQUITIES",
+                "timestamp": 1,
+                "command": "SUBS",
+                "content": [{"key": sym}]
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn acct_activity() -> StreamMessage {
+        serde_json::from_value(serde_json::json!({
+            "data": [{
+                "service": "ACCT_ACTIVITY",
+                "timestamp": 1,
+                "command": "SUBS",
+                "content": [{"key": "Account Activity"}]
+            }]
+        }))
+        .unwrap()
+    }
+
     /// Overflow drops frames (counted) while the queue is full, then, once
     /// half of it has drained, resumes delivery under a new generation
     /// without tearing the connection down.
-    #[test]
-    fn overflow_recovers_under_a_new_generation_once_drained() {
-        let (health, _status) = tokio::sync::watch::channel(StreamStatus {
+    #[tokio::test]
+    async fn overflow_recovers_under_a_new_generation_once_drained() {
+        let (health, status_rx) = tokio::sync::watch::channel(StreamStatus {
             ready: true,
             generation: 1,
             lost_messages: 0,
             ..Default::default()
         });
-        let (tx, mut rx) = mpsc::channel(2);
-        let sender = MessageSender::new(tx, health.clone());
+        let (sender, mut receiver) = MessageSender::channel(2, health, status_rx);
         sender.session_ready();
-        let beat = || serde_json::from_str::<StreamMessage>(r#"{"notify":[]}"#).unwrap();
-        sender.send(beat()).unwrap();
-        sender.send(beat()).unwrap();
+        sender.send(quote("A")).unwrap();
+        sender.send(quote("B")).unwrap();
         // Full: dropped, counted, not ready; the socket is not closed.
-        sender.send(beat()).unwrap();
-        let status = health.borrow().clone();
+        sender.send(quote("C")).unwrap();
+        let status = sender.state.borrow().clone();
         assert!(!status.ready);
         assert_eq!((status.generation, status.lost_messages), (1, 1));
         // Still full: dropped again.
-        sender.send(beat()).unwrap();
-        assert_eq!(health.borrow().lost_messages, 2);
-        // The consumer drains; the next frame opens generation 2, ready.
-        assert_eq!(rx.try_recv().unwrap().generation, 1);
-        assert_eq!(rx.try_recv().unwrap().generation, 1);
-        sender.send(beat()).unwrap();
-        let status = health.borrow().clone();
-        assert!(status.ready);
-        assert_eq!(status.generation, 2);
-        assert_eq!(rx.try_recv().unwrap().generation, 2);
+        sender.send(quote("D")).unwrap();
+        assert_eq!(sender.state.borrow().lost_messages, 2);
+        // Draining via receiver delivers pre-gap frames first, then the gap
+        // state, then recovers overflow automatically without waiting for
+        // another producer frame.
+        assert!(matches!(
+            receiver.recv().await,
+            Some(StreamMessage::Data(_))
+        ));
+        assert!(matches!(
+            receiver.recv().await,
+            Some(StreamMessage::Data(_))
+        ));
+        assert!(matches!(
+            receiver.recv().await,
+            Some(StreamMessage::State(s)) if !s.ready && s.generation == 1 && s.lost_messages == 2
+        ));
+        assert!(matches!(
+            receiver.recv().await,
+            Some(StreamMessage::State(s)) if s.ready && s.generation == 2 && s.lost_messages == 2
+        ));
         // A dropped receiver is the only error.
-        drop(rx);
-        assert!(sender.send(beat()).is_err());
+        drop(receiver);
+        assert!(sender.send(quote("E")).is_err());
+    }
+
+    /// `ACCT_ACTIVITY` and control frames ride the dedicated priority lane and
+    /// are delivered even when quote bursts overflow the regular queue.
+    #[tokio::test]
+    async fn acct_activity_and_control_frames_survive_quote_overflow() {
+        let (health, status_rx) = tokio::sync::watch::channel(StreamStatus::default());
+        let (sender, mut receiver) = MessageSender::channel(2, health, status_rx);
+        sender.begin_session();
+        sender.session_ready();
+        assert!(matches!(
+            receiver.recv().await,
+            Some(StreamMessage::State(s)) if s.ready
+        ));
+        sender.send(quote("A")).unwrap();
+        sender.send(quote("B")).unwrap();
+        sender.send(quote("OVERFLOW")).unwrap();
+        assert_eq!(sender.state.borrow().lost_messages, 1);
+        // Priority frames must not be dropped.
+        sender.send(acct_activity()).unwrap();
+        sender.send(heartbeat("keep")).unwrap();
+        assert_eq!(sender.state.borrow().lost_messages, 1);
+
+        let mut got_acct = false;
+        let mut got_hb = false;
+        for _ in 0..5 {
+            match tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+                .await
+                .unwrap()
+            {
+                Some(StreamMessage::Data(d))
+                    if d.data.iter().any(|i| i.service == "ACCT_ACTIVITY") =>
+                {
+                    got_acct = true;
+                }
+                Some(StreamMessage::Notify(n))
+                    if n.notify[0].heartbeat.as_deref() == Some("keep") =>
+                {
+                    got_hb = true;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        assert!(
+            got_acct,
+            "ACCT_ACTIVITY must not be dropped during quote burst"
+        );
+        assert!(
+            got_hb,
+            "control frames must not be dropped during quote burst"
+        );
     }
 
     /// An overflow that begins while a new session replays its
@@ -339,23 +607,21 @@ mod tests {
     /// ready: readiness follows the session, not the moment the gap began.
     #[test]
     fn an_overflow_during_replay_resumes_ready_once_the_session_is() {
-        let (health, _status) = tokio::sync::watch::channel(StreamStatus::default());
-        let (tx, mut rx) = mpsc::channel(2);
-        let sender = MessageSender::new(tx, health.clone());
+        let (health, status_rx) = tokio::sync::watch::channel(StreamStatus::default());
+        let (sender, mut receiver) = MessageSender::channel(2, health, status_rx);
         sender.begin_session();
-        let beat = || serde_json::from_str::<StreamMessage>(r#"{"notify":[]}"#).unwrap();
         for _ in 0..3 {
-            sender.send(beat()).unwrap();
+            sender.send(quote("A")).unwrap();
         }
         // Ready while overflowed: reported once the queue drains.
         sender.session_ready();
-        assert!(!health.borrow().ready);
-        rx.try_recv().unwrap();
-        rx.try_recv().unwrap();
-        sender.send(beat()).unwrap();
-        let status = health.borrow().clone();
+        assert!(!sender.state.borrow().ready);
+        receiver.rx.try_recv().unwrap();
+        receiver.rx.try_recv().unwrap();
+        sender.send(quote("B")).unwrap();
+        let status = sender.state.borrow().clone();
         assert!(status.ready);
-        let delivered = rx.try_recv().unwrap();
+        let delivered = receiver.rx.try_recv().unwrap();
         assert!(delivered.ready);
         assert_eq!(delivered.generation, status.generation);
     }
@@ -363,10 +629,8 @@ mod tests {
     /// A stream that ends says why, and its receiver then ends too.
     #[tokio::test]
     async fn an_ended_stream_ends_its_receiver() {
-        let (health, status) = tokio::sync::watch::channel(StreamStatus::default());
-        let (tx, rx) = mpsc::channel(4);
-        let sender = MessageSender::new(tx, health);
-        let mut receiver = MessageReceiver::new(rx, status);
+        let (health, status_rx) = tokio::sync::watch::channel(StreamStatus::default());
+        let (sender, mut receiver) = MessageSender::channel(4, health, status_rx);
         sender.end(StreamEnd::Replaced);
         let Some(StreamMessage::State(state)) = receiver.recv().await else {
             panic!("the end is reported first");
@@ -381,18 +645,27 @@ mod tests {
         initial: StreamStatus,
     ) -> (
         mpsc::Sender<Queued>,
-        tokio::sync::watch::Sender<StreamStatus>,
+        Arc<tokio::sync::watch::Sender<StreamStatus>>,
         MessageReceiver,
     ) {
         let (tx, rx) = mpsc::channel(capacity);
+        let (_priority_tx, priority_rx) = mpsc::channel(PRIORITY_LANE_CAPACITY);
         let (status, state) = tokio::sync::watch::channel(initial);
-        (tx, status, MessageReceiver::new(rx, state))
+        let status = Arc::new(status);
+        let shared = Arc::new(SharedDelivery {
+            overflowed: AtomicBool::new(false),
+            session_ready: AtomicBool::new(true),
+        });
+        let receiver =
+            MessageReceiver::with_shared(rx, priority_rx, state, Arc::downgrade(&status), shared);
+        (tx, status, receiver)
     }
 
     fn queued(generation: u64, ready: bool, message: StreamMessage) -> Queued {
         Queued {
             generation,
             ready,
+            bypass_overflow: false,
             message,
         }
     }
@@ -513,10 +786,8 @@ mod tests {
     /// follows is delivered; nothing else would ever turn it back on.
     #[tokio::test]
     async fn an_unparseable_frame_is_reported_as_a_gap_and_delivery_continues() {
-        let (tx, rx) = mpsc::channel(8);
-        let (status, state) = tokio::sync::watch::channel(StreamStatus::default());
-        let sender = MessageSender::new(tx, status);
-        let mut receiver = MessageReceiver::new(rx, state);
+        let (status, status_rx) = tokio::sync::watch::channel(StreamStatus::default());
+        let (sender, mut receiver) = MessageSender::channel(8, status, status_rx);
         sender.begin_session();
         sender.session_ready();
         assert!(matches!(
@@ -598,10 +869,8 @@ mod tests {
 
     #[tokio::test]
     async fn end_is_idempotent_and_receiver_stops_after_terminal_state() {
-        let (tx, rx) = mpsc::channel(4);
-        let (status, state) = tokio::sync::watch::channel(StreamStatus::default());
-        let sender = MessageSender::new(tx, status.clone());
-        let mut receiver = MessageReceiver::new(rx, state);
+        let (status, status_rx) = tokio::sync::watch::channel(StreamStatus::default());
+        let (sender, mut receiver) = MessageSender::channel(4, status.clone(), status_rx);
 
         sender.end(StreamEnd::ServerClosed);
         sender.end(StreamEnd::Idle);
@@ -620,10 +889,8 @@ mod tests {
 
     #[tokio::test]
     async fn receiver_resumes_reading_after_begin_session() {
-        let (tx, rx) = mpsc::channel(4);
-        let (status, state) = tokio::sync::watch::channel(StreamStatus::default());
-        let sender = MessageSender::new(tx, status);
-        let mut receiver = MessageReceiver::new(rx, state);
+        let (status, status_rx) = tokio::sync::watch::channel(StreamStatus::default());
+        let (sender, mut receiver) = MessageSender::channel(4, status, status_rx);
 
         sender.end(StreamEnd::Disconnected);
         assert!(matches!(
@@ -649,25 +916,23 @@ mod tests {
 
     #[test]
     fn overflow_recovery_and_unparsed_never_re_enable_ended_stream() {
-        let (health, _status) = tokio::sync::watch::channel(StreamStatus::default());
-        let (tx, mut rx) = mpsc::channel(2);
-        let sender = MessageSender::new(tx, health.clone());
+        let (health, status_rx) = tokio::sync::watch::channel(StreamStatus::default());
+        let (sender, mut receiver) = MessageSender::channel(2, health, status_rx);
         sender.begin_session();
         sender.session_ready();
-        let beat = || serde_json::from_str::<StreamMessage>(r#"{"notify":[]}"#).unwrap();
-        sender.send(beat()).unwrap();
-        sender.send(beat()).unwrap();
-        sender.send(beat()).unwrap(); // triggers overflow
+        sender.send(quote("A")).unwrap();
+        sender.send(quote("B")).unwrap();
+        sender.send(quote("C")).unwrap(); // triggers overflow
         sender.end(StreamEnd::Replaced);
-        rx.try_recv().unwrap();
-        rx.try_recv().unwrap();
+        receiver.rx.try_recv().unwrap();
+        receiver.rx.try_recv().unwrap();
         // Sending after drain must NOT mark the ended stream ready.
-        sender.send(beat()).unwrap();
-        let status = health.borrow().clone();
+        sender.send(quote("D")).unwrap();
+        let status = sender.state.borrow().clone();
         assert!(!status.ready);
         assert_eq!(status.ended, Some(StreamEnd::Replaced));
         sender.record_unparsed();
-        let status = health.borrow().clone();
+        let status = sender.state.borrow().clone();
         assert!(!status.ready);
         assert_eq!(status.ended, Some(StreamEnd::Replaced));
     }

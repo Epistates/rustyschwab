@@ -82,11 +82,27 @@ pub fn regular_session_open(hours: &MarketHours, date: &str, at_ms: i64) -> Resu
     Ok(open)
 }
 /// The multiplier must match the chosen feed's documented size units.
+/// Uses `max(bid_time, ask_time)` as `source_at_ms` so one-sided BBO updates
+/// advance instead of stalling behind the older side.
 pub fn normalize_quote(
     symbol: &str,
     item: &QuoteItem,
     size_multiplier: Decimal,
 ) -> Result<PaperEventKind> {
+    let (event, _, _) = normalize_quote_sides(symbol, item, size_multiplier, None)?;
+    Ok(event)
+}
+
+/// Normalize a Schwab equity quote while tracking independent bid and ask
+/// source timestamps. When `prev` is provided, an unchanged side's executable
+/// size is zeroed so stale liquidity is never replenished, and a backward
+/// timestamp on either side is rejected.
+pub(crate) fn normalize_quote_sides(
+    symbol: &str,
+    item: &QuoteItem,
+    size_multiplier: Decimal,
+    prev: Option<(i64, i64)>,
+) -> Result<(PaperEventKind, i64, i64)> {
     let deny = || {
         Error::InvalidParameter(
             "Paper feed requires identified real-time equity BBO, side timestamps and sizes".into(),
@@ -111,17 +127,33 @@ pub fn normalize_quote(
             .checked_mul(size_multiplier)
             .ok_or_else(deny)
     };
-    Ok(PaperEventKind::Quote {
-        symbol: symbol.into(),
-        source_at_ms: quote
-            .bid_time
-            .ok_or_else(deny)?
-            .min(quote.ask_time.ok_or_else(deny)?),
-        bid: decimal(quote.bid_price)?,
-        ask: decimal(quote.ask_price)?,
-        bid_size: size(quote.bid_size)?,
-        ask_size: size(quote.ask_size)?,
-    })
+    let bid_time = quote.bid_time.ok_or_else(deny)?;
+    let ask_time = quote.ask_time.ok_or_else(deny)?;
+    let mut bid_size = size(quote.bid_size)?;
+    let mut ask_size = size(quote.ask_size)?;
+    if let Some((prev_bid, prev_ask)) = prev {
+        if bid_time < prev_bid || ask_time < prev_ask {
+            return Err(deny());
+        }
+        if bid_time <= prev_bid {
+            bid_size = Decimal::ZERO;
+        }
+        if ask_time <= prev_ask {
+            ask_size = Decimal::ZERO;
+        }
+    }
+    Ok((
+        PaperEventKind::Quote {
+            symbol: symbol.into(),
+            source_at_ms: bid_time.max(ask_time),
+            bid: decimal(quote.bid_price)?,
+            ask: decimal(quote.ask_price)?,
+            bid_size,
+            ask_size,
+        },
+        bid_time,
+        ask_time,
+    ))
 }
 
 /// Owns a separate market-data client. Only read endpoints are called.
@@ -249,23 +281,28 @@ impl SchwabPaperFeed {
                 tracing::warn!(%symbol, "paper feed: Schwab returned no quote; skipped");
                 continue;
             };
-            let event = match normalize_quote(symbol, item, self.size_multiplier) {
-                Ok(event) => event,
-                Err(error) => {
-                    tracing::warn!(%symbol, %error, "paper feed: unusable quote; skipped");
-                    continue;
-                }
-            };
-            if let PaperEventKind::Quote { source_at_ms, .. } = &event
-                && self
-                    .paper
-                    .quote_watermark(symbol)
-                    .await?
-                    .is_some_and(|last| *source_at_ms <= last)
-            {
+            let prev = self.paper.quote_side_watermarks(symbol).await?;
+            let (event, bid_time, ask_time) =
+                match normalize_quote_sides(symbol, item, self.size_multiplier, prev) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        tracing::warn!(%symbol, %error, "paper feed: unusable quote; skipped");
+                        continue;
+                    }
+                };
+            if prev.is_some_and(|(pb, pa)| bid_time <= pb && ask_time <= pa) {
                 continue;
             }
-            match self.publish(event).await {
+            match self
+                .paper
+                .append_live_quote_with_sides(
+                    event,
+                    bid_time,
+                    ask_time,
+                    PaperEventSource::SchwabRest,
+                )
+                .await
+            {
                 Ok(_) => {}
                 Err(error @ Error::InvalidParameter(_)) => {
                     tracing::warn!(%symbol, %error, "paper feed: the venue refused a quote; skipped");
@@ -300,5 +337,39 @@ mod tests {
         assert_eq!(trading_date(winter), date(2024, 1, 16));
         let open = utc(2024, 5, 17, 13, 30, 0);
         assert_eq!(trading_date(open), date(2024, 5, 17));
+    }
+
+    #[test]
+    fn normalize_quote_sides_advances_one_sided_bbo_and_zeros_unchanged_side() {
+        use super::*;
+        let item: QuoteItem = serde_json::from_value(serde_json::json!({
+            "symbol": "ABC",
+            "assetMainType": "EQUITY",
+            "realtime": true,
+            "quote": {
+                "bidPrice": 10.0, "askPrice": 10.5,
+                "bidSize": 2, "askSize": 5,
+                "bidTime": 100, "askTime": 120
+            }
+        }))
+        .unwrap();
+        let (event, bid_t, ask_t) =
+            normalize_quote_sides("ABC", &item, Decimal::from(100), Some((100, 110))).unwrap();
+        assert_eq!((bid_t, ask_t), (100, 120));
+        match event {
+            PaperEventKind::Quote {
+                source_at_ms,
+                bid_size,
+                ask_size,
+                ..
+            } => {
+                assert_eq!(source_at_ms, 120);
+                assert_eq!(bid_size, Decimal::ZERO, "unchanged bid side must zero size");
+                assert_eq!(ask_size, Decimal::from(500));
+            }
+            _ => panic!("expected quote"),
+        }
+        // Backward timestamp on either side is refused.
+        assert!(normalize_quote_sides("ABC", &item, Decimal::from(100), Some((101, 110))).is_err());
     }
 }
