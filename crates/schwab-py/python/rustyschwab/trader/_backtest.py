@@ -351,6 +351,7 @@ async def run_backtest(
 ) -> RunResult:
     freq = minutes if frequency is None else frequency
     candle_ms = _candle_ms(frequency_type, freq)
+    extended_hours = frequency_type == "minute" and not simulation.regular_hours_only
     histories = []
     for symbol in symbols:
         if client is not None:
@@ -361,7 +362,7 @@ async def run_backtest(
                 end_ms,
                 frequency_type=frequency_type,
                 frequency=freq,
-                extended_hours=not simulation.regular_hours_only,
+                extended_hours=extended_hours,
             )
         else:
             candles = await store.candles(
@@ -370,7 +371,7 @@ async def run_backtest(
                 end_ms,
                 frequency_type=frequency_type,
                 frequency=freq,
-                extended_hours=not simulation.regular_hours_only,
+                extended_hours=extended_hours,
             )
             history = {"symbol": symbol, "empty": not candles, "candles": candles}
         histories.append(history)
@@ -416,7 +417,7 @@ async def run_backtest(
         broker = await PaperBroker.open(
             directory / "venue.sqlite3",
             simulation.paper_config(
-                cash, clock="replay", quote_max_age_ms=max(60_000, candle_ms), limits=limits
+                cash, clock="replay", quote_max_age_ms=min(60_000, candle_ms), limits=limits
             ),
         )
         tc = Context("backtest", symbols, cash, max_candles=max_candles)

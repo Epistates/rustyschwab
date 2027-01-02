@@ -455,12 +455,18 @@ async def test_backtest_passes_extended_hours_and_default_quote_max_age(
     monkeypatch.setattr(_backtest.PaperBroker, "open", spy_open)
 
     class SpyStore:
-        async def candles(self, symbol: str, start_ms: int, end_ms: int, **kwargs: Any) -> list[dict[str, Any]]:
+        async def candles(
+            self,
+            symbol: str,
+            start_ms: int,
+            end_ms: int,
+            **kwargs: Any,
+        ) -> list[dict[str, Any]]:
             captured["extended_hours"] = kwargs.get("extended_hours")
-            day_ms = 86_400_000
+            step_ms = 60_000 if kwargs.get("frequency_type") == "minute" else 86_400_000
             return [
                 {
-                    "datetime": OPEN + i * day_ms,
+                    "datetime": OPEN + i * step_ms,
                     "open": 10.0,
                     "high": 10.5,
                     "low": 9.5,
@@ -469,6 +475,25 @@ async def test_backtest_passes_extended_hours_and_default_quote_max_age(
                 }
                 for i in range(2)
             ]
+
+    await _backtest.run_backtest(
+        lambda tc, ev: None,
+        ("ABC",),
+        client=None,
+        store=SpyStore(),  # type: ignore[arg-type]
+        start_ms=OPEN,
+        end_ms=OPEN + 2 * MINUTE,
+        frequency_type="minute",
+        cash=Decimal(1000),
+        simulation=Simulation(regular_hours_only=False),
+        level1=False,
+        level2=False,
+        keep_state=None,
+        limits=None,
+        max_candles=None,
+    )
+    assert captured["extended_hours"] is True
+    assert captured["paper_config"]["quote_max_age_ms"] == 60_000
 
     await _backtest.run_backtest(
         lambda tc, ev: None,
@@ -486,8 +511,8 @@ async def test_backtest_passes_extended_hours_and_default_quote_max_age(
         limits=None,
         max_candles=None,
     )
-    assert captured["extended_hours"] is True
-    assert captured["paper_config"]["quote_max_age_ms"] == 86_400_000
+    assert captured["extended_hours"] is False
+    assert captured["paper_config"]["quote_max_age_ms"] == 60_000
 
 
 async def test_daily_backtest_expires_carried_day_order_after_next_bar(tmp_path: Path) -> None:
