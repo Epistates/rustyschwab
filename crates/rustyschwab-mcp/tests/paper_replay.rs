@@ -335,6 +335,31 @@ async fn backup_replay_follows_a_cleared_daily_loss_halt() {
     broker.apply(quote(4, 300, "99", "99.01")).await.unwrap();
     assert!(broker.operator_halt().await.unwrap().is_some());
     broker.clear_operator_halt("desk").await.unwrap();
+    // Clearing the halt does not reset the session mark: submitting while still
+    // down past the cap fails closed and re-trips the halt.
+    let err = broker
+        .place_order("paper-demo", &order("still-down"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, rustyschwab::Error::Halted(_)),
+        "expected Halted, got {err:?}"
+    );
+    assert!(broker.operator_halt().await.unwrap().is_some());
+    // A new session resets the daily mark once the operator clears the halt.
+    broker
+        .apply(PaperEvent {
+            sequence: 5,
+            at_ms: 400,
+            kind: PaperEventKind::Session {
+                session_id: "day-2".into(),
+                open: true,
+            },
+        })
+        .await
+        .unwrap();
+    broker.apply(quote(6, 410, "99", "99.01")).await.unwrap();
+    broker.clear_operator_halt("desk").await.unwrap();
     broker
         .place_order("paper-demo", &order("second"))
         .await
