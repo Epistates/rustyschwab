@@ -31,7 +31,7 @@ import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from decimal import ROUND_DOWN, ROUND_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -168,6 +168,86 @@ def risk_limits(account_hash: str, price: Decimal, holding: Decimal) -> dict[str
     }
 
 
+CONFLICTING_MCP_ENV = frozenset({
+    "SCHWAB_METRICS_BIND",
+    "SCHWAB_HEALTH_BIND",
+    "SCHWAB_MCP_APPROVAL_WEBHOOK",
+    "SCHWAB_MCP_IDENTITY_FILE",
+})
+
+
+def mask_cli_account(value: str) -> str:
+    """Mask an account selector for console output, keeping at most last 4 chars."""
+    return f"…{value[-4:]}" if len(value) > 4 else "[redacted]"
+
+
+def parse_reference_price(raw: Any) -> Decimal | None:
+    """Parse a positive finite reference price, or return ``None``."""
+    try:
+        value = Decimal(str(raw if raw is not None else 0))
+    except InvalidOperation:
+        return None
+    if not value.is_finite() or value <= 0:
+        return None
+    return value
+
+
+def build_mcp_env(
+    base_env: Mapping[str, str],
+    *,
+    policy_file: Path,
+    risk_file: Path,
+    account_hash: str,
+) -> dict[str, str]:
+    """Construct the subprocess env for ``rustyschwab-mcp`` without conflicting overrides."""
+    env = {
+        k: v
+        for k, v in base_env.items()
+        if not k.startswith("SCHWAB_MCP_PAPER_") and k not in CONFLICTING_MCP_ENV
+    }
+    env.update(
+        SCHWAB_MCP_TRANSPORT="stdio",
+        SCHWAB_MCP_ALLOW_TRADING="1",
+        SCHWAB_MCP_ALLOW_CANCEL="1",
+        SCHWAB_MCP_POLICY_FILE=str(policy_file),
+        SCHWAB_MCP_PRINCIPAL="live-smoke",
+        SCHWAB_RISK_POLICY_FILE=str(risk_file),
+        SCHWAB_RECOVERY_ACCOUNTS=account_hash,
+    )
+    return env
+
+
+def _parse_env_value(raw_value: str) -> str:
+    value = raw_value.strip()
+    if not value:
+        return ""
+    quote = value[0]
+    if quote in {"'", '"'}:
+        buf: list[str] = []
+        escaped = False
+        for i in range(1, len(value)):
+            ch = value[i]
+            if quote == '"' and escaped:
+                buf.append(ch)
+                escaped = False
+                continue
+            if quote == '"' and ch == "\\":
+                escaped = True
+                continue
+            if ch == quote:
+                return "".join(buf)
+            buf.append(ch)
+        # Unmatched leading quote: preserve literally (stripping only outer whitespace).
+        return value
+    # Unquoted value: strip inline comment starting with whitespace + '#' (or leading '#').
+    if value.startswith("#"):
+        return ""
+    for i in range(1, len(value)):
+        if value[i] == "#" and value[i - 1].isspace():
+            return value[:i].rstrip()
+    return value
+
+
 def load_env_file(path: Path) -> None:
     """``KEY=VALUE`` lines into the environment; existing values win."""
     for raw in path.read_text().splitlines():
@@ -175,7 +255,7 @@ def load_env_file(path: Path) -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.removeprefix("export ").split("=", 1)
-        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+        os.environ.setdefault(key.strip(), _parse_env_value(value))
 
 
 # ---- the report -------------------------------------------------------------
@@ -534,14 +614,11 @@ async def mcp_path(binary: Path, plan: Plan, report: Report, workdir: Path) -> N
     policy_file, risk_file = workdir / "principals.json", workdir / "risk.json"
     policy_file.write_text(json.dumps(principal_policy(plan.account_hash, plan.price)))
     risk_file.write_text(json.dumps(risk_limits(plan.account_hash, plan.price, plan.holding)))
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SCHWAB_MCP_PAPER_")}
-    env.update(
-        SCHWAB_MCP_TRANSPORT="stdio",
-        SCHWAB_MCP_ALLOW_TRADING="1",
-        SCHWAB_MCP_POLICY_FILE=str(policy_file),
-        SCHWAB_MCP_PRINCIPAL="live-smoke",
-        SCHWAB_RISK_POLICY_FILE=str(risk_file),
-        SCHWAB_RECOVERY_ACCOUNTS=plan.account_hash,
+    env = build_mcp_env(
+        os.environ,
+        policy_file=policy_file,
+        risk_file=risk_file,
+        account_hash=plan.account_hash,
     )
     order: dict[str, Any] = {}
     order_id: str | None = None
@@ -724,7 +801,10 @@ async def run(args: argparse.Namespace) -> int:
             numbers = await client.account_numbers()
             matches = [n for n in numbers if str(n.get("accountNumber", "")).endswith(args.account)]
             if len(matches) != 1:
-                print(f"--account {args.account} matches {len(matches)} accounts; run `accounts` to list them")
+                print(
+                    f"--account {mask_cli_account(args.account)} matches {len(matches)} accounts; "
+                    "run `accounts` to list them"
+                )
                 return 1
             account_hash = str(matches[0]["hashValue"])
             report.secrets.append(account_hash)
@@ -732,9 +812,9 @@ async def run(args: argparse.Namespace) -> int:
 
             quote_entry = await client.quote(symbol)
             quote = quote_entry.get("quote", quote_entry)
-            reference = Decimal(str(quote.get("bidPrice") or quote.get("lastPrice") or 0))
-            if reference <= 0:
-                print(f"no usable bid or last price for {symbol}")
+            reference = parse_reference_price(quote.get("bidPrice") or quote.get("lastPrice"))
+            if reference is None:
+                print(f"no usable finite bid or last price for {symbol}")
                 return 1
             price = far_limit_price(reference)
             account = await client.account(account_hash, include_positions=True)
@@ -748,7 +828,8 @@ async def run(args: argparse.Namespace) -> int:
 
             if not args.yes:
                 prompt = (
-                    f"\nThis places a REAL order in account …{args.account}, twice (Python, then MCP),\n"
+                    f"\nThis places a REAL order in account {mask_cli_account(args.account)}, "
+                    "twice (Python, then MCP),\n"
                     f"and cancels each at once: BUY 1 {symbol} LIMIT {price} DAY.\n"
                     f"Type {symbol} to proceed: "
                 )
@@ -765,17 +846,28 @@ async def run(args: argparse.Namespace) -> int:
             report.mcp.skipped = "the Python path failed"
         else:
             with tempfile.TemporaryDirectory(prefix="live-smoke-") as workdir:
-                await mcp_path(args.mcp, plan, report, Path(workdir))
-                if not report.mcp.passed and report.mcp.skipped is None:
-                    kept = Path(tempfile.mkdtemp(prefix="live-smoke-log-")) / "rustyschwab-mcp.log"
-                    kept.write_bytes((Path(workdir) / "rustyschwab-mcp.log").read_bytes())
-                    print(f"  server log kept at {kept}")
+                workdir_path = Path(workdir)
+                log_path = workdir_path / "rustyschwab-mcp.log"
+                failed_or_attention = False
+                try:
+                    await mcp_path(args.mcp, plan, report, workdir_path)
+                except BaseException:
+                    failed_or_attention = True
+                    raise
+                finally:
+                    should_keep = failed_or_attention or (
+                        not report.mcp.passed and report.mcp.skipped is None
+                    )
+                    if should_keep and log_path.exists():
+                        kept = Path(tempfile.mkdtemp(prefix="live-smoke-log-")) / "rustyschwab-mcp.log"
+                        kept.write_bytes(log_path.read_bytes())
+                        print(f"  server log kept at {kept}")
     except NeedsAttention as error:
         exit_code = 2
         report.facts["needs_attention"] = redact(
             str(error), report.secrets, display_accounts=report.display_accounts
         )
-        print(f"\n!!! {error}\n!!! Check the account in Schwab now.")
+        print(f"\n!!! {report.facts['needs_attention']}\n!!! Check the account in Schwab now.")
     report.facts["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     body = report.to_json()
     args.report.parent.mkdir(parents=True, exist_ok=True)

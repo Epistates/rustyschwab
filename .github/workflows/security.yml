@@ -36,6 +36,23 @@ jobs:
           arguments: --all-features --locked --config fuzz/deny.toml
           command: check advisories
 
+  python-advisories:
+    name: Python advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Audit pinned Python requirements
+        run: |
+          python -m pip install --upgrade pip-audit==2.9.0
+          for req in crates/schwab-py/requirements/runtime.txt crates/schwab-py/requirements/ci.txt crates/schwab-py/requirements/ci-nautilus.txt; do
+            python -m pip_audit --disable-pip --no-deps -r "$req"
+          done
+
   secrets:
     name: secret scan
     runs-on: ubuntu-latest
@@ -44,10 +61,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # Verified secrets only, so a test fixture key is not a finding.
+      # Scan verified and unknown findings while explicitly excluding the
+      # committed test-only signing key fixture.
       - uses: trufflesecurity/trufflehog@3dc82c45120c916f3c5bbc5d56f4a75bbb70cb47 # v3.101.0
         with:
-          extra_args: --results=verified
+          extra_args: --results=verified,unknown --exclude-paths=.github/trufflehog-exclude.txt
 
   codeql:
     name: CodeQL

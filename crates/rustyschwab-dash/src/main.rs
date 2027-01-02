@@ -34,25 +34,71 @@ struct Args {
     log: PathBuf,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
+#[cfg(unix)]
+fn unix_nofollow_flags() -> Option<i32> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    return Some(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    return Some(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    return None;
+}
+
+fn open_log_file(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
+        if let Some(flags) = unix_nofollow_flags() {
+            options.custom_flags(flags);
+        }
     }
     let log = options
-        .open(&args.log)
-        .with_context(|| format!("cannot open the log {}", args.log.display()))?;
+        .open(path)
+        .with_context(|| format!("cannot open the log {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let metadata = log
+            .metadata()
+            .with_context(|| format!("cannot inspect the log {}", path.display()))?;
+        anyhow::ensure!(
+            metadata.file_type().is_file(),
+            "log {} must be a regular file",
+            path.display()
+        );
         log.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("cannot restrict permissions on {}", args.log.display()))?;
+            .with_context(|| format!("cannot restrict permissions on {}", path.display()))?;
     }
+    Ok(log)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    let log = open_log_file(&args.log)?;
     tracing_subscriber::fmt()
         .with_writer(std::sync::Mutex::new(log))
         .with_ansi(false)
@@ -78,10 +124,17 @@ async fn main() -> anyhow::Result<()> {
         .context("could not open the state the servers keep")?;
     let handle = console.spawn();
 
-    let terminal = ratatui::init();
+    let terminal = ratatui::try_init().context("could not initialize terminal")?;
     let result = run(terminal, handle).await;
     ratatui::restore();
     result
+}
+
+fn is_urgent(command: &rustyschwab_console::Command) -> bool {
+    matches!(
+        command,
+        rustyschwab_console::Command::Halt { .. } | rustyschwab_console::Command::Kill { .. }
+    )
 }
 
 async fn run(
@@ -93,7 +146,7 @@ async fn run(
     let mut events = EventStream::new();
     // Clocks and countdowns move between snapshots.
     let mut tick = tokio::time::interval(Duration::from_millis(250));
-    let (done, mut finished) = tokio::sync::mpsc::channel(4);
+    let (done, mut finished) = tokio::sync::mpsc::channel(16);
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     #[cfg(unix)]
@@ -114,11 +167,11 @@ async fn run(
             event = events.next() => match event {
                 Some(Ok(Event::Key(key))) if key.is_press() => {
                     if let Some(command) = app.on_key(key) {
-                        if app.busy {
-                            app.finished(Err("Still running the last command".into()));
+                        if !is_urgent(&command) && app.is_busy() {
+                            app.fail("Still running the last command");
                             continue;
                         }
-                        app.busy = true;
+                        app.begin_command();
                         let handle = handle.clone();
                         let done = done.clone();
                         tokio::spawn(async move {
@@ -142,4 +195,48 @@ async fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urgent_commands_are_halt_and_kill() {
+        assert!(is_urgent(&rustyschwab_console::Command::Halt {
+            reason: "stop".into()
+        }));
+        assert!(is_urgent(&rustyschwab_console::Command::Kill {
+            reason: "stop".into()
+        }));
+        assert!(!is_urgent(&rustyschwab_console::Command::Resume));
+        assert!(!is_urgent(&rustyschwab_console::Command::CancelOrder {
+            account: "A".into(),
+            order_id: "1".into()
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_log_file_refuses_symlinks_and_sets_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rustyschwab-dash-log-test-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("dash.log");
+        let link = dir.join("link.log");
+        let file = open_log_file(&real).unwrap();
+        let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        drop(file);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(open_log_file(&link).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

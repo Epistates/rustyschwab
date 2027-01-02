@@ -43,6 +43,23 @@ class QualificationTests(unittest.TestCase):
         self.assertFalse(self.check_result(result))
         self.assertFalse(self.check_result(self.result(),[{"seconds":31,"rss_bytes":1024},{"seconds":59,"rss_bytes":40*1024**2}]))
 
+    def test_resubscription_check_rejects_missing_reconnect_subs(self):
+        result = self.result()
+        result["generation"] = 3
+        result["subscriptions"] = 1
+        self.assertFalse(self.check_result(result))
+        result["subscriptions"] = 3
+        self.assertTrue(self.check_result(result))
+
+    def test_median_warmup_baseline_is_robust_to_single_dip(self):
+        # First sample dips briefly, next samples hold steady at 20 MiB;
+        # median baseline of [1 MiB, 20 MiB, 20 MiB] is 20 MiB (growth = 0).
+        samples = [
+            {"seconds": t, "rss_bytes": (1 if t == 30 else 20) * 1024**2}
+            for t in range(61)
+        ]
+        self.assertTrue(self.check_result(self.result(), samples))
+
 
 class FailureEvidenceTests(unittest.TestCase):
     def run_failure(self, *, returncode=1, payload='', sampling_error=None):

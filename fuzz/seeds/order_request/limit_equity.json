@@ -1,0 +1,1 @@
+{"orderStrategyType":"SINGLE","orderType":"LIMIT","session":"NORMAL","duration":"DAY","price":"10.50","tag":"seed","orderLegCollection":[{"instruction":"BUY","quantity":"1","instrument":{"symbol":"AAPL","assetType":"EQUITY"}}]}

@@ -21,7 +21,7 @@ jobs:
           toolchain: nightly
       - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
-          tool: cargo-fuzz
+          tool: cargo-fuzz@0.13.2
       # The target is named for the same reason as in ci.yml's fuzz smoke.
       - name: Run each target for ten minutes
         working-directory: fuzz
@@ -30,7 +30,13 @@ jobs:
           # before and after running targets.
           cargo +nightly metadata --locked --format-version 1 >/dev/null
           for target in $(cargo +nightly fuzz list); do
-            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$target" -- -max_total_time=600
+            corpus="$RUNNER_TEMP/fuzz-corpus-$target"
+            mkdir -p "$corpus"
+            if [ -d "seeds/$target" ]; then
+              cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$target" "$corpus" "seeds/$target" -- -dict=schwab.dict -max_total_time=600
+            else
+              cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$target" "$corpus" -- -dict=schwab.dict -max_total_time=600
+            fi
           done
           git diff --exit-code Cargo.lock
       - if: failure()
@@ -53,12 +59,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
-          tool: cargo-mutants
+          tool: cargo-mutants@27.1.0
       # A mutant that survives in the code deciding whether an order may go
       # is a missing test, so a missed mutant (or a timeout) fails the shard.
       # Round-robin gives every shard a similar share of the slow mutants.
@@ -106,8 +110,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
       - name: Check the runner's markers
         env:
           MUTANT_TEST_MEMORY: "6442450944"

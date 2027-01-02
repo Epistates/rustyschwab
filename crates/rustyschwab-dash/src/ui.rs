@@ -36,21 +36,39 @@ fn money(value: Option<f64>) -> String {
         .map_or_else(|| "-".into(), |v| format!("{v:.2}"))
 }
 
-/// Remove ANSI CSI sequences, terminal control characters (C0/C1, DEL), and
-/// Unicode bidi override characters from untrusted text before rendering it.
+/// Remove ANSI escape sequences (CSI, OSC, DCS, APC, PM), terminal control
+/// characters (C0/C1, DEL), zero-width format characters, and Unicode bidi
+/// override characters from untrusted text before rendering it.
 fn sanitize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\u{001B}' {
-            // Skip CSI sequence: ESC [ <params> <final byte 0x40..=0x7E>
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
+            match chars.peek().copied() {
+                // Skip CSI sequence: ESC [ <params> <final byte 0x40..=0x7E>
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
                     }
                 }
+                // Skip OSC/DCS/APC/PM payloads up to BEL (\x07) or ST (ESC \).
+                Some(']' | 'P' | '_' | '^') => {
+                    chars.next();
+                    let mut saw_esc = false;
+                    for next in chars.by_ref() {
+                        if next == '\u{0007}' {
+                            break;
+                        }
+                        if saw_esc && next == '\\' {
+                            break;
+                        }
+                        saw_esc = next == '\u{001B}';
+                    }
+                }
+                _ => {}
             }
             continue;
         }
@@ -60,7 +78,8 @@ fn sanitize(text: &str) -> String {
             code,
             0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
         );
-        if is_bidi {
+        let is_zero_width = matches!(code, 0x200B..=0x200D | 0x2060..=0x2064 | 0xFEFF);
+        if is_bidi || is_zero_width {
             continue;
         } else if is_ctrl {
             if matches!(c, '\t' | '\n' | '\r') {
@@ -167,7 +186,7 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let mut spans = vec![
         Span::styled(" RUSTYSCHWAB ", bar),
         Span::styled(
-            format!(" {} ", s.mode.to_uppercase()),
+            format!(" {} ", sanitize(&s.mode).to_uppercase()),
             Style::new()
                 .fg(BLACK)
                 .bg(if s.mode == "live" { RED } else { CYAN }),
@@ -211,14 +230,14 @@ fn render_agents(frame: &mut Frame<'_>, app: &App, area: Rect) {
             let until = p.delegation.as_ref().map_or_else(
                 || "policy".to_owned(),
                 |g| {
+                    let operator = sanitize(&g.operator);
                     g.until
                         .and_then(|ms| Timestamp::from_millisecond(ms).ok())
                         .map_or_else(
-                            || format!("by {} GTC", g.operator),
+                            || format!("by {operator} GTC"),
                             |at| {
                                 format!(
-                                    "by {} to {}",
-                                    g.operator,
+                                    "by {operator} to {}",
                                     at.to_zoned_datetime(new_york().clone()).strftime("%H:%M")
                                 )
                             },
@@ -268,7 +287,7 @@ fn render_agents(frame: &mut Frame<'_>, app: &App, area: Rect) {
             );
             Row::new(vec![
                 Cell::from(Span::styled(
-                    p.name.clone(),
+                    sanitize(&p.name),
                     Style::new().fg(CYAN).add_modifier(Modifier::BOLD),
                 )),
                 Cell::from(Span::styled(
@@ -528,8 +547,8 @@ fn render_positions(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .flat_map(|account| {
             account.positions.iter().map(move |p| {
                 Row::new(vec![
-                    Cell::from(account.number.clone()),
-                    Cell::from(Span::styled(p.symbol.clone(), Style::new().fg(CYAN))),
+                    Cell::from(sanitize(&account.number)),
+                    Cell::from(Span::styled(sanitize(&p.symbol), Style::new().fg(CYAN))),
                     Cell::from(p.quantity.to_string()),
                     Cell::from(money(p.average_price)),
                     Cell::from(money(p.market_value)),
@@ -568,7 +587,7 @@ fn render_quotes(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .iter()
         .map(|q| {
             Row::new(vec![
-                Cell::from(Span::styled(q.symbol.clone(), Style::new().fg(CYAN))),
+                Cell::from(Span::styled(sanitize(&q.symbol), Style::new().fg(CYAN))),
                 Cell::from(Span::styled(money(q.last), Style::new().fg(WHITE))),
                 Cell::from(Span::styled(
                     q.change_percent
@@ -610,7 +629,7 @@ fn render_account(frame: &mut Frame<'_>, app: &App, area: Rect) {
         if compact {
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!("ACCT {}", account.number),
+                    format!("ACCT {}", sanitize(&account.number)),
                     Style::new().fg(AMBER).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("  "),
@@ -625,7 +644,7 @@ fn render_account(frame: &mut Frame<'_>, app: &App, area: Rect) {
             continue;
         }
         lines.push(Line::from(Span::styled(
-            format!("ACCOUNT {}", account.number),
+            format!("ACCOUNT {}", sanitize(&account.number)),
             Style::new().fg(AMBER).add_modifier(Modifier::BOLD),
         )));
         lines.push(label(
@@ -672,7 +691,7 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Span::styled(format!(" {label} "), Style::new().fg(AMBER)),
         ]
     };
-    let status_span = if app.busy {
+    let status_span = if app.is_busy() {
         Some(Span::styled(" working… ", Style::new().fg(AMBER)))
     } else {
         app.status.as_ref().map(|status| {
@@ -872,7 +891,7 @@ fn render_modal(frame: &mut Frame<'_>, app: &App, modal: &Modal) {
                     1,
                     "Over $",
                     if form.mode == ModeChoice::Threshold {
-                        format!("{}_", form.amount)
+                        format!("{}_", sanitize(&form.amount))
                     } else {
                         "-".into()
                     },
@@ -989,6 +1008,87 @@ mod tests {
         assert!(!cleaned.contains('\u{0085}'));
         assert!(cleaned.contains("helloworld!"));
         assert!(cleaned.contains("next"));
+    }
+
+    #[test]
+    fn sanitize_strips_zero_width_and_osc_dcs_apc_pm_sequences() {
+        let raw = concat!(
+            "A",
+            "\u{200B}\u{200C}\u{200D}\u{2060}\u{2064}\u{FEFF}",
+            "B",
+            "\u{001B}]0;evil title\u{0007}",
+            "C",
+            "\u{001B}]52;c;ZXZpbA==\u{001B}\\",
+            "D",
+            "\u{001B}P1+qpayload\u{001B}\\",
+            "E",
+            "\u{001B}_apc\u{0007}",
+            "F",
+            "\u{001B}^pm\u{001B}\\",
+            "G",
+            "\u{001B}]unterminated",
+        );
+        assert_eq!(sanitize(raw), "ABCDEFG");
+    }
+
+    #[test]
+    fn render_sanitizes_agent_operator_account_position_and_quote_fields() {
+        let mut snapshot = Snapshot::empty("paper", "ops");
+        snapshot
+            .principals
+            .push(rustyschwab_console::snapshot::PrincipalView {
+                name: "ag\u{001B}]0;x\u{0007}1\u{200B}".into(),
+                approval: Mode::Supervised,
+                delegation: Some(rustyschwab_console::Grant {
+                    operator: "op\u{202E}X\u{FEFF}".into(),
+                    mode: Mode::Supervised,
+                    until: None,
+                    granted_at: 0,
+                }),
+                ceiling: Mode::Supervised,
+                dead_man: None,
+                budget: Default::default(),
+                pending_submissions: 0,
+                last_call: None,
+                active: true,
+            });
+        snapshot
+            .accounts
+            .push(rustyschwab_console::snapshot::AccountView {
+                hash: "h".into(),
+                number: "\u{200B}9999\u{001B}[31m".into(),
+                liquidation_value: Some(100.0),
+                cash: Some(100.0),
+                buying_power: Some(100.0),
+                day_pnl: Some(0.0),
+                open_pnl: Some(0.0),
+                positions: vec![rustyschwab_console::snapshot::PositionView {
+                    symbol: "AA\u{200D}PL\u{001B}]0;p\u{0007}".into(),
+                    quantity: 1.0,
+                    average_price: Some(10.0),
+                    market_value: Some(10.0),
+                    day_pnl: Some(0.0),
+                    open_pnl: Some(0.0),
+                }],
+                observed_at: None,
+            });
+        snapshot
+            .quotes
+            .push(rustyschwab_console::snapshot::QuoteView {
+                symbol: "MS\u{2060}FT\u{001B}^pm\u{001B}\\".into(),
+                last: Some(200.0),
+                bid: Some(199.0),
+                ask: Some(201.0),
+                change: Some(1.0),
+                change_percent: Some(0.5),
+            });
+        let text = screen(&App::new(Arc::new(snapshot)));
+        assert!(text.contains("ag1"), "{text}");
+        assert!(text.contains("by opX GTC"), "{text}");
+        assert!(text.contains("ACCOUNT 9999"), "{text}");
+        assert!(text.contains("AAPL"), "{text}");
+        assert!(text.contains("MSFT"), "{text}");
+        assert!(!text.contains("evil") && !text.contains('\u{200B}') && !text.contains('\u{001B}'));
     }
 
     #[test]
