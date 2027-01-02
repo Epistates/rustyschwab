@@ -213,10 +213,33 @@ pub const CATALOG: &[Metric] = &[
 ];
 
 /// Register the help text and units of every [`CATALOG`] entry with the
-/// installed recorder. Call it once, after `metrics::set_global_recorder`;
-/// recorders that ignore descriptions make this a no-op.
+/// installed recorder and pre-register critical failure counters at `0`.
+/// Call it once, after `metrics::set_global_recorder`; recorders that ignore
+/// descriptions make this a no-op.
 pub fn describe() {
     describe_all(CATALOG);
+    initialize_failure_counters();
+}
+
+/// Pre-register critical low-cardinality failure counters at `0` so alerts
+/// using `increase()`/`rate()` observe the very first transition from `0` to `1`.
+pub fn initialize_failure_counters() {
+    metrics::counter!(SUBMISSION_UNKNOWN_TOTAL).absolute(0);
+    metrics::counter!(UNTAGGED_MATCHES_TOTAL).absolute(0);
+    metrics::counter!(RECOVERY_FAILURES_TOTAL).absolute(0);
+    metrics::counter!(STREAM_DROPPED_MESSAGES_TOTAL).absolute(0);
+    metrics::counter!(
+        TOKEN_REFRESH_TOTAL,
+        "outcome" => "failure",
+        "grant" => "refresh_token",
+    )
+    .absolute(0);
+    metrics::counter!(
+        TOKEN_REFRESH_TOTAL,
+        "outcome" => "failure",
+        "grant" => "authorization_code",
+    )
+    .absolute(0);
 }
 
 /// [`describe`] for any catalog, so downstream crates with their own
@@ -285,5 +308,102 @@ mod tests {
         assert_eq!(status_class(429), "4xx");
         assert_eq!(status_class(503), "5xx");
         assert_eq!(status_class(999), "unknown");
+    }
+
+    #[test]
+    fn describe_initializes_failure_counters_at_zero() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Capture(Mutex<Vec<(String, u64)>>);
+        struct CaptureCounter {
+            key: String,
+            sink: Arc<Capture>,
+        }
+        impl metrics::CounterFn for CaptureCounter {
+            fn increment(&self, _value: u64) {}
+            fn absolute(&self, value: u64) {
+                self.sink.0.lock().unwrap().push((self.key.clone(), value));
+            }
+        }
+        struct CaptureRecorder(Arc<Capture>);
+        impl metrics::Recorder for CaptureRecorder {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                metrics::Counter::from_arc(Arc::new(CaptureCounter {
+                    key: key.to_string(),
+                    sink: self.0.clone(),
+                }))
+            }
+            fn register_gauge(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+
+        // Safe no-op without recorder.
+        describe();
+
+        let sink = Arc::new(Capture::default());
+        let recorder = CaptureRecorder(sink.clone());
+        metrics::with_local_recorder(&recorder, describe);
+        let recorded = sink.0.lock().unwrap();
+        assert_eq!(recorded.len(), 6, "{recorded:?}");
+        assert!(recorded.iter().all(|(_, v)| *v == 0), "{recorded:?}");
+        for expected in [
+            SUBMISSION_UNKNOWN_TOTAL,
+            UNTAGGED_MATCHES_TOTAL,
+            RECOVERY_FAILURES_TOTAL,
+            STREAM_DROPPED_MESSAGES_TOTAL,
+        ] {
+            assert!(
+                recorded.iter().any(|(k, _)| k.contains(expected)),
+                "missing {expected} in {recorded:?}"
+            );
+        }
+        assert!(
+            recorded
+                .iter()
+                .any(|(k, _)| k.contains(TOKEN_REFRESH_TOTAL) && k.contains("refresh_token"))
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|(k, _)| k.contains(TOKEN_REFRESH_TOTAL) && k.contains("authorization_code"))
+        );
     }
 }

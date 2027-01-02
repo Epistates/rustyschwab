@@ -147,31 +147,39 @@ impl RetryPolicy {
                     }
 
                     // Check for explicit Retry-After header (takes precedence).
-                    // A zero or past value still waits a moment, so a
-                    // server that says "now" cannot be hammered.
-                    let delay = if let Some(retry_after) = error.retry_after() {
-                        debug!(
-                            "Rate limited by server, waiting {}s (attempt {}/{})",
-                            retry_after.as_secs(),
-                            retries + 1,
-                            self.config.max_retries
-                        );
-                        retry_after.max(MIN_RETRY_AFTER)
-                    } else {
-                        let delay = self.calculate_backoff(retries);
-                        debug!(
-                            "Retrying in {:?} (attempt {}/{})",
-                            delay,
-                            retries + 1,
-                            self.config.max_retries
-                        );
-                        delay
-                    };
+                    // A zero value indicates no explicit delay (headerless 429)
+                    // and falls back to exponential backoff with full jitter.
+                    let delay =
+                        if let Some(retry_after) = error.retry_after().filter(|d| !d.is_zero()) {
+                            debug!(
+                                "Rate limited by server, waiting {}s (attempt {}/{})",
+                                retry_after.as_secs(),
+                                retries + 1,
+                                self.config.max_retries
+                            );
+                            retry_after.max(MIN_RETRY_AFTER)
+                        } else {
+                            let delay = self.calculate_backoff(retries);
+                            debug!(
+                                "Retrying in {:?} (attempt {}/{})",
+                                delay,
+                                retries + 1,
+                                self.config.max_retries
+                            );
+                            delay
+                        };
 
                     if deadline.is_some_and(|d| {
                         d.saturating_duration_since(tokio::time::Instant::now()) <= delay
                     }) {
                         debug!("Retry would outlast the caller's deadline; giving up");
+                        if retries > 0 {
+                            metrics::counter!(
+                                crate::metrics::RETRY_ATTEMPTS_TOTAL,
+                                "outcome" => "exhausted",
+                            )
+                            .increment(retries as u64);
+                        }
                         return Err(error);
                     }
                     *last_failure.lock() = Some(error);
@@ -194,6 +202,7 @@ impl RetryPolicy {
             Error::Http { status, .. } | Error::Broker { status, .. } => {
                 self.config.retry_on_status.contains(&status.as_u16())
             }
+            Error::RateLimit { .. } => self.config.retry_on_status.contains(&429),
             // Use generic retryability for other error types
             _ => error.is_retryable(),
         }
@@ -212,14 +221,27 @@ impl RetryPolicy {
     fn calculate_backoff(&self, attempt: u32) -> Duration {
         let multiplier = self.config.backoff_multiplier;
         let initial = self.config.initial_backoff.as_secs_f64();
+        let max_secs = self.config.max_backoff.as_secs_f64();
+        if !multiplier.is_finite()
+            || multiplier < 0.0
+            || !initial.is_finite()
+            || initial <= 0.0
+            || !max_secs.is_finite()
+            || max_secs <= 0.0
+        {
+            return Duration::ZERO;
+        }
 
         // Calculate exponential: initial * (multiplier ^ attempt)
-        let exp = multiplier.powi(attempt as i32);
+        let exp = multiplier.powi(i32::try_from(attempt).unwrap_or(i32::MAX));
         let base_delay = initial * exp;
 
-        // Cap at max_backoff
-        let max_secs = self.config.max_backoff.as_secs_f64();
-        let capped_delay = base_delay.min(max_secs);
+        // Cap at max_backoff (guarding against overflow / NaN).
+        let capped_delay = if base_delay.is_finite() {
+            base_delay.min(max_secs)
+        } else {
+            max_secs
+        };
         if !capped_delay.is_finite() || capped_delay <= 0.0 {
             return Duration::ZERO;
         }
@@ -404,5 +426,161 @@ mod tests {
                 retry_after: u64::MAX
             })
         ));
+    }
+
+    #[test]
+    fn calculate_backoff_guards_non_finite_and_overflow() {
+        for multiplier in [f64::NAN, f64::INFINITY, -1.0] {
+            let policy = RetryPolicy::new(&RetryConfig {
+                backoff_multiplier: multiplier,
+                initial_backoff: Duration::from_millis(10),
+                max_backoff: Duration::from_secs(5),
+                ..Default::default()
+            });
+            assert_eq!(policy.calculate_backoff(3), Duration::ZERO);
+        }
+        let policy = RetryPolicy::new(&RetryConfig {
+            backoff_multiplier: 10.0,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_secs(2),
+            ..Default::default()
+        });
+        assert!(policy.calculate_backoff(u32::MAX) <= Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn headerless_rate_limit_honors_retry_on_status_and_uses_backoff() {
+        let no_429 = RetryPolicy::new(&RetryConfig {
+            max_retries: 3,
+            retry_on_status: vec![500, 503],
+            ..Default::default()
+        });
+        let mut attempts = 0;
+        let _ = no_429
+            .execute(|| {
+                attempts += 1;
+                async move { Err::<(), _>(Error::RateLimit { retry_after: 0 }) }
+            })
+            .await;
+        assert_eq!(attempts, 1);
+
+        let with_429 = RetryPolicy::new(&RetryConfig {
+            max_retries: 2,
+            initial_backoff: Duration::from_millis(50),
+            max_backoff: Duration::from_millis(100),
+            backoff_multiplier: 2.0,
+            retry_on_status: vec![429],
+        });
+        let mut attempts = 0;
+        let res = with_429
+            .execute(|| {
+                attempts += 1;
+                async move {
+                    if attempts == 1 {
+                        Err(Error::RateLimit { retry_after: 0 })
+                    } else {
+                        Ok(99)
+                    }
+                }
+            })
+            .await;
+        assert_eq!(res.unwrap(), 99);
+        assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_cutoff_emits_exhausted_metric_after_retries() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct Count(Mutex<u64>);
+        struct Fn(Arc<Count>);
+        impl metrics::CounterFn for Fn {
+            fn increment(&self, value: u64) {
+                *self.0.0.lock().unwrap() += value;
+            }
+            fn absolute(&self, value: u64) {
+                *self.0.0.lock().unwrap() = value;
+            }
+        }
+        struct Rec(Arc<Count>);
+        impl metrics::Recorder for Rec {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                if key.to_string().contains("exhausted") {
+                    metrics::Counter::from_arc(Arc::new(Fn(self.0.clone())))
+                } else {
+                    metrics::Counter::noop()
+                }
+            }
+            fn register_gauge(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+        let policy = RetryPolicy::new(&RetryConfig {
+            max_retries: 5,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(10),
+            backoff_multiplier: 1.0,
+            retry_on_status: vec![429, 503],
+        });
+        let count = Arc::new(Count::default());
+        let rec = Rec(count.clone());
+        let guard = metrics::set_default_local_recorder(&rec);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut attempts = 0;
+        let err = policy
+            .execute_until(Some(deadline), || {
+                attempts += 1;
+                async move {
+                    if attempts == 1 {
+                        Err::<(), _>(Error::Http {
+                            status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                            message: "first".into(),
+                        })
+                    } else {
+                        Err(Error::RateLimit { retry_after: 60 })
+                    }
+                }
+            })
+            .await
+            .unwrap_err();
+        drop(guard);
+        assert!(matches!(err, Error::RateLimit { retry_after: 60 }));
+        assert_eq!(*count.0.lock().unwrap(), 1);
     }
 }

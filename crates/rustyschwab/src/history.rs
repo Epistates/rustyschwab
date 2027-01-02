@@ -279,14 +279,14 @@ impl HistoryStore {
     ) -> Result<()> {
         request.validate()?;
         if let Some((start, end)) = complete
-            && start > end
+            && (start < 0 || start > end)
         {
             return Err(Error::InvalidParameter(
-                "complete span start is after its end".into(),
+                "complete span start must be non-negative and not after its end".into(),
             ));
         }
         let series = request.series();
-        self.run(move |c| write_candles(c, &series, &candles, complete, None).map(drop))
+        self.run(move |c| write_candles(c, &series, &candles, complete, None, None).map(drop))
             .await
     }
 
@@ -389,6 +389,7 @@ impl HistoryStore {
                     .min(gap_end);
                 let fetched = source.price_history(&bounded.params(start, end)).await?;
                 let complete = (start < settled).then(|| (start, end.min(settled - 1)));
+                let replace_window = (end >= settled).then(|| (start.max(settled), end));
                 let (series, symbol) = (bounded.series(), bounded.symbol.clone());
                 let stored = self
                     .run(move |c| {
@@ -397,6 +398,7 @@ impl HistoryStore {
                             &series,
                             &fetched.candles,
                             complete,
+                            replace_window,
                             Some((&symbol, generation)),
                         )
                     })
@@ -472,7 +474,8 @@ impl HistoryStore {
         symbols.sort_unstable();
         symbols.dedup();
         self.run(move |c| {
-            let mut statement = c
+            let tx = c.transaction().map_err(sql)?;
+            let mut statement = tx
                 .prepare_cached(
                     "SELECT id, symbol, at_ms, payload FROM recorded \
                      WHERE kind = ?1 AND symbol = ?2 AND at_ms BETWEEN ?3 AND ?4 \
@@ -513,6 +516,7 @@ impl HistoryStore {
                     ));
                 }
             }
+            drop(statement);
             // Sort globally by timestamp, breaking ties by global insertion order.
             collected.sort_by_key(|(id, r)| (r.at_ms, *id));
             Ok(collected.into_iter().map(|(_, r)| r).collect())
@@ -688,13 +692,16 @@ fn generation(c: &Connection, symbol: &str) -> Result<i64> {
     .map_err(sql)
 }
 
-/// Store `candles` and the `complete` span. With `unless_invalidated`, only
-/// if the symbol's [`generation`] is still the one given; false if not.
+/// Store `candles` and the `complete` span. When `replace_window` is set
+/// (refetching an unsettled span), delete any stale candles inside that
+/// inclusive range before inserting. With `unless_invalidated`, only write if
+/// the symbol's [`generation`] is still the one given; false if not.
 fn write_candles(
     c: &mut Connection,
     series: &str,
     candles: &[Candle],
     complete: Option<(i64, i64)>,
+    replace_window: Option<(i64, i64)>,
     unless_invalidated: Option<(&str, i64)>,
 ) -> Result<bool> {
     let tx = write_transaction(c)?;
@@ -702,6 +709,13 @@ fn write_candles(
         && generation(&tx, symbol)? != expected
     {
         return Ok(false);
+    }
+    if let Some((win_start, win_end)) = replace_window {
+        tx.execute(
+            "DELETE FROM candles WHERE series = ?1 AND at_ms BETWEEN ?2 AND ?3",
+            params![series, win_start, win_end],
+        )
+        .map_err(sql)?;
     }
     {
         let mut insert = tx
@@ -1218,5 +1232,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn put_candles_rejects_negative_complete_start_and_fill_gaps_drops_stale_unsettled() {
+        let (_dir, store) = store().await;
+        let req = HistoryRequest::new("ABC", BarSize::MINUTE, OPEN, OPEN + 5 * MINUTE);
+        assert!(
+            store
+                .put_candles(&req, vec![], Some((-1, 10)))
+                .await
+                .is_err()
+        );
+
+        // Seed a stale candle in today's unsettled window.
+        let now = OPEN + 10 * MINUTE;
+        store
+            .put_candles(&req, vec![candle(OPEN + MINUTE, 999.0)], None)
+            .await
+            .unwrap();
+        assert_eq!(store.candles(&req).await.unwrap().len(), 1);
+
+        struct OnlyTwo;
+        #[async_trait::async_trait]
+        impl HistorySource for OnlyTwo {
+            async fn price_history(
+                &self,
+                params: &PriceHistoryParams,
+            ) -> Result<PriceHistoryResponse> {
+                Ok(PriceHistoryResponse::new(
+                    params.symbol.clone(),
+                    vec![candle(OPEN + 2 * MINUTE, 100.0)],
+                ))
+            }
+        }
+        let loaded = store.load_at(&OnlyTwo, &req, now).await.unwrap();
+        assert_eq!(loaded.candles.len(), 1);
+        assert_eq!(loaded.candles[0].datetime, OPEN + 2 * MINUTE);
     }
 }

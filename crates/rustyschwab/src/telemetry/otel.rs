@@ -104,12 +104,18 @@ fn signals(get: &dyn Fn(&str) -> Option<String>) -> Result<Signals, OtelError> {
         if !on {
             continue;
         }
-        for variable in [own, PROTOCOL] {
-            if let Some(value) = get(variable).filter(|v| !v.trim().is_empty())
-                && !value.trim().eq_ignore_ascii_case("http/protobuf")
-            {
-                return Err(OtelError::UnsupportedProtocol { variable, value });
-            }
+        let selected = get(own)
+            .filter(|v| !v.trim().is_empty())
+            .map(|value| (own, value))
+            .or_else(|| {
+                get(PROTOCOL)
+                    .filter(|v| !v.trim().is_empty())
+                    .map(|value| (PROTOCOL, value))
+            });
+        if let Some((variable, value)) = selected
+            && !value.trim().eq_ignore_ascii_case("http/protobuf")
+        {
+            return Err(OtelError::UnsupportedProtocol { variable, value });
         }
     }
     Ok(Signals { traces, metrics })
@@ -468,6 +474,26 @@ mod tests {
         assert!(signals(&ok).is_ok());
         let ok_upper = env(&[(ENDPOINT, "http://c"), (PROTOCOL, "HTTP/PROTOBUF")]);
         assert!(signals(&ok_upper).is_ok());
+
+        // Per-signal protocol overrides the global protocol.
+        let override_ok = env(&[
+            (TRACES_ENDPOINT, "http://c"),
+            (PROTOCOL, "grpc"),
+            (TRACES_PROTOCOL, "http/protobuf"),
+        ]);
+        assert!(signals(&override_ok).is_ok());
+        let override_err = env(&[
+            (TRACES_ENDPOINT, "http://c"),
+            (PROTOCOL, "http/protobuf"),
+            (TRACES_PROTOCOL, "grpc"),
+        ]);
+        assert!(matches!(
+            signals(&override_err),
+            Err(OtelError::UnsupportedProtocol {
+                variable: TRACES_PROTOCOL,
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -43,9 +43,25 @@ pub fn create_bearer_header(access_token: &str) -> String {
 /// let header = create_basic_header("my_app_key", "my_secret");
 /// assert_eq!(header, "Basic bXlfYXBwX2tleTpteV9zZWNyZXQ=");
 /// ```
+pub(crate) fn create_basic_header_zeroizing(
+    app_key: &str,
+    app_secret: &str,
+) -> zeroize::Zeroizing<String> {
+    let mut auth_string =
+        zeroize::Zeroizing::new(String::with_capacity(app_key.len() + 1 + app_secret.len()));
+    auth_string.push_str(app_key);
+    auth_string.push(':');
+    auth_string.push_str(app_secret);
+    let encoded_len = auth_string.len().div_ceil(3) * 4;
+    let mut header = zeroize::Zeroizing::new(String::with_capacity(6 + encoded_len));
+    header.push_str("Basic ");
+    BASE64.encode_string(auth_string.as_bytes(), &mut header);
+    header
+}
+
 pub fn create_basic_header(app_key: &str, app_secret: &str) -> String {
-    let auth_string = zeroize::Zeroizing::new(format!("{}:{}", app_key, app_secret));
-    format!("Basic {}", BASE64.encode(auth_string.as_bytes()))
+    let mut header = create_basic_header_zeroizing(app_key, app_secret);
+    std::mem::take(&mut *header)
 }
 
 #[cfg(test)]
@@ -77,5 +93,14 @@ mod tests {
         // Verify it's properly base64 encoded
         assert!(header.starts_with("Basic "));
         assert!(header.len() > 6);
+    }
+
+    #[test]
+    fn test_create_basic_header_zeroizing_matches_public_header() {
+        let zeroized = create_basic_header_zeroizing("user@domain", "pass:word");
+        assert_eq!(
+            zeroized.as_str(),
+            create_basic_header("user@domain", "pass:word")
+        );
     }
 }

@@ -134,6 +134,9 @@ pub struct StateDatabase {
 }
 struct Inner {
     path: PathBuf,
+    /// Sibling SQLite file for cross-process request quota windows (`quota.sqlite3`),
+    /// decoupled from `state.sqlite3`, `turn`, `write.lock`, and `F_FULLFSYNC`.
+    quota_path: PathBuf,
     legacy: Option<PathBuf>,
     /// What the store dates its records by and judges their age against.
     clock: Arc<dyn Clock>,
@@ -147,6 +150,13 @@ struct Inner {
     /// The turn to write. Writers on this handle queue on it in the order
     /// they asked (Tokio's mutex is fair).
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// Independent serialization lock for `quota.sqlite3`.
+    quota_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Cached connection to `quota.sqlite3`.
+    quota_conn: parking_lot::Mutex<Option<Connection>>,
+    /// Cached `(rps, burst)` per key already persisted/audited so steady-state
+    /// quota checks never touch `StateDatabase::turn`.
+    quota_configs: parking_lot::Mutex<std::collections::HashMap<String, (u32, u32)>>,
     /// The write lock file, opened on first use.
     lock_file: Arc<LockFile>,
     /// Asks the handle's lock thread to wait for the write lock file, once
@@ -313,10 +323,16 @@ impl StateDatabase {
                 Some(path),
             )
         };
+        let store_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let quota_path = store_dir.join("quota.sqlite3");
         let path_for_lock = path.with_extension("write.lock");
         Self {
             inner: Arc::new(Inner {
                 path,
+                quota_path,
                 legacy,
                 clock,
                 initialized: tokio::sync::OnceCell::new(),
@@ -324,6 +340,9 @@ impl StateDatabase {
                 slots: Arc::new(tokio::sync::Semaphore::new(POOL_SIZE)),
                 idle: parking_lot::Mutex::new(Vec::with_capacity(POOL_SIZE)),
                 turn: Arc::new(tokio::sync::Mutex::new(())),
+                quota_lock: Arc::new(tokio::sync::Mutex::new(())),
+                quota_conn: parking_lot::Mutex::new(None),
+                quota_configs: parking_lot::Mutex::new(std::collections::HashMap::new()),
                 lock_file: Arc::new(LockFile {
                     path: path_for_lock,
                     file: parking_lot::Mutex::new(None),
@@ -335,6 +354,11 @@ impl StateDatabase {
     }
     pub fn path(&self) -> &Path {
         &self.inner.path
+    }
+    /// Path to the sibling SQLite database holding cross-process request
+    /// quota windows (`quota.sqlite3`), decoupled from `state.sqlite3` writes.
+    pub fn quota_db_path(&self) -> PathBuf {
+        self.inner.quota_path.clone()
     }
     /// The clock the store dates its records by and judges their age
     /// against.
@@ -351,32 +375,21 @@ impl StateDatabase {
         if self.inner.initialized.initialized() {
             return Ok(());
         }
-        // A file that is current is opened without the init lock. The work of
-        // creating a file runs on a blocking task to its end, even if this
-        // future is dropped meanwhile. Openers on this handle take turns at
-        // it, and one behind another waits for that work as it waits for any
-        // other that is running: the deadline is for waits that may not end,
-        // such as a lock another process holds, and does not cut short work
-        // that is under way.
-        let opened = {
-            let _working = self.inner.opening.lock().await;
-            if self.inner.initialized.initialized() {
-                return Ok(());
-            }
-            let inner = self.inner.clone();
-            tokio::task::spawn_blocking(move || inner.open_unlocked())
-                .await
-                .map_err(|_| Error::Storage("State worker failed".into()))??
-        };
+        // Hold `opening` through `open_unlocked()`, `prepare()`, and
+        // `initialized.set(())` so concurrent openers on this handle wait
+        // rather than racing each other.
+        let _working = self.inner.opening.lock().await;
+        if self.inner.initialized.initialized() {
+            return Ok(());
+        }
+        let inner = self.inner.clone();
+        let opened = tokio::task::spawn_blocking(move || inner.open_unlocked())
+            .await
+            .map_err(|_| Error::Storage("State worker failed".into()))??;
         let connection = match opened {
             Opened::Ready(connection) => connection,
             Opened::Behind(connection) => {
                 let held = self.inner.lock_init().await?;
-                // Another opener on this handle may have prepared it while
-                // this one waited for the lock.
-                if self.inner.initialized.initialized() {
-                    return Ok(());
-                }
                 let inner = self.inner.clone();
                 tokio::task::spawn_blocking(move || inner.prepare(connection, held))
                     .await
@@ -481,8 +494,8 @@ impl StateDatabase {
             }
             let result = inner.checkout().and_then(|mut connection| {
                 let result = f(&mut connection);
-                drop(held);
                 inner.checkin(connection);
+                drop(held);
                 result
             });
             let _ = outcome.send(result);
@@ -490,6 +503,41 @@ impl StateDatabase {
         finished
             .await
             .map_err(|_| Error::Storage("State worker failed".into()))?
+    }
+    /// Run `f` against the dedicated sibling `quota.sqlite3` database
+    /// (`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`), holding only
+    /// `quota_lock` and never `StateDatabase::turn` or `state.write.lock`.
+    pub(crate) async fn run_quota<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.initialized().await?;
+        let guard = tokio::time::timeout(BUSY_TIMEOUT, self.inner.quota_lock.clone().lock_owned())
+            .await
+            .map_err(|_| Error::StateBusy("the quota database lock did not come in time".into()))?;
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let mut connection = match inner.quota_conn.lock().take() {
+                Some(connection) => connection,
+                None => open_quota_connection(&inner.quota_path)?,
+            };
+            let result = f(&mut connection);
+            if connection.is_autocommit() {
+                *inner.quota_conn.lock() = Some(connection);
+            }
+            result
+        })
+        .await
+        .map_err(|_| Error::Storage("Quota worker failed".into()))?
+    }
+    /// Return the last `(rps, burst)` recorded in memory for `key`.
+    pub(crate) fn cached_quota_config(&self, key: &str) -> Option<(u32, u32)> {
+        self.inner.quota_configs.lock().get(key).copied()
+    }
+    /// Record the latest `(rps, burst)` persisted/audited for `key`.
+    pub(crate) fn remember_quota_config(&self, key: String, cfg: (u32, u32)) {
+        self.inner.quota_configs.lock().insert(key, cfg);
     }
     /// Run `f` on a connection of its own to the file as it stands, under
     /// the init lock, for an operator's repair of a file that does not open
@@ -583,7 +631,8 @@ impl StateDatabase {
             }
             let parent = destination
                 .parent()
-                .ok_or_else(|| Error::InvalidParameter("Backup directory required".into()))?;
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             crate::security::ensure_private_directory(parent)?;
             let mut name = destination
                 .file_name()
@@ -597,6 +646,9 @@ impl StateDatabase {
                     .map_err(sql)?;
                 {
                     let verify = open_connection(&temp)?;
+                    verify
+                        .execute_batch("PRAGMA journal_mode=DELETE;")
+                        .map_err(sql)?;
                     integrity_check(&verify)?;
                     crate::reconciliation::check_stored_order_ids(&verify)?;
                 }
@@ -628,9 +680,12 @@ impl StateDatabase {
         // read-only backup before creating any destination state.
         tokio::task::spawn_blocking(move || {
             crate::security::verify_file_permissions(&backup)?;
-            let source =
-                Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .map_err(sql)?;
+            let uri = sqlite_immutable_uri(&backup)?;
+            let source = Connection::open_with_flags(
+                &uri,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+            )
+            .map_err(sql)?;
             integrity_check(&source)?;
             let backup_version = schema_version(&source)?;
             if !backup_version.is_some_and(|version| (1..=SCHEMA_VERSION).contains(&version)) {
@@ -648,7 +703,8 @@ impl StateDatabase {
             }
             let parent = target_path
                 .parent()
-                .ok_or_else(|| Error::InvalidParameter("Restore directory required".into()))?;
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             crate::security::ensure_private_directory(parent)?;
             let mut name = target_path
                 .file_name()
@@ -663,6 +719,9 @@ impl StateDatabase {
                     .map_err(sql)?;
                 {
                     let verify = open_connection(&temp)?;
+                    verify
+                        .execute_batch("PRAGMA journal_mode=DELETE;")
+                        .map_err(sql)?;
                     integrity_check(&verify)?;
                     if backup_version == Some(SCHEMA_VERSION) {
                         crate::reconciliation::check_stored_order_ids(&verify)?;
@@ -791,27 +850,38 @@ impl Inner {
     fn open_init_lock(path: &Path) -> Result<std::fs::File> {
         let parent = path
             .parent()
-            .ok_or_else(|| Error::Config("State path requires a directory".into()))?;
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         crate::security::ensure_private_directory(parent)?;
         Ok(crate::auth::token_store::open_lock_file(
             &path.with_extension("init.lock"),
         )?)
     }
-    /// Take the init lock, trying where a blocking task runs. If another
-    /// opener holds it, wait on the handle's lock thread for at most
-    /// [`INIT_LOCK_TIMEOUT`]. Dropping the future abandons the request.
+    /// Take the init lock using bounded non-blocking `try_lock` polling so a
+    /// wedged `init.lock` never occupies `lock_thread` or stalls `write.lock`
+    /// waiters. Dropping the future ends the wait immediately.
     async fn lock_init(&self) -> Result<HeldLock> {
         let path = self.path.clone();
-        let attempt = tokio::task::spawn_blocking(move || {
-            try_lock_file(Arc::new(Self::open_init_lock(&path)?), None, None)
-        })
-        .await
-        .map_err(|_| Error::Storage("State worker failed".into()))??;
-        match attempt {
-            Attempt::Held(held) => Ok(held),
-            Attempt::Busy(waiting) => {
-                let expiry = tokio::time::Instant::now() + INIT_LOCK_TIMEOUT;
-                self.wait_for_lock(waiting, expiry, init_busy).await
+        let file = Arc::new(
+            tokio::task::spawn_blocking(move || Self::open_init_lock(&path))
+                .await
+                .map_err(|_| Error::Storage("State worker failed".into()))??,
+        );
+        let expiry = tokio::time::Instant::now() + INIT_LOCK_TIMEOUT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    return Ok(HeldLock {
+                        file,
+                        owner: None,
+                        _turn: None,
+                    });
+                }
+                Err(std::fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < expiry => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err(init_busy()),
+                Err(std::fs::TryLockError::Error(error)) => return Err(Error::Io(error)),
             }
         }
     }
@@ -847,7 +917,8 @@ impl Inner {
         let parent = self
             .path
             .parent()
-            .ok_or_else(|| Error::Config("State path requires a directory".into()))?;
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         crate::security::ensure_private_directory(parent)?;
         if !self.path.exists() {
             self.create_new_file(parent)?;
@@ -935,6 +1006,74 @@ impl Inner {
         drop(held);
         Ok(connection)
     }
+}
+
+/// Build a SQLite `file:` URI with `?immutable=1` for read-only backup inspection.
+fn sqlite_immutable_uri(path: &Path) -> Result<String> {
+    let abs = std::path::absolute(path)?;
+    let mut url = url::Url::from_file_path(&abs).map_err(|()| {
+        Error::InvalidParameter("Backup path cannot be represented as a URI".into())
+    })?;
+    url.set_query(Some("immutable=1"));
+    Ok(url.into())
+}
+
+/// Open or privately create the sibling `quota.sqlite3` database configured
+/// for low-latency cross-process quota accounting (`WAL` + `synchronous=NORMAL`).
+fn open_quota_connection(path: &Path) -> Result<Connection> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    crate::security::ensure_private_directory(parent)?;
+    if !path.exists() {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+        let temp = path.with_file_name(name);
+        let created = (|| {
+            let file = reserve_backup_file(&temp)?;
+            {
+                let conn = Connection::open(&temp).map_err(sql)?;
+                conn.execute_batch(
+                    "PRAGMA synchronous=OFF; PRAGMA journal_mode=MEMORY; \
+                     CREATE TABLE IF NOT EXISTS quota(key TEXT NOT NULL, at INTEGER NOT NULL); \
+                     CREATE INDEX IF NOT EXISTS quota_window ON quota(key,at); \
+                     CREATE TABLE IF NOT EXISTS quota_config(key TEXT PRIMARY KEY, per_second INTEGER NOT NULL, burst INTEGER NOT NULL);",
+                )
+                .map_err(sql)?;
+                let mode: String = conn
+                    .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+                    .map_err(sql)?;
+                if !mode.eq_ignore_ascii_case("wal") {
+                    return Err(Error::Storage(
+                        "Quota database would not switch to WAL mode".into(),
+                    ));
+                }
+                conn.close().map_err(|(_, e)| sql(e))?;
+            }
+            file.sync_all()?;
+            match crate::security::rename_noclobber(&temp, path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+            crate::security::sync_directory(parent)?;
+            Ok::<_, Error>(())
+        })();
+        discard_build(&temp);
+        created?;
+    }
+    crate::security::verify_file_permissions(path)?;
+    let conn = Connection::open(path).map_err(sql)?;
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(sql)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA trusted_schema=OFF; \
+         CREATE TABLE IF NOT EXISTS quota(key TEXT NOT NULL, at INTEGER NOT NULL); \
+         CREATE INDEX IF NOT EXISTS quota_window ON quota(key,at); \
+         CREATE TABLE IF NOT EXISTS quota_config(key TEXT PRIMARY KEY, per_second INTEGER NOT NULL, burst INTEGER NOT NULL);",
+    )
+    .map_err(sql)?;
+    Ok(conn)
 }
 
 #[cfg(test)]
