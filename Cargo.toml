@@ -36,10 +36,10 @@ tokio = { version = "1.55", default-features = false }
 # every consumer and makes the other feature meaningless.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 futures-util = "0.3.34"
-async-trait = "0.1.92"
+async-trait = "0.1.96"
 
 # HTTP and networking
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "form", "query", "charset", "http2", "system-proxy"] }
+reqwest = { version = "0.13.6", default-features = false, features = ["json", "stream", "form", "query", "charset", "http2", "system-proxy"] }
 # 2.5.9 fixes RUSTSEC-2026-0592 (stack overflow in `Url::origin()`).
 url = "2.5.9"
 axum = "0.8.9"
@@ -54,7 +54,7 @@ rust_decimal = { version = "1.43", features = ["serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
 # `float_roundtrip`: Schwab's JSON floats must parse to the nearest f64 in
 # every build, not only where another dependency happens to enable it.
-serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+serde_json = { version = "1.0.158", features = ["float_roundtrip"] }
 
 # Encoding
 base64 = "0.23.1"
@@ -64,12 +64,12 @@ base64 = "0.23.1"
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 
 # Error handling
-thiserror = "2.0.21"
-anyhow = "1.0.105"
+thiserror = "2.0.31"
+anyhow = "1.0.106"
 
 # Tracing (structured observability)
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 
 # Metrics facade + Prometheus exporter.
 # The SDK only depends on the `metrics` facade (no-op when no recorder is
@@ -99,7 +99,7 @@ tracing-opentelemetry = { version = "0.34", default-features = false }
 metrics-opentelemetry = "0.25033"
 
 # Time and date
-jiff = { version = "1.1", features = ["serde", "tzdb-bundle-always"] }
+jiff = { version = "1.2", features = ["serde", "tzdb-bundle-always"] }
 
 # Utilities
 parking_lot = "0.13.0"
@@ -135,7 +135,7 @@ secrecy = { version = "0.10.3", features = ["serde"] }
 zeroize = { version = "1.9", features = ["derive", "aarch64"] }
 # Safe POSIX calls for private files: open without following links, check
 # the open descriptor, and read the effective user.
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process"] }
+rustix = { version = "1.1.7", default-features = false, features = ["std", "fs", "process"] }
 
 # CLI and configuration
 clap = { version = "4.6", features = ["derive", "env"] }
@@ -149,7 +149,7 @@ tempfile = "3.27"
 # develop against a local checkout, add a `[patch.crates-io]` section:
 #   [patch.crates-io]
 #   turbomcp = { path = "../turbomcp/crates/turbomcp" }
-turbomcp = { version = "4.0", default-features = false }
+turbomcp = { version = "4.1", default-features = false }
 
 # JSON-Schema for MCP tool parameter schemas (must match turbomcp's schemars version)
 schemars = "1.2.3"

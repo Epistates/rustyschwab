@@ -7,17 +7,18 @@ describes the code as it is; for how to run it see the [README](../README.md),
 
 ## Workspace
 
-Five published crates plus example packages, all on the workspace version
+Six published crates plus example packages, all on the workspace version
 (`0.4.0`, Rust 2024 edition, MSRV 1.95, `MIT OR Apache-2.0`). The Python
 bindings (`crates/schwab-py`) are outside the workspace, with their own
 lockfile:
 
 | Crate | Role | Key dependencies |
 |---|---|---|
-| `rustyschwab-types` | Wire types only. No I/O, no async. | `serde`, `serde_with`, `rust_decimal`, `jiff` 1.1 (`Timestamp`, `jiff::civil::Date`); optional `schemars` |
+| `rustyschwab-types` | Wire types only. No I/O, no async. | `serde`, `serde_json`, `rust_decimal`, `jiff` 1.2 (`Timestamp`, `jiff::civil::Date`); optional `schemars` |
 | `rustyschwab` | The SDK: OAuth, REST client, streaming client, durable execution state, paper engine, remote backends. | `tokio`, `reqwest` (rustls/`aws_lc_rs`), `tokio-tungstenite`, `rusqlite` (bundled), `governor`, `tracing`, `metrics`, `chacha20poly1305`, `sha2` 0.11, `getrandom` 0.4, `rcgen` (`aws_lc_rs`), `keyring-core` (one store per OS), `secrecy`, `windows-sys` 0.101 (Windows) |
-| `rustyschwab-mcp` | MCP server over the SDK, plus the operator, authority, gateway and paper CLIs. Its policy, approval, delegation, dead-man and guardrail modules are domain code the console reuses. | `turbomcp` 4.0.0, `axum`, `jsonwebtoken`, `metrics-exporter-prometheus` |
-| `rustyschwab-console` | The operator console core, with no user interface: reads the servers' state into a serializable `Snapshot` and runs operator `Command`s (approve, delegate, halt, kill). | `rustyschwab`, `rustyschwab-mcp` |
+| `rustyschwab-control` | Shared control plane: policy, delegation, guardrails, approvals, redaction, dispatch evidence, failure contract, text sanitization, host/loopback checks, query/projection/order-status helpers, and the live/paper `Backend`. | `rustyschwab`, `rustyschwab-types`, `rust_decimal`, `jiff` 1.2, `sha2`, `tokio` (`time`); optional `schemars` |
+| `rustyschwab-mcp` | MCP server over the SDK and control plane, plus the operator, authority, gateway and paper CLIs. | `turbomcp` 4.1, `rustyschwab-control`, `axum`, `jsonwebtoken`, `metrics-exporter-prometheus` |
+| `rustyschwab-console` | The operator console core, with no user interface: reads the servers' state into a serializable `Snapshot` and runs operator `Command`s (approve, delegate, halt, kill). | `rustyschwab`, `rustyschwab-control` |
 | `rustyschwab-dash` | The ratatui terminal dashboard over the console. Rendering and keys only. | `ratatui`, `rustyschwab-console` |
 
 `examples/` holds workspace packages (`oauth-flow`, `auth_test`,
@@ -25,16 +26,21 @@ lockfile:
 `cargo run -p <package>`, not `cargo run --example`.
 
 ```
-                 ┌───────────────────────── rustyschwab-mcp ──────────────────────────┐
-                 │ server.rs (45 tools)  policy.rs  network.rs  identity.rs  redact.rs │
-                 │ backend.rs (live | paper)  stream_cache.rs  status.rs               │
-                 │ projection.rs  portfolio.rs  order_status.rs  journal.rs             │
-                 │ performance.rs                                                       │
-                 │ guidance.rs (1 resource, 1 prompt)  authority.rs (gateway)           │
-                 │ bins: admin/authority/remote/paper/paper-verify/eval                 │
-                 └───────────────┬─────────────────────────────────┬──────────────────┘
-                                 │ SchwabClient / StreamClient      │ TradingBackend / PaperBroker
-┌────────────────────────────────┴─────────────────────────────────┴──────────────────┐
+  ┌─────────── rustyschwab-dash ───────────┐     ┌───────────── rustyschwab-mcp ──────────────┐
+  │ ratatui TUI (rendering & keys only)    │     │ server/ (45 tools)  network.rs  identity.rs│
+  └───────────────────┬────────────────────┘     │ stream_cache.rs  status.rs  portfolio.rs   │
+                      │                          │ journal.rs  performance/  guidance.rs      │
+  ┌───────────────────▼────────────────────┐     │ authority.rs (gateway)  dead_man.rs        │
+  │ rustyschwab-console (Snapshot/Command) │     │ bins: admin/authority/remote/paper/eval    │
+  └───────────────────┬────────────────────┘     └─────────────────────┬──────────────────────┘
+                      └───────────────────────┬────────────────────────┘
+                                              │
+  ┌───────────────────────────────────────────▼───────────────────────────────────────────┐
+  │ rustyschwab-control: policy  delegation  guardrails  approvals  redact  dispatch  net │
+  │ contract  text  backend (live | paper)  order_status  projection  query               │
+  └───────────────────────────────────────────┬───────────────────────────────────────────┘
+                                              │ SchwabClient / StreamClient / TradingBackend
+┌─────────────────────────────────────────────┴───────────────────────────────────────────┐
 │ rustyschwab                                                                            │
 │  auth/        client.rs      streaming/     execution.rs  coordination.rs  risk.rs   │
 │  transport/   retry.rs       reconciliation.rs  recovery.rs  readiness.rs           │

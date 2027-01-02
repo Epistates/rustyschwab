@@ -6,6 +6,7 @@ rust-version = { workspace = true }
 authors = { workspace = true }
 license = { workspace = true }
 repository = { workspace = true }
+documentation = "https://docs.rs/rustyschwab-control"
 readme = "README.md"
 description = "Shared operator control plane, policy, guardrails, redaction, and paper/live execution backend for rustyschwab"
 keywords = ["schwab", "trading", "policy", "guardrails", "controls"]
@@ -13,6 +14,11 @@ categories = ["finance"]
 
 [lints]
 workspace = true
+
+# docs.rs documents every feature, marking feature-gated items as such.
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 rustyschwab = { path = "../rustyschwab", version = "0.4.0", default-features = false, features = ["rustls"] }

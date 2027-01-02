@@ -24,7 +24,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 rustyschwab = { path = "../rustyschwab", version = "0.4.0", default-features = false, features = ["rustls"] }
-jiff = { version = "1.1", features = ["serde", "tzdb-bundle-always"] }
+jiff = { version = "1.2", features = ["serde", "tzdb-bundle-always"] }
 pyo3 = { version = "0.30", features = ["abi3-py310"] }
 pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 pythonize = "0.30"

@@ -48,7 +48,7 @@ jobs:
           python-version: "3.12"
       - name: Audit pinned Python requirements
         run: |
-          python -m pip install --upgrade pip-audit==2.9.0
+          python -m pip install --upgrade pip-audit==2.10.1
           for req in crates/schwab-py/requirements/runtime.txt crates/schwab-py/requirements/ci.txt crates/schwab-py/requirements/ci-nautilus.txt; do
             python -m pip_audit --disable-pip --no-deps -r "$req"
           done

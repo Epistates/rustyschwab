@@ -4,6 +4,8 @@
 //! host/loopback checks, query/projection/order-status helpers, and the
 //! live/paper [`backend::Backend`].
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 use std::path::{Path, PathBuf};
 
 use rustyschwab::execution::OrderJournal;
