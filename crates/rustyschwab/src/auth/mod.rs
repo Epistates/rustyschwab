@@ -573,8 +573,8 @@ pub struct AuthManager {
     config: OAuthConfig,
     tokens: Arc<RwLock<Option<TokenSet>>>,
     /// Immutable HTTP client owned by `AuthManager`; `get_http_client()` hands
-    /// out a fresh `Arc<RwLock<reqwest::Client>>` clone so callers cannot
-    /// tamper with token-endpoint TLS or redirect policy.
+    /// out a clone so callers cannot tamper with token-endpoint TLS or
+    /// redirect policy.
     client: reqwest::Client,
     refresh_lock: Arc<Mutex<()>>,
     refresh_task: Arc<RwLock<AbortOnDrop>>,
@@ -1663,11 +1663,12 @@ impl AuthManager {
             .unwrap_or(false)
     }
 
-    /// Get the underlying HTTP client (for use by Client). Returns a fresh
-    /// `Arc<RwLock<_>>` wrapping a clone so mutating the handle cannot alter
-    /// the client used for token endpoint requests.
-    pub fn get_http_client(&self) -> Arc<RwLock<reqwest::Client>> {
-        Arc::new(RwLock::new(self.client.clone()))
+    /// Get a clone of the underlying HTTP client. Because `reqwest::Client`
+    /// shares an internal pool and is immutable after build, cloning it is
+    /// cheap and prevents callers from replacing the client used for token
+    /// endpoint requests.
+    pub fn get_http_client(&self) -> reqwest::Client {
+        self.client.clone()
     }
 
     fn generate_code_verifier() -> AuthResult<String> {
@@ -2161,7 +2162,7 @@ mod callback_regressions {
     }
 
     #[test]
-    fn get_http_client_returns_isolated_wrapper() {
+    fn get_http_client_returns_cloned_client() {
         let dir = tempfile::tempdir().unwrap();
         let manager = AuthManager::new(OAuthConfig {
             app_key: "k".repeat(32),
@@ -2171,9 +2172,7 @@ mod callback_regressions {
             ..Default::default()
         })
         .unwrap();
-        let first = manager.get_http_client();
-        let second = manager.get_http_client();
-        assert!(!Arc::ptr_eq(&first, &second));
+        let _client: reqwest::Client = manager.get_http_client();
     }
 
     #[cfg(all(unix, feature = "callback-server"))]

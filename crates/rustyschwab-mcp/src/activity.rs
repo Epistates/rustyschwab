@@ -164,6 +164,7 @@ pub fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contract::ToolFailureExt;
 
     /// A success as tools answer one: the envelope as JSON text.
     fn ok(content: Value) -> McpResult<ToolResult> {

@@ -6,7 +6,7 @@
 //! [`crate::policy::AuthorizedServer`].
 use crate::SchwabMcp;
 use crate::backend::Backend;
-use crate::contract::{FailureCode, ToolFailure, ToolResult};
+use crate::contract::{FailureCode, ToolFailure, ToolFailureExt, ToolResult};
 use crate::dead_man::{Beacon, Liveness, Reaper};
 use crate::guidance;
 use crate::policy::{

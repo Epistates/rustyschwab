@@ -43,7 +43,7 @@ use serde_json::{Map, Value};
 /// `TransactionUser` identity fields (`login`, `userId`, `cdDomainId`,
 /// `systemUserName`, `firstName`, `lastName`, `brokerRepCode`) are
 /// individually identifying and have no trading or reconciliation use.
-const DROP_FIELDS: &[&str] = &[
+pub const DROP_FIELDS: &[&str] = &[
     // camelCase (GET /userPreference response — `StreamerInfo`)
     "schwabClientCustomerId",
     "schwabClientCorrelId",
@@ -281,7 +281,7 @@ fn mask_account(num: &str) -> String {
     }
 }
 
-pub(crate) fn maybe_mask_account(num: &str) -> String {
+pub fn maybe_mask_account(num: &str) -> String {
     if account_masking_enabled() {
         mask_account(num)
     } else {
@@ -289,7 +289,7 @@ pub(crate) fn maybe_mask_account(num: &str) -> String {
     }
 }
 
-pub(crate) fn maybe_mask_text(text: &str) -> String {
+pub fn maybe_mask_text(text: &str) -> String {
     if account_masking_enabled() {
         mask_digit_runs(text)
     } else {

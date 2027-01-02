@@ -8,14 +8,14 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use rustyschwab_types::market_data::{FrequencyType, PeriodType, PriceHistoryParams};
 use rustyschwab_types::trading::{OrderStatus, OrdersParams, TransactionType, TransactionsParams};
-use schemars::JsonSchema;
 use serde::Deserialize;
 
 /// Width of an omitted orders or transactions window, ending now.
 pub const DEFAULT_WINDOW_DAYS: i64 = 7;
 
 /// A point in time as a model is likely to write it.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum FlexibleTime {
     /// Milliseconds since the Unix epoch.
@@ -87,8 +87,9 @@ fn window(
     window_of(start, end, now, DEFAULT_WINDOW_DAYS)
 }
 
-/// [`window`] with the omitted start `days` before the end.
-pub(crate) fn window_of(
+/// Resolve a window whose end defaults to `now` and whose omitted start is
+/// `days` before the end.
+pub fn window_of(
     start: Option<&FlexibleTime>,
     end: Option<&FlexibleTime>,
     now: Timestamp,
@@ -109,7 +110,8 @@ fn shift(at: Timestamp, by: SignedDuration) -> Result<Timestamp, String> {
 }
 
 /// Parameters of `get_account_orders` and `get_all_orders`.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OrdersQuery {
     /// Earliest entry time; default seven days before `toEnteredTime`.
@@ -146,7 +148,8 @@ impl OrdersQuery {
 }
 
 /// Parameters of `get_transactions`.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TransactionsQuery {
     /// Earliest transaction time; default seven days before `endDate`.
@@ -190,7 +193,8 @@ impl TransactionsQuery {
 /// of `daily` or `weekly` candles; `year` takes 1, 2, 3, 5, 10, 15 or 20
 /// of `daily`, `weekly` or `monthly` candles; `ytd` takes 1 of `daily` or
 /// `weekly`. An explicit `startDate`/`endDate` window replaces `period`.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PriceHistoryQuery {
     pub symbol: String,

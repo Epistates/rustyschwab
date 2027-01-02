@@ -151,6 +151,21 @@ jobs:
             echo "::error::native-tls build still depends on rustls"
             exit 1
           fi
+      # Operator dashboard must stay decoupled from MCP server and web/auth stack.
+      - name: rustyschwab-dash stays decoupled from rustyschwab-mcp
+        run: |
+          if cargo tree -p rustyschwab-dash -e normal --prefix none | grep -E '^(rustyschwab-mcp|turbomcp|axum|jsonwebtoken|schemars) '; then
+            echo "::error::rustyschwab-dash normal deps leaked MCP/web/auth crates"
+            exit 1
+          fi
+      # SDK normal deps must not pull tokio process/signal/full features.
+      - name: rustyschwab keeps minimal tokio features
+        run: |
+          if cargo tree -p rustyschwab -e normal,features -i tokio | grep -E 'feature "(full|process|signal|io-std|rt-multi-thread)"'; then
+            echo "::error::rustyschwab normal deps enabled unneeded tokio features"
+            exit 1
+          fi
+      - run: cargo check -p oauth-flow --no-default-features --locked
 
   coverage:
     name: coverage
@@ -229,7 +244,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Builds each crate from its packaged tarball, as crates.io would.
-      - run: cargo package -p rustyschwab-types -p rustyschwab -p rustyschwab-mcp -p rustyschwab-console -p rustyschwab-dash --locked
+      - run: cargo package -p rustyschwab-types -p rustyschwab -p rustyschwab-control -p rustyschwab-mcp -p rustyschwab-console -p rustyschwab-dash --locked
 
   deny:
     name: cargo deny

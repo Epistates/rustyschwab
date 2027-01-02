@@ -12,9 +12,9 @@ use rustyschwab::paper::PaperBroker;
 use rustyschwab::storage::StateDatabase;
 use rustyschwab::types::trading::OrdersParams;
 use rustyschwab::{SchwabClient, SchwabConfig};
-use rustyschwab_mcp::backend::{Backend, Paper};
-use rustyschwab_mcp::delegation::{self, Mode};
-use rustyschwab_mcp::policy::PrincipalPolicy;
+use rustyschwab_control::backend::{Backend, Paper};
+use rustyschwab_control::delegation::{self, Mode};
+use rustyschwab_control::policy::PrincipalPolicy;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -248,7 +248,7 @@ async fn cancel_single_order(
 }
 
 async fn read_config_async(path: PathBuf) -> anyhow::Result<Vec<u8>> {
-    tokio::task::spawn_blocking(move || rustyschwab_mcp::read_config(&path)).await?
+    tokio::task::spawn_blocking(move || rustyschwab_control::read_config(&path)).await?
 }
 
 /// The console: what a frontend reads from and commands through.
@@ -323,7 +323,7 @@ impl Console {
             None => Vec::new(),
         };
         if !policies.is_empty() {
-            rustyschwab_mcp::policy::validate_policies(&policies, false)?;
+            rustyschwab_control::policy::validate_policies(&policies, false)?;
         }
         let mut followed = Vec::new();
         for policy in policies {
@@ -332,7 +332,7 @@ impl Console {
                 "The operator ({}) must not share a principal's name",
                 config.operator
             );
-            let digest = rustyschwab_mcp::policy::digest(policy.name.as_bytes());
+            let digest = rustyschwab_control::policy::digest(policy.name.as_bytes());
             let journal_path = backend.trading().principal_journal_path(&digest);
             followed.push(Followed {
                 policy,
@@ -458,7 +458,7 @@ impl Console {
             }
             Err(e) => warn("delegation", &e),
         }
-        let heartbeat = rustyschwab_mcp::dead_man::heartbeat_path(&journal);
+        let heartbeat = rustyschwab_control::heartbeat_path(&journal);
         let heard = tokio::fs::metadata(&heartbeat)
             .await
             .and_then(|m| m.modified())
@@ -473,7 +473,7 @@ impl Console {
                 seconds_left: window.saturating_sub(silent),
             });
         }
-        match rustyschwab_mcp::guardrails::day_usage(&journal, &policy, None).await {
+        match rustyschwab_control::guardrails::day_usage(&journal, &policy, None).await {
             Ok(usage) => {
                 view.budget.orders_used = usage.orders;
                 view.budget.notional_used = usage.notional;
@@ -556,7 +556,10 @@ impl Console {
                     .into_iter()
                     .filter(|i| i.principal == name && i.state == IntentState::Awaiting)
                     .map(|i| ApprovalView {
-                        description: rustyschwab_mcp::approvals::describe(&i.tool, &i.arguments),
+                        description: rustyschwab_control::approvals::describe(
+                            &i.tool,
+                            &i.arguments,
+                        ),
                         rationale: i.arguments["rationale"].as_str().map(str::to_owned),
                         principal: i.principal,
                         digest: i.digest,
@@ -579,8 +582,8 @@ impl Console {
                     let id = match &record.outcome {
                         Some(SubmissionOutcome::Accepted { order_id }) => order_id.clone(),
                         Some(SubmissionOutcome::Reconciled { evidence }) => {
-                            match rustyschwab_mcp::journal::Dispatch::parse(evidence) {
-                                Some(rustyschwab_mcp::journal::Dispatch::Completed {
+                            match rustyschwab_control::dispatch::Dispatch::parse(evidence) {
+                                Some(rustyschwab_control::dispatch::Dispatch::Completed {
                                     order_id,
                                 }) => order_id,
                                 _ => None,
@@ -595,7 +598,7 @@ impl Console {
                             .or_else(|| {
                                 record.request["intentDigest"]
                                     .as_str()
-                                    .map(rustyschwab_mcp::policy::intent_tag)
+                                    .map(rustyschwab_control::policy::intent_tag)
                             })?;
                         Some(format!("tag:{tag}"))
                     });
@@ -646,9 +649,7 @@ impl Console {
                     .and_then(|a| serde_json::to_value(a).map_err(|e| e.to_string()));
                 let params = OrdersParams::new(
                     venue_now
-                        - SignedDuration::from_hours(
-                            rustyschwab_mcp::portfolio::ORDER_LOOKBACK_DAYS * 24,
-                        ),
+                        - SignedDuration::from_hours(rustyschwab_control::ORDER_LOOKBACK_DAYS * 24),
                     venue_now,
                 );
                 let orders = self
@@ -800,7 +801,7 @@ impl Console {
                     .await?;
                 Ok(format!(
                     "Approved for {APPROVAL_MINUTES} minutes: {}",
-                    rustyschwab_mcp::approvals::describe(&intent.tool, &intent.arguments)
+                    rustyschwab_control::approvals::describe(&intent.tool, &intent.arguments)
                 ))
             }
             Command::Deny { principal, digest } => {
@@ -1060,7 +1061,7 @@ fn activity(principal: &str, entry: rustyschwab::execution::Activity) -> Activit
     let tool = payload["tool"].as_str().unwrap_or("?").to_owned();
     let arguments = &payload["arguments"];
     let summary = if arguments.get("order").is_some() || tool == "cancel_order" {
-        rustyschwab_mcp::approvals::describe(&tool, arguments)
+        rustyschwab_control::approvals::describe(&tool, arguments)
     } else {
         brief(arguments)
     };

@@ -69,9 +69,7 @@ impl Switches {
     }
 }
 
-/// Env var naming the account hashes whose baselines the recovery worker
-/// maintains and readiness requires (comma-separated).
-pub const RECOVERY_ACCOUNTS_ENV: &str = "SCHWAB_RECOVERY_ACCOUNTS";
+pub use rustyschwab_control::{RECOVERY_ACCOUNTS_ENV, recovery_accounts};
 
 /// How often the recovery worker reconciles each trading account, in
 /// milliseconds (1000–60000, default 2000). Each pass costs about two
@@ -89,18 +87,6 @@ pub fn parse_recovery_interval(raw: Option<&str>) -> Result<std::time::Duration,
             .map(std::time::Duration::from_millis)
             .ok_or_else(|| format!("{RECOVERY_INTERVAL_ENV} must be 1000-60000 ms, got {raw:?}")),
     }
-}
-
-/// The accounts readiness is judged against; empty when trading is off and
-/// no recovery worker runs.
-pub fn recovery_accounts() -> Vec<String> {
-    std::env::var(RECOVERY_ACCOUNTS_ENV)
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
 }
 
 /// The process's streaming state: the Schwab login's one stream, its

@@ -1,0 +1,38 @@
+[package]
+name = "rustyschwab-control"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+authors = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+readme = "README.md"
+description = "Shared operator control plane, policy, guardrails, redaction, and paper/live execution backend for rustyschwab"
+keywords = ["schwab", "trading", "policy", "guardrails", "controls"]
+categories = ["finance"]
+
+[lints]
+workspace = true
+
+[dependencies]
+rustyschwab = { path = "../rustyschwab", version = "0.4.0", default-features = false, features = ["rustls"] }
+rustyschwab-types = { path = "../rustyschwab-types", version = "0.4.0" }
+anyhow = { workspace = true }
+jiff = { workspace = true }
+rust_decimal = { workspace = true }
+schemars = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[features]
+default = []
+schemars = ["dep:schemars", "rustyschwab-types/schemars"]
+
+[dev-dependencies]
+async-trait = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "test-util"] }

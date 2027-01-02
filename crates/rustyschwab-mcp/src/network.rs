@@ -308,35 +308,10 @@ const HTTP_MAX_IN_FLIGHT: usize = 256;
 /// Maximum concurrent requests admitted per client.
 const HTTP_MAX_IN_FLIGHT_PER_CLIENT: usize = 64;
 
-/// Default `Host` allowlist when [`ALLOWED_HOSTS_ENV`] is unset.
-const LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "[::1]"];
-
-/// Optional comma-separated list of allowed HTTP/WebSocket `Host` headers
-/// (e.g. behind a TLS-terminating proxy with `SCHWAB_MCP_ALLOW_REMOTE=1`).
-/// Defaults to loopback (`localhost`, `127.0.0.1`, `[::1]`).
-pub const ALLOWED_HOSTS_ENV: &str = "SCHWAB_MCP_ALLOWED_HOSTS";
-
-/// Parse a comma-separated `Host` allowlist, falling back to loopback when
-/// empty or unset.
-pub fn parse_allowed_hosts(raw: Option<&str>) -> Vec<String> {
-    let parsed: Vec<String> = raw
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if parsed.is_empty() {
-        LOOPBACK_HOSTS.iter().map(|&h| h.to_owned()).collect()
-    } else {
-        parsed
-    }
-}
-
-/// The `Host` allowlist from [`ALLOWED_HOSTS_ENV`], defaulting to loopback.
-pub fn allowed_hosts_from_env() -> Vec<String> {
-    parse_allowed_hosts(std::env::var(ALLOWED_HOSTS_ENV).ok().as_deref())
-}
+pub use rustyschwab_control::net::{
+    ALLOWED_HOSTS_ENV, LOOPBACK_HOSTS, allowed_hosts_from_env, is_loopback_host,
+    parse_allowed_hosts,
+};
 
 /// Validate that `headers` carry a single loopback `Host` header and no
 /// `Origin` header (protecting loopback-only HTTP endpoints such as the
@@ -353,36 +328,6 @@ pub fn is_loopback_request(headers: &axum::http::HeaderMap) -> bool {
         return false;
     };
     is_loopback_host(host)
-}
-
-fn is_loopback_host(raw: &str) -> bool {
-    if raw.is_empty() || raw.contains(['@', '/', '\\', ' ', '\t']) {
-        return false;
-    }
-    let host = if let Some(rest) = raw.strip_prefix('[') {
-        let Some((addr, after)) = rest.split_once(']') else {
-            return false;
-        };
-        if !after.is_empty()
-            && !after
-                .strip_prefix(':')
-                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return false;
-        }
-        addr
-    } else if let Some((name, port)) = raw.rsplit_once(':') {
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        name
-    } else {
-        raw
-    };
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// What a network transport needs: the dispatcher over every principal and

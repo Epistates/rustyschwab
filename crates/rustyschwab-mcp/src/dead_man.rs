@@ -57,14 +57,10 @@ use crate::journal::Dispatch;
 use crate::policy::PrincipalPolicy;
 use crate::portfolio::ORDER_LOOKBACK_DAYS;
 
-/// The shortest window `dead_man_secs` may set. Shorter than an agent takes
-/// to think between calls, the switch would cancel orders of a principal
-/// that is working normally.
-pub const MIN_WINDOW_SECS: u32 = 30;
-
-/// The longest window `dead_man_secs` may set: a day, the life of a DAY
-/// order. A longer silence is not one the switch is for.
-pub const MAX_WINDOW_SECS: u32 = 86_400;
+pub use rustyschwab_control::{
+    MAX_DEAD_MAN_WINDOW_SECS as MAX_WINDOW_SECS, MIN_DEAD_MAN_WINDOW_SECS as MIN_WINDOW_SECS,
+    heartbeat_path,
+};
 
 /// Initial delay before retrying a failed dead-man cancel pass.
 const RETRY_AFTER: Duration = Duration::from_secs(10);
@@ -282,17 +278,6 @@ impl Drop for Call {
 
 /// How often a busy principal's heartbeat file is touched.
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(1);
-
-/// The principal's heartbeat: a file beside its audit journal (which is the
-/// principal's own) whose modification time is its last call through any
-/// process sharing that state. A watcher whose window has run out checks
-/// it, so one principal served by two processes (or a client that came back
-/// through a new one) is not cancelled by the process it stopped using.
-pub fn heartbeat_path(audit: &OrderJournal) -> std::path::PathBuf {
-    let mut path = audit.path().as_os_str().to_owned();
-    path.push(".alive");
-    path.into()
-}
 
 #[cfg(unix)]
 fn unix_nofollow_flags() -> Option<i32> {

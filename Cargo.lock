@@ -3536,12 +3536,33 @@ dependencies = [
  "jiff",
  "rust_decimal",
  "rustyschwab",
+ "rustyschwab-control",
  "rustyschwab-mcp",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "rustyschwab-control"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "jiff",
+ "rust_decimal",
+ "rustyschwab",
+ "rustyschwab-types",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3581,11 +3602,11 @@ dependencies = [
  "rusqlite",
  "rust_decimal",
  "rustyschwab",
+ "rustyschwab-control",
  "rustyschwab-types",
  "schemars",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "subtle",
  "tempfile",
  "tokio",

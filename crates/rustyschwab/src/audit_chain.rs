@@ -189,6 +189,12 @@ fn broken(sequence: i64, reason: &str) -> Error {
     ))
 }
 
+/// Verifies the audit hash chain on an open SQLite connection (for fuzzing and
+/// direct database inspection).
+pub fn verify_connection(conn: &mut Connection) -> Result<AuditChainReport> {
+    verify(conn)
+}
+
 /// Walks the chain from the anchor (or the genesis) to the newest row and
 /// returns the first break as an [`Error::Storage`] naming its sequence. The
 /// walk reads one snapshot, so concurrent appends do not disturb it.

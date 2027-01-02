@@ -1,0 +1,1 @@
+{"orderId":123,"status":"WORKING","quantity":10,"filledQuantity":2,"remainingQuantity":8,"orderLegCollection":[{"legId":1,"instruction":"BUY","quantity":10,"instrument":{"symbol":"AAPL","assetType":"EQUITY"}}]}

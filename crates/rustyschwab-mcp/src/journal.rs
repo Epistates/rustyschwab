@@ -33,96 +33,26 @@ use tokio::sync::Notify;
 use turbomcp::prelude::*;
 
 use crate::backend::Backend;
-use crate::contract::{FailureCode, Reported, ToolFailure, ToolResult};
+#[cfg(test)]
+use crate::contract::{FailureCode, ToolFailureExt};
+use crate::contract::{Reported, ToolFailure, ToolResult};
 use crate::order_status::OrderStatusReport;
 use crate::portfolio::ORDER_LOOKBACK_DAYS;
 use crate::projection::{self, Page, Row};
 use crate::query::{Bound, DEFAULT_WINDOW_DAYS, FlexibleTime};
 
-/// The longest `rationale` a write tool accepts, in characters.
-pub const MAX_RATIONALE_CHARS: usize = 2000;
+pub use rustyschwab_control::dispatch::{Dispatch, MAX_RATIONALE_CHARS, check_rationale};
 
-/// Validate a write tool's `rationale`: absent, or non-blank text of at
-/// most [`MAX_RATIONALE_CHARS`] characters. Judged by the policy review
-/// before any approval is consumed, and by the tool itself.
-pub fn check_rationale(rationale: Option<&str>) -> Result<(), ToolFailure> {
-    let Some(text) = rationale else {
-        return Ok(());
-    };
-    if text.trim().is_empty() {
-        return Err(ToolFailure::invalid_arguments(
-            "rationale must say why, or be omitted",
-        ));
-    }
-    let chars = text.chars().count();
-    if chars > MAX_RATIONALE_CHARS {
-        return Err(ToolFailure::invalid_arguments(format!(
-            "rationale is {chars} characters; at most {MAX_RATIONALE_CHARS} are journaled"
-        )));
-    }
-    Ok(())
-}
-
-const COMPLETED: &str = "MCP dispatch completed";
-const FAILED: &str = "MCP dispatch returned error";
-const RECONCILE: &str = "consult SDK submission journal";
-
-/// How a write dispatch ended, as the audit outcome's evidence records
-/// it and the journal reads it back. The SDK journal owns broker
-/// reconciliation; this attributes the dispatch without claiming a tool
-/// success is a fill.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Dispatch {
-    /// The tool answered a success; `order_id` is the venue's id for the
-    /// order placed, replaced or canceled, when the answer carried one.
-    Completed { order_id: Option<String> },
-    /// The tool answered a contract failure with `code`, or a protocol
-    /// error (no code).
-    Failed { code: Option<FailureCode> },
-}
-
-impl Dispatch {
-    pub fn of(result: &McpResult<ToolResult>) -> Self {
-        match result {
-            Ok(result) if !result.is_error => Self::Completed {
-                order_id: Reported::of(result).order_id().map(str::to_owned),
-            },
-            Ok(result) => Self::Failed {
-                code: Reported::of(result).failure.map(|(code, _)| code),
-            },
-            Err(_) => Self::Failed { code: None },
-        }
-    }
-
-    /// The audit outcome's evidence.
-    pub fn evidence(&self) -> String {
-        match self {
-            Self::Completed { order_id: Some(id) } => format!("{COMPLETED}; venue order {id}"),
-            Self::Completed { order_id: None } => format!("{COMPLETED}; {RECONCILE}"),
-            Self::Failed { code: Some(code) } => format!("{FAILED} ({code}); {RECONCILE}"),
-            Self::Failed { code: None } => format!("{FAILED}; {RECONCILE}"),
-        }
-    }
-
-    /// The dispatch an evidence string records; `None` for evidence this
-    /// server did not write.
-    pub fn parse(evidence: &str) -> Option<Self> {
-        if let Some(rest) = evidence.strip_prefix(COMPLETED) {
-            let order_id = rest
-                .strip_prefix("; venue order ")
-                .map(|id| id.split(';').next().unwrap_or(id).trim())
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned);
-            Some(Self::Completed { order_id })
-        } else if let Some(rest) = evidence.strip_prefix(FAILED) {
-            let code = rest
-                .strip_prefix(" (")
-                .and_then(|rest| rest.split(')').next())
-                .and_then(|name| name.parse().ok());
-            Some(Self::Failed { code })
-        } else {
-            None
-        }
+/// Classify a TurboMCP tool result as a [`Dispatch`] record.
+pub fn dispatch_of(result: &McpResult<ToolResult>) -> Dispatch {
+    match result {
+        Ok(result) if !result.is_error => Dispatch::Completed {
+            order_id: Reported::of(result).order_id().map(str::to_owned),
+        },
+        Ok(result) => Dispatch::Failed {
+            code: Reported::of(result).failure.map(|(code, _)| code),
+        },
+        Err(_) => Dispatch::Failed { code: None },
     }
 }
 
@@ -690,7 +620,7 @@ mod tests {
         let placed =
             ToolResult::text(json!({"source": "paper", "data": {"orderId": "7"}}).to_string());
         assert_eq!(
-            Dispatch::of(&Ok(placed)),
+            dispatch_of(&Ok(placed)),
             Dispatch::Completed {
                 order_id: Some("7".into())
             }
@@ -698,20 +628,20 @@ mod tests {
         let canceled =
             ToolResult::text(json!({"source": "paper", "data": {"order_id": "7"}}).to_string());
         assert_eq!(
-            Dispatch::of(&Ok(canceled)),
+            dispatch_of(&Ok(canceled)),
             Dispatch::Completed {
                 order_id: Some("7".into())
             }
         );
         let denied = ToolFailure::new(FailureCode::Halted, "halted").into_result();
         assert_eq!(
-            Dispatch::of(&Ok(denied)),
+            dispatch_of(&Ok(denied)),
             Dispatch::Failed {
                 code: Some(FailureCode::Halted)
             }
         );
         assert_eq!(
-            Dispatch::of(&Err(McpError::internal("boom"))),
+            dispatch_of(&Err(McpError::internal("boom"))),
             Dispatch::Failed { code: None }
         );
     }

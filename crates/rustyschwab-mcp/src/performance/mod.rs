@@ -636,19 +636,7 @@ fn payload(
 /// The net fee on a transaction: its fee items' costs with the sign turned
 /// so a charge (negative cost) is positive and a credit (positive cost)
 /// reduces it.
-pub(crate) fn transaction_fee(tx: &rustyschwab_types::trading::Transaction) -> Option<Decimal> {
-    let mut any = false;
-    let fee = tx
-        .transfer_items
-        .iter()
-        .filter(|item| item.fee_type.is_some())
-        .filter_map(|item| item.cost.filter(|c| c.is_finite()).and_then(decimal))
-        .fold(Decimal::ZERO, |acc, cost| {
-            any = true;
-            acc - cost
-        });
-    any.then_some(fee)
-}
+pub(crate) use crate::projection::transaction_fee;
 
 /// Add Schwab's transaction fees to the live fills of `extraction`.
 ///

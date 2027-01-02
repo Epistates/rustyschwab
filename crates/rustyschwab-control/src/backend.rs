@@ -26,7 +26,6 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::contract::{Source, ToolFailure};
-use crate::server;
 
 /// Where orders go and where account state comes from.
 #[derive(Debug, Clone)]
@@ -410,7 +409,7 @@ impl Backend {
     /// over the recovery accounts; paper readiness over the venue's.
     pub async fn readiness(&self, max_age_ms: i64) -> Result<Readiness, ToolFailure> {
         let accounts: Vec<String> = match self {
-            Self::Live(_) => server::recovery_accounts(),
+            Self::Live(_) => crate::recovery_accounts(),
             Self::Paper(paper) => paper.accounts().cloned().collect(),
         };
         Ok(self.trading().readiness(&accounts, max_age_ms).await?)

@@ -237,14 +237,6 @@ pub struct Balance {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
-pub struct AccountsResponse {
-    pub accounts: Vec<Account>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct UserPreferences {
     pub accounts: Option<Vec<AccountPreferences>>,
     pub streamer_info: Option<Vec<StreamerInfo>>,

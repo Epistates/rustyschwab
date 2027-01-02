@@ -36,5 +36,6 @@ pub use console::{
 };
 /// The approval modes the snapshot reports and [`Command`] sets, so a user
 /// interface can name them without depending on `rustyschwab-mcp`.
-pub use rustyschwab_mcp::delegation::{Grant, Mode};
+pub use rustyschwab_control::delegation::{Grant, Mode};
+pub use rustyschwab_control::text::sanitize;
 pub use snapshot::Snapshot;

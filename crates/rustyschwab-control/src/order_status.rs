@@ -87,7 +87,7 @@ impl Fill {
 }
 
 /// One order leg as the model-facing tools describe it.
-pub(crate) fn leg(leg: &OrderLeg) -> Map<String, Value> {
+pub fn leg(leg: &OrderLeg) -> Map<String, Value> {
     let Value::Object(map) = json!({
         "legId": leg.leg_id,
         "instruction": leg.instruction,

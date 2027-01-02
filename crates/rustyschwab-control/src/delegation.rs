@@ -184,7 +184,7 @@ pub async fn apply(
     Ok(())
 }
 
-pub(crate) fn validate_policy(principal: &PrincipalPolicy) -> anyhow::Result<()> {
+pub fn validate_policy(principal: &PrincipalPolicy) -> anyhow::Result<()> {
     if let Some(above) = principal.approval_threshold {
         anyhow::ensure!(
             principal.require_approval,

@@ -136,7 +136,7 @@ impl AuthorizedServer {
             // The stream is shared by the whole server: who changed it, and
             // how, belongs in the audit trail.
             if let Some(arguments) = audited {
-                let outcome = crate::journal::Dispatch::of(&result).evidence();
+                let outcome = crate::journal::dispatch_of(&result).evidence();
                 if let Err(e) = self
                     .audit
                     .record_event(
@@ -251,7 +251,7 @@ impl AuthorizedServer {
         };
         // The SDK journal owns broker reconciliation. Keep dispatch outcome
         // attribution separately without claiming a tool success is a fill.
-        let dispatch = crate::journal::Dispatch::of(&result);
+        let dispatch = crate::journal::dispatch_of(&result);
         let outcome = rustyschwab::execution::SubmissionOutcome::Reconciled {
             evidence: dispatch.evidence(),
         };

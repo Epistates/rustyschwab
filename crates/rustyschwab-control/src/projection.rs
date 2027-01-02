@@ -654,7 +654,7 @@ impl FromStr for OrderKey {
 }
 
 /// Flatten `orders` (including children of trigger/OCO orders) into tabular rows.
-pub(crate) fn flatten_order_rows(
+pub fn flatten_order_rows(
     orders: Vec<Order>,
     only_working: bool,
     include_account: bool,
@@ -803,6 +803,27 @@ impl FromStr for TransactionKey {
 /// net fee (charges positive, credits negative, summed exactly as
 /// `get_performance` sums them) while omitting personal user identity and
 /// masking numbers in text.
+/// Sum a transaction's fee items (negating Schwab's negative costs so fees are
+/// positive). Returns `None` when the transaction carries no finite fee items.
+pub fn transaction_fee(tx: &Transaction) -> Option<rust_decimal::Decimal> {
+    use rust_decimal::{Decimal, prelude::FromPrimitive};
+    let mut any = false;
+    let fee = tx
+        .transfer_items
+        .iter()
+        .filter(|item| item.fee_type.is_some())
+        .filter_map(|item| {
+            item.cost
+                .filter(|c| c.is_finite())
+                .and_then(|v| Decimal::from_f64(v).map(|d| d.round_dp(6).normalize()))
+        })
+        .fold(Decimal::ZERO, |acc, cost| {
+            any = true;
+            acc - cost
+        });
+    any.then_some(fee)
+}
+
 pub fn transactions_summary(transactions: Vec<Transaction>) -> Vec<Row<TransactionKey>> {
     let rows = transactions
         .into_iter()
@@ -811,7 +832,7 @@ pub fn transactions_summary(transactions: Vec<Transaction>) -> Vec<Row<Transacti
                 .transfer_items
                 .iter()
                 .find(|item| item.fee_type.is_none());
-            let fees_value = crate::performance::transaction_fee(&tx)
+            let fees_value = transaction_fee(&tx)
                 .and_then(|fee| fee.normalize().to_f64())
                 .map_or(Value::Null, Value::from);
             let instrument = primary.and_then(|item| item.instrument.as_ref());

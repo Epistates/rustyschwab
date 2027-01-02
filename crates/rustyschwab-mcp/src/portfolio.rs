@@ -19,11 +19,7 @@ use crate::backend::{Backend, PaperLedger};
 use crate::contract::ToolFailure;
 use crate::projection::{self, Page};
 
-/// How far back to ask for orders: one day inside Schwab's 60-day list
-/// horizon, so a window built from a slightly skewed clock still lands
-/// within it. Reconciliation chunks its scan the same way. An order
-/// entered before the horizon is reachable by `get_order` only.
-pub const ORDER_LOOKBACK_DAYS: i64 = 59;
+pub use rustyschwab_control::ORDER_LOOKBACK_DAYS;
 
 /// The summary as `get_portfolio_summary` reports it.
 #[derive(Debug, Serialize)]

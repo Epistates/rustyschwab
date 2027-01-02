@@ -14,8 +14,12 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+rusqlite = { version = "0.44", features = ["bundled"] }
+rust_decimal = { version = "1.43", features = ["serde"] }
 serde_json = "1"
 rustyschwab-types = { path = "../crates/rustyschwab-types" }
+rustyschwab = { path = "../crates/rustyschwab", default-features = false }
+rustyschwab-control = { path = "../crates/rustyschwab-control" }
 
 [[bin]]
 name = "stream_frame"
@@ -34,6 +38,27 @@ bench = false
 [[bin]]
 name = "broker_response"
 path = "fuzz_targets/broker_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "auth_security"
+path = "fuzz_targets/auth_security.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_policy_redact"
+path = "fuzz_targets/control_policy_redact.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp_parsers"
+path = "fuzz_targets/mcp_parsers.rs"
 test = false
 doc = false
 bench = false

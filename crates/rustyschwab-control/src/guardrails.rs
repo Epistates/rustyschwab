@@ -26,7 +26,7 @@
 //!   submission's audit record opens: a principal has one submission in
 //!   flight at a time, so two cannot both take the last of the budget.
 use crate::contract::{FailureCode, ToolFailure};
-use crate::journal::Dispatch;
+use crate::dispatch::Dispatch;
 use crate::policy::{self, PrincipalPolicy};
 use rust_decimal::Decimal;
 use rustyschwab::broker::TradingBackend;
@@ -58,7 +58,7 @@ fn names(leg: &OrderRequestLeg) -> (&str, Option<String>) {
 }
 
 /// The first leg of `order` the principal's symbol lists refuse.
-pub(crate) fn symbol_denial(policy: &PrincipalPolicy, order: &OrderRequest) -> Option<ToolFailure> {
+pub fn symbol_denial(policy: &PrincipalPolicy, order: &OrderRequest) -> Option<ToolFailure> {
     legs(order).into_iter().find_map(|leg| {
         let (symbol, underlying) = names(leg);
         let listed = |list: &std::collections::HashSet<String>| {
@@ -79,7 +79,7 @@ pub(crate) fn symbol_denial(policy: &PrincipalPolicy, order: &OrderRequest) -> O
 }
 
 /// Validate a symbol list: upper-case symbols without surrounding space.
-pub(crate) fn validate_symbols(
+pub fn validate_symbols(
     what: &str,
     symbols: &std::collections::HashSet<String>,
 ) -> anyhow::Result<()> {
@@ -95,7 +95,7 @@ pub(crate) fn validate_symbols(
 /// The principal's price collar on the order in `args`, when it sets one
 /// and the order is valid (an invalid one is refused for that). A refusal
 /// is [`Error::RiskDenied`]; a venue that cannot quote fails as it does.
-pub(crate) async fn check_collar(
+pub async fn check_collar(
     policy: &PrincipalPolicy,
     venue: &dyn TradingBackend,
     args: &Value,
@@ -344,7 +344,7 @@ pub struct DailyBudget {
 }
 
 /// Whether `policy` sets a daily budget.
-pub(crate) fn has_budget(policy: &PrincipalPolicy) -> bool {
+pub fn has_budget(policy: &PrincipalPolicy) -> bool {
     policy.max_daily_orders.is_some() || policy.max_daily_notional.is_some()
 }
 
@@ -353,7 +353,7 @@ pub(crate) fn has_budget(policy: &PrincipalPolicy) -> bool {
 /// definite failure (anything but `reconciliation_required` or an internal
 /// fault), or the gateway recorded as rejected, produced none. The
 /// dead-man switch reads the same records for the orders to cancel.
-pub(crate) fn counts(record: &SubmissionRecord) -> bool {
+pub fn counts(record: &SubmissionRecord) -> bool {
     if !matches!(record.operation.as_str(), "place_order" | "replace_order") {
         return false;
     }
@@ -394,7 +394,7 @@ pub async fn day_usage(
 
 /// The bounded notional of the order in `args`, as the policy computes it;
 /// zero for one it cannot price (which it would not have dispatched).
-pub(crate) fn notional(policy: &PrincipalPolicy, args: &Value) -> Decimal {
+pub fn notional(policy: &PrincipalPolicy, args: &Value) -> Decimal {
     policy::order_request(args)
         .ok()
         .and_then(|order| policy::exposure(&order, &policy.option_multipliers).ok())
@@ -403,11 +403,7 @@ pub(crate) fn notional(policy: &PrincipalPolicy, args: &Value) -> Decimal {
 
 /// Refuse a submission of `notional` that would take the principal past
 /// its daily budget, given what it has `used`.
-pub(crate) fn within_budget(
-    policy: &PrincipalPolicy,
-    used: DayUsage,
-    notional: Decimal,
-) -> Result<()> {
+pub fn within_budget(policy: &PrincipalPolicy, used: DayUsage, notional: Decimal) -> Result<()> {
     if let Some(max) = policy.max_daily_orders
         && used.orders >= max.get()
     {
@@ -431,7 +427,7 @@ pub(crate) fn within_budget(
 /// Refuse submission `attempt` of `operation` with `args` if it would take
 /// the principal past its daily budget. Call it with the submission's audit
 /// record open, so no other submission of the principal is in flight.
-pub(crate) async fn check_budget(
+pub async fn check_budget(
     policy: &PrincipalPolicy,
     audit: &OrderJournal,
     operation: &str,

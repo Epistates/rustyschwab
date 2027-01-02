@@ -59,7 +59,7 @@ jobs:
           version=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name == "rustyschwab") | .version')
           [ "${TAG#v}" = "$version" ] || { echo "::error::tag $TAG is not v$version"; exit 1; }
       - name: Every crate packages
-        run: cargo package -p rustyschwab-types -p rustyschwab -p rustyschwab-mcp -p rustyschwab-console -p rustyschwab-dash --locked
+        run: cargo package -p rustyschwab-types -p rustyschwab -p rustyschwab-control -p rustyschwab-mcp -p rustyschwab-console -p rustyschwab-dash --locked
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       # Dependency order; each publish waits for the index to see the last.
@@ -67,6 +67,6 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
-          for crate in rustyschwab-types rustyschwab rustyschwab-mcp rustyschwab-console rustyschwab-dash; do
+          for crate in rustyschwab-types rustyschwab rustyschwab-control rustyschwab-mcp rustyschwab-console rustyschwab-dash; do
             cargo publish -p "$crate" --locked
           done

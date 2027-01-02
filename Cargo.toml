@@ -2,6 +2,7 @@
 members = [
     "crates/rustyschwab",
     "crates/rustyschwab-types",
+    "crates/rustyschwab-control",
     "crates/rustyschwab-mcp",
     "crates/rustyschwab-console",
     "crates/rustyschwab-dash",
@@ -29,7 +30,7 @@ categories = ["api-bindings", "finance"]
 rand = "0.10.5"
 
 # Async runtime
-tokio = { version = "1.55", features = ["full"] }
+tokio = { version = "1.55", default-features = false }
 # TLS backends are chosen per crate (rustyschwab `rustls` / `native-tls`
 # features), never here: a backend listed at the workspace level is on for
 # every consumer and makes the other feature meaningless.
@@ -49,6 +50,7 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 urlencoding = "2.1"
 
 # Serialization
+rust_decimal = { version = "1.43", features = ["serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
 # `float_roundtrip`: Schwab's JSON floats must parse to the nearest f64 in
 # every build, not only where another dependency happens to enable it.

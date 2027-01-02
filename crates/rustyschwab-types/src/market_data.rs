@@ -593,8 +593,6 @@ pub struct OptionContract {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_in_the_money: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_divident: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub non_standard: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub penny_pilot: Option<bool>,
@@ -1989,13 +1987,12 @@ mod tests {
 
         let contract: OptionContract = serde_json::from_value(serde_json::json!({
             "putCall": "CALL", "symbol": "AAPL  260116C00200000",
-            "isDivident": false, "nonStandard": true, "pennyPilot": true, "mini": false,
+            "nonStandard": true, "pennyPilot": true, "mini": false,
             "intrinsicValue": 1.25, "extrinsicValue": 2.5, "optionRoot": "AAPL",
             "percentChange": 3.2, "markChange": 0.1, "markPercentChange": 2.7,
             "exerciseType": "A", "deliverableNote": "100 shares"
         }))
         .unwrap();
-        assert_eq!(contract.is_divident, Some(false));
         assert_eq!(contract.non_standard, Some(true));
         assert_eq!(contract.penny_pilot, Some(true));
         assert_eq!(contract.mini, Some(false));

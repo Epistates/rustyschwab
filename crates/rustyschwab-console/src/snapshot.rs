@@ -4,7 +4,7 @@
 
 use jiff::Timestamp;
 use rust_decimal::Decimal;
-use rustyschwab_mcp::delegation::{Grant, Mode};
+use rustyschwab_control::delegation::{Grant, Mode};
 use serde::Serialize;
 
 /// The console's view at `at`.
