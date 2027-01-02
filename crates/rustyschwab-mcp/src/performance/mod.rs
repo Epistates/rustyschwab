@@ -206,9 +206,24 @@ struct Volume {
 
 impl Volume {
     fn add(&mut self, quantity: Decimal, price: Option<Decimal>, multiplier: Decimal) {
-        self.quantity += quantity;
+        self.quantity = match self.quantity.checked_add(quantity) {
+            Some(total) => total,
+            None => {
+                self.unpriced = true;
+                return;
+            }
+        };
         match price {
-            Some(price) => self.notional += quantity * price * multiplier,
+            Some(price) => {
+                match quantity
+                    .checked_mul(price)
+                    .and_then(|v| v.checked_mul(multiplier))
+                    .and_then(|v| self.notional.checked_add(v))
+                {
+                    Some(total) => self.notional = total,
+                    None => self.unpriced = true,
+                }
+            }
             None => self.unpriced = true,
         }
     }
@@ -217,9 +232,9 @@ impl Volume {
     /// priced, else by quantity; `None` when `whole` executed nothing.
     fn share_of(&self, whole: &Volume) -> Option<Decimal> {
         if !self.unpriced && !whole.unpriced && whole.notional > Decimal::ZERO {
-            Some(self.notional / whole.notional)
+            self.notional.checked_div(whole.notional)
         } else if whole.quantity > Decimal::ZERO {
-            Some(self.quantity / whole.quantity)
+            self.quantity.checked_div(whole.quantity)
         } else {
             None
         }
@@ -710,10 +725,26 @@ async fn apply_live_fees(
             credited.push(order_id);
             continue;
         }
-        let notionals: Vec<Decimal> = indices
-            .iter()
-            .map(|&i| (fills[i].quantity * fills[i].price * fills[i].multiplier).abs())
-            .collect();
+        let mut overflowed = false;
+        let mut notionals: Vec<Decimal> = Vec::with_capacity(indices.len());
+        let mut total_notional = Decimal::ZERO;
+        for &i in indices {
+            let Some(n) = fills[i]
+                .quantity
+                .checked_mul(fills[i].price)
+                .and_then(|v| v.checked_mul(fills[i].multiplier))
+                .map(|v| v.abs())
+            else {
+                overflowed = true;
+                break;
+            };
+            let Some(sum) = total_notional.checked_add(n) else {
+                overflowed = true;
+                break;
+            };
+            total_notional = sum;
+            notionals.push(n);
+        }
         let mut kept = Volume::default();
         for &i in indices {
             kept.add(fills[i].quantity, Some(fills[i].price), fills[i].multiplier);
@@ -723,22 +754,82 @@ async fn apply_live_fees(
             .get(&order_id)
             .and_then(|whole| kept.share_of(whole))
             .map_or(Decimal::ONE, |share| share.min(Decimal::ONE));
-        let total_fee = (order_fee * share).round_dp(6);
-        let total_notional: Decimal = notionals.iter().copied().sum();
+        let Some(total_fee) = order_fee.checked_mul(share).map(|v| v.round_dp(6)) else {
+            warnings.push(format!(
+                "Fee allocation overflowed for order {order_id}; fee skipped"
+            ));
+            continue;
+        };
+        if overflowed {
+            warnings.push(format!(
+                "Fee notional overflowed for order {order_id}; fee skipped"
+            ));
+            continue;
+        }
         if let Some((first, rest)) = indices.split_first() {
             let mut allocated = Decimal::ZERO;
-            for (pos, &idx) in rest.iter().enumerate() {
+            let mut parts = Vec::with_capacity(rest.len());
+            let mut div_overflow = false;
+            for pos in 0..rest.len() {
                 let part = if total_notional > Decimal::ZERO {
-                    total_fee * notionals[pos + 1] / total_notional
+                    total_fee
+                        .checked_mul(notionals[pos + 1])
+                        .and_then(|v| v.checked_div(total_notional))
                 } else {
-                    total_fee / Decimal::from(indices.len())
+                    total_fee.checked_div(Decimal::from(indices.len()))
                 };
-                // Rounded down, so the first fill's remainder is never negative.
-                let part = part.round_dp_with_strategy(6, RoundingStrategy::ToZero);
-                fills[idx].fee += part;
-                allocated += part;
+                let Some(part) =
+                    part.map(|p| p.round_dp_with_strategy(6, RoundingStrategy::ToZero))
+                else {
+                    div_overflow = true;
+                    break;
+                };
+                let Some(next_allocated) = allocated.checked_add(part) else {
+                    div_overflow = true;
+                    break;
+                };
+                allocated = next_allocated;
+                parts.push(part);
             }
-            fills[*first].fee += total_fee - allocated;
+            if div_overflow {
+                warnings.push(format!(
+                    "Fee allocation arithmetic overflowed for order {order_id}; fee skipped"
+                ));
+                continue;
+            }
+            let Some(remainder) = total_fee.checked_sub(allocated) else {
+                warnings.push(format!(
+                    "Fee remainder overflowed for order {order_id}; fee skipped"
+                ));
+                continue;
+            };
+            let Some(first_fee) = fills[*first].fee.checked_add(remainder) else {
+                warnings.push(format!(
+                    "Fee accumulation overflowed for order {order_id}; fee skipped"
+                ));
+                continue;
+            };
+            let mut updated_rest = Vec::with_capacity(rest.len());
+            let mut add_overflow = false;
+            for (&idx, part) in rest.iter().zip(parts.iter().copied()) {
+                match fills[idx].fee.checked_add(part) {
+                    Some(v) => updated_rest.push((idx, v)),
+                    None => {
+                        add_overflow = true;
+                        break;
+                    }
+                }
+            }
+            if add_overflow {
+                warnings.push(format!(
+                    "Fee accumulation overflowed for order {order_id}; fee skipped"
+                ));
+                continue;
+            }
+            for (idx, fee) in updated_rest {
+                fills[idx].fee = fee;
+            }
+            fills[*first].fee = first_fee;
         }
     }
     if !credited.is_empty() {

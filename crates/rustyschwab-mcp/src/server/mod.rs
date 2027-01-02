@@ -1622,7 +1622,8 @@ impl SchwabMcp {
         if let Some(handle) = self.feeder.write().await.take() {
             handle.abort();
         }
-        self.cache.clear();
+        self.cache.clear_all();
+        metrics::gauge!(crate::metrics::STREAM_RECOVERY_READY).set(0.0);
 
         let prefs = schwab.get_user_preferences().await?;
         let streamer = prefs

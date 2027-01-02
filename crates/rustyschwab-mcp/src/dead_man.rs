@@ -120,12 +120,16 @@ pub struct Beacon {
     /// Counts the watcher's firings, so a server whose client has gone can
     /// wait for the next one ([`Beacon::outlive_client`]).
     firings: watch::Receiver<u64>,
+    /// True after `watch_silence` finishes firing until the principal's next
+    /// call, so stdio shutdown exits immediately if it already fired.
+    fired_since_last_pulse: Arc<AtomicBool>,
 }
 
 impl Beacon {
     /// Note that the principal is calling a tool, until the guard drops;
     /// the principal's clock restarts then.
     pub fn call(self: &Arc<Self>) -> Call {
+        self.fired_since_last_pulse.store(false, Ordering::Release);
         self.shared.pulse.send_modify(|pulse| {
             pulse.at = Instant::now();
             pulse.in_flight += 1;
@@ -194,6 +198,10 @@ impl Beacon {
         let gone = std::time::SystemTime::now();
         let mut firings = self.firings.clone();
         firings.borrow_and_update();
+        if self.fired_since_last_pulse.load(Ordering::Acquire) {
+            tracing::info!("the dead-man switch already fired; exiting");
+            return;
+        }
         tracing::info!(
             seconds_left = left,
             "the client disconnected; the dead-man switch keeps the server until it fires"
@@ -238,11 +246,29 @@ impl Beacon {
     pub(crate) fn retire(&self) {
         let _ = self.retired.send(true);
     }
+
+    pub(crate) fn was_retired(&self) -> bool {
+        *self.retired.borrow()
+    }
+
+    pub(crate) fn reaper(&self) -> &Reaper {
+        &self.reaper
+    }
+
+    pub(crate) fn window(&self) -> Duration {
+        self.window
+    }
 }
 
 /// A tool call in flight; see [`Beacon::call`].
 #[derive(Debug)]
 pub struct Call(Arc<Beacon>);
+
+impl Call {
+    pub(crate) fn beacon(&self) -> &Arc<Beacon> {
+        &self.0
+    }
+}
 
 impl Drop for Call {
     fn drop(&mut self) {
@@ -328,9 +354,13 @@ fn heard_within(path: &std::path::Path, window: Duration) -> Option<Duration> {
 /// The beacons of one process's principals, by name. Servers built over the
 /// same backend share one, so that a policy reload finds the generation it
 /// replaces.
+type AccountSweeps = Arc<Mutex<BTreeMap<(String, String), watch::Sender<bool>>>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct Liveness {
     beacons: Arc<Mutex<BTreeMap<String, Weak<Beacon>>>>,
+    sweeps: Arc<Mutex<BTreeMap<String, watch::Sender<bool>>>>,
+    account_sweeps: AccountSweeps,
 }
 
 impl Liveness {
@@ -338,46 +368,161 @@ impl Liveness {
     /// none. The generation already armed under the name is retired, and its
     /// timer carried over.
     pub(crate) fn arm(&self, reaper: Reaper, window: Option<Duration>) -> Option<Arc<Beacon>> {
-        let mut beacons = self.beacons.lock();
-        beacons.retain(|_, beacon| beacon.strong_count() > 0);
-        let previous = beacons
-            .remove(&reaper.principal.name)
-            .and_then(|beacon| beacon.upgrade());
-        if let Some(previous) = &previous {
-            previous.retire();
-        }
-        let window = window?;
-        let shared = previous.map(|prev| prev.shared.clone()).unwrap_or_else(|| {
-            let (pulse, _) = watch::channel(Pulse {
-                at: Instant::now(),
-                in_flight: 0,
+        let principal_name = reaper.principal.name.clone();
+        let (previous, removed_sweeps) = {
+            let mut beacons = self.beacons.lock();
+            beacons.retain(|_, beacon| beacon.strong_count() > 0);
+            let previous = beacons
+                .remove(&principal_name)
+                .and_then(|beacon| beacon.upgrade());
+            if let Some(previous) = &previous {
+                previous.retire();
+            }
+            if let Some(cancel) = self.sweeps.lock().remove(&principal_name) {
+                let _ = cancel.send(true);
+            }
+            // Cancel account-level sweeps for accounts granted by the new policy.
+            {
+                let mut account_sweeps = self.account_sweeps.lock();
+                let regranted: Vec<(String, String)> = account_sweeps
+                    .keys()
+                    .filter(|(name, acct)| {
+                        name == &principal_name
+                            && ((acct == "*" && reaper.principal.all_accounts)
+                                || (acct != "*" && reaper.principal.grants_account(acct)))
+                    })
+                    .cloned()
+                    .collect();
+                for key in regranted {
+                    if let Some(cancel) = account_sweeps.remove(&key) {
+                        let _ = cancel.send(true);
+                    }
+                }
+            }
+            let mut removed_sweeps = Vec::new();
+            if let Some(prev) = &previous {
+                let prev_window = prev.window;
+                if prev.reaper.principal.all_accounts && !reaper.principal.all_accounts {
+                    let mut scoped = prev.reaper.clone();
+                    scoped.only_removed_from = Some(reaper.principal.clone());
+                    scoped.only_account = None;
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    let key = (principal_name.clone(), "*".to_owned());
+                    if let Some(old) = self
+                        .account_sweeps
+                        .lock()
+                        .insert(key.clone(), cancel_tx.clone())
+                    {
+                        let _ = old.send(true);
+                    }
+                    removed_sweeps.push((key, scoped, prev_window, cancel_tx, cancel_rx));
+                } else {
+                    for account in &prev.reaper.principal.accounts {
+                        if !reaper.principal.grants_account(account) {
+                            let mut scoped = prev.reaper.clone();
+                            scoped.only_removed_from = None;
+                            scoped.only_account = Some(account.clone());
+                            let (cancel_tx, cancel_rx) = watch::channel(false);
+                            let key = (principal_name.clone(), account.clone());
+                            if let Some(old) = self
+                                .account_sweeps
+                                .lock()
+                                .insert(key.clone(), cancel_tx.clone())
+                            {
+                                let _ = old.send(true);
+                            }
+                            removed_sweeps.push((key, scoped, prev_window, cancel_tx, cancel_rx));
+                        }
+                    }
+                }
+            }
+            let result = window.map(|window| {
+                let is_fresh = previous.is_none();
+                let shared = previous
+                    .as_ref()
+                    .map(|prev| prev.shared.clone())
+                    .unwrap_or_else(|| {
+                        let (pulse, _) = watch::channel(Pulse {
+                            at: Instant::now(),
+                            in_flight: 0,
+                        });
+                        Arc::new(SharedPulse { pulse })
+                    });
+                let (retired, retired_rx) = watch::channel(false);
+                let (fired, firings) = watch::channel(0);
+                let fired_since_last_pulse = Arc::new(AtomicBool::new(false));
+                let heartbeat = heartbeat_path(&reaper.audit);
+                let beacon = Arc::new(Beacon {
+                    window,
+                    reaper: reaper.clone(),
+                    shared: shared.clone(),
+                    retired,
+                    heartbeat: heartbeat.clone(),
+                    touched: Mutex::new(None),
+                    touch_in_flight: Arc::new(AtomicBool::new(false)),
+                    firings,
+                    fired_since_last_pulse: fired_since_last_pulse.clone(),
+                });
+                if is_fresh {
+                    beacon.touch();
+                }
+                beacons.insert(principal_name.clone(), Arc::downgrade(&beacon));
+                (
+                    beacon,
+                    shared,
+                    retired_rx,
+                    heartbeat,
+                    fired,
+                    fired_since_last_pulse,
+                    window,
+                )
             });
-            Arc::new(SharedPulse { pulse })
-        });
-        let (retired, retired_rx) = watch::channel(false);
-        let (fired, firings) = watch::channel(0);
-        let heartbeat = heartbeat_path(&reaper.audit);
-        let beacon = Arc::new(Beacon {
-            window,
-            reaper: reaper.clone(),
-            shared: shared.clone(),
-            retired,
-            heartbeat: heartbeat.clone(),
-            touched: Mutex::new(None),
-            touch_in_flight: Arc::new(AtomicBool::new(false)),
-            firings,
-        });
-        beacon.touch();
-        beacons.insert(reaper.principal.name.clone(), Arc::downgrade(&beacon));
+            (result, removed_sweeps)
+        };
+        for (key, scoped, prev_window, cancel_tx, cancel_rx) in removed_sweeps {
+            let account_sweeps = self.account_sweeps.clone();
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    tracing::warn!(
+                        principal = %key.0,
+                        account = %key.1,
+                        "account removed from policy while dead-man switch was armed; \
+                         sweeping working orders"
+                    );
+                    runtime.spawn(async move {
+                        cancel_until_clear(&scoped, prev_window, cancel_rx).await;
+                        let mut map = account_sweeps.lock();
+                        if map
+                            .get(&key)
+                            .is_some_and(|cur| cur.same_channel(&cancel_tx))
+                        {
+                            map.remove(&key);
+                        }
+                    });
+                }
+                Err(_) => tracing::error!(
+                    principal = %key.0,
+                    "no Tokio runtime to sweep working orders for removed account"
+                ),
+            }
+        }
+        let (beacon, shared, retired_rx, heartbeat, fired, fired_since_last_pulse, window) =
+            previous?;
         let watching = shared.pulse.subscribe();
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn(watch_silence(
-                    watching, retired_rx, window, reaper, heartbeat, fired,
+                    watching,
+                    retired_rx,
+                    window,
+                    reaper,
+                    heartbeat,
+                    fired,
+                    fired_since_last_pulse,
                 ));
             }
             Err(_) => tracing::error!(
-                principal = %reaper.principal.name,
+                principal = %principal_name,
                 "the dead-man switch needs a Tokio runtime and is not armed"
             ),
         }
@@ -412,18 +557,101 @@ impl Liveness {
                 "principal removed from policy while dead-man switch was armed; \
                  checking for working orders to cancel"
             );
-            match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => {
+            self.spawn_sweep(reaper, window);
+        }
+    }
+
+    /// Trigger a cancellable sweep after a detached write finishes on a
+    /// beacon that was retired while the write was in flight.
+    pub(crate) fn sweep_after_retired_write(&self, reaper: Reaper, window: Duration) {
+        let principal_name = reaper.principal.name.clone();
+        let scoped = {
+            let mut beacons = self.beacons.lock();
+            beacons.retain(|_, b| b.strong_count() > 0);
+            match beacons.get(&principal_name).and_then(Weak::upgrade) {
+                None => Some((reaper, None)),
+                Some(current) => {
+                    let removed_all =
+                        reaper.principal.all_accounts && !current.reaper.principal.all_accounts;
+                    let removed_any = reaper
+                        .principal
+                        .accounts
+                        .iter()
+                        .any(|a| !current.reaper.principal.grants_account(a));
+                    if removed_all || removed_any {
+                        let mut scoped = reaper;
+                        scoped.only_removed_from = Some(current.reaper.principal.clone());
+                        scoped.only_account = None;
+                        Some((scoped, Some((principal_name.clone(), "*".to_owned()))))
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        let Some((scoped, account_key)) = scoped else {
+            return;
+        };
+        match account_key {
+            None => self.spawn_sweep(scoped, window),
+            Some(key) => {
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                if let Some(old) = self
+                    .account_sweeps
+                    .lock()
+                    .insert(key.clone(), cancel_tx.clone())
+                {
+                    let _ = old.send(true);
+                }
+                let account_sweeps = self.account_sweeps.clone();
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                     runtime.spawn(async move {
-                        cancel_until_clear(&reaper, window).await;
+                        cancel_until_clear(&scoped, window, cancel_rx).await;
+                        let mut map = account_sweeps.lock();
+                        if map
+                            .get(&key)
+                            .is_some_and(|cur| cur.same_channel(&cancel_tx))
+                        {
+                            map.remove(&key);
+                        }
                     });
                 }
-                Err(_) => tracing::error!(
-                    principal = %name,
-                    "no Tokio runtime to sweep working orders for removed principal"
-                ),
             }
         }
+    }
+
+    fn spawn_sweep(&self, reaper: Reaper, window: Duration) {
+        let name = reaper.principal.name.clone();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        if let Some(old) = self.sweeps.lock().insert(name.clone(), cancel_tx.clone()) {
+            let _ = old.send(true);
+        }
+        let sweeps = self.sweeps.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    cancel_until_clear(&reaper, window, cancel_rx).await;
+                    let mut map = sweeps.lock();
+                    if map
+                        .get(&name)
+                        .is_some_and(|cur| cur.same_channel(&cancel_tx))
+                    {
+                        map.remove(&name);
+                    }
+                });
+            }
+            Err(_) => tracing::error!(
+                principal = %name,
+                "no Tokio runtime to sweep working orders for removed principal"
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn armed_count_for_test(&self) -> usize {
+        let mut beacons = self.beacons.lock();
+        beacons.retain(|_, beacon| beacon.strong_count() > 0);
+        beacons.len()
     }
 }
 
@@ -436,6 +664,7 @@ async fn watch_silence(
     reaper: Reaper,
     heartbeat: std::path::PathBuf,
     fired: watch::Sender<u64>,
+    fired_since_last_pulse: Arc<AtomicBool>,
 ) {
     loop {
         if *retired.borrow_and_update() {
@@ -493,6 +722,9 @@ async fn watch_silence(
             _ = retired.changed() => return,
             acted = cancel_in_silence(&mut pulse, &reaper, window) => acted,
         };
+        if !acted {
+            fired_since_last_pulse.store(true, Ordering::Release);
+        }
         fired.send_modify(|count| *count += 1);
         if acted {
             continue;
@@ -539,13 +771,21 @@ async fn cancel_in_silence(
 }
 
 /// Cancel working orders for a principal removed from policy, retrying with
-/// capped exponential backoff until no working orders remain uncancelled.
-async fn cancel_until_clear(reaper: &Reaper, window: Duration) {
+/// capped exponential backoff until no working orders remain uncancelled or
+/// `cancel` fires (because the principal was re-armed).
+async fn cancel_until_clear(reaper: &Reaper, window: Duration, mut cancel: watch::Receiver<bool>) {
     let mut delay = RETRY_AFTER;
     let mut attempt: u32 = 0;
     loop {
+        if *cancel.borrow_and_update() {
+            return;
+        }
         attempt = attempt.saturating_add(1);
-        if !reaper.fire(window).await {
+        let more = tokio::select! {
+            _ = cancel.changed() => return,
+            more = reaper.fire(window) => more,
+        };
+        if !more {
             return;
         }
         tracing::warn!(
@@ -554,7 +794,10 @@ async fn cancel_until_clear(reaper: &Reaper, window: Duration) {
             retry_secs = delay.as_secs(),
             "removed principal still has working orders or unreadable venue; retrying"
         );
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            _ = cancel.changed() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
         delay = delay.saturating_mul(2).min(MAX_RETRY_AFTER);
     }
 }
@@ -566,6 +809,10 @@ pub(crate) struct Reaper {
     pub(crate) principal: Arc<PrincipalPolicy>,
     pub(crate) audit: OrderJournal,
     pub(crate) backend: Backend,
+    /// When set, restrict sweeps to accounts NOT granted by this replacement policy.
+    pub(crate) only_removed_from: Option<Arc<PrincipalPolicy>>,
+    /// When set, restrict sweeps strictly to this single account.
+    pub(crate) only_account: Option<String>,
 }
 
 /// What a principal's audit records say it placed on one account.
@@ -715,7 +962,13 @@ impl Reaper {
                 (self.audit.database().clock().now() - lookback).as_millisecond(),
             )
             .await?;
-        let accounts = placed(&records, &self.principal);
+        let mut accounts = placed(&records, &self.principal);
+        if let Some(current) = &self.only_removed_from {
+            accounts.retain(|account, _| !current.grants_account(account));
+        }
+        if let Some(only) = &self.only_account {
+            accounts.retain(|account, _| account == only);
+        }
         if accounts.is_empty() {
             return Ok(Vec::new());
         }
@@ -853,6 +1106,8 @@ mod tests {
             principal: Arc::new(policy(&["A"])),
             audit,
             backend: Backend::Live(Arc::new(client)),
+            only_removed_from: None,
+            only_account: None,
         };
         let lookback = jiff::SignedDuration::from_hours(ORDER_LOOKBACK_DAYS * 24);
         for (at, reads) in [
@@ -986,6 +1241,8 @@ mod tests {
             principal: Arc::new(crate::policy::tests::policy()),
             audit,
             backend: Backend::Live(Arc::new(dummy)),
+            only_removed_from: None,
+            only_account: None,
         };
         let heartbeat = dir.path().join("audit.alive");
         let beacon = |silent: u64| {
@@ -1002,6 +1259,7 @@ mod tests {
                 touched: Mutex::new(None),
                 touch_in_flight: Arc::new(AtomicBool::new(false)),
                 firings: watch::channel(0).1,
+                fired_since_last_pulse: Arc::new(AtomicBool::new(false)),
             })
         };
         assert_eq!(
@@ -1044,6 +1302,8 @@ mod tests {
             principal: Arc::new(crate::policy::tests::policy()),
             audit,
             backend: Backend::Live(Arc::new(dummy)),
+            only_removed_from: None,
+            only_account: None,
         };
         let liveness = Liveness::default();
         let first = liveness
@@ -1097,11 +1357,239 @@ mod tests {
             principal: Arc::new(crate::policy::tests::policy()),
             audit,
             backend: Backend::Live(Arc::new(dummy)),
+            only_removed_from: None,
+            only_account: None,
         };
         let liveness = Liveness::default();
         let beacon = liveness.arm(reaper, Some(Duration::from_secs(30))).unwrap();
         liveness.retire_missing(&HashSet::new());
         assert!(*beacon.retired.borrow());
         assert!(liveness.beacons.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn arm_touches_heartbeat_only_for_fresh_beacon_and_cancels_prior_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let dummy = rustyschwab::SchwabClient::new(
+            rustyschwab::config::ConfigBuilder::new()
+                .oauth(rustyschwab::OAuthConfig {
+                    app_key: "x".repeat(32),
+                    app_secret: "y".repeat(16),
+                    tokens_file: dir.path().join("tokens.json"),
+                    ..rustyschwab::OAuthConfig::default()
+                })
+                .streaming(None)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        let audit = OrderJournal::new(dir.path().join("audit.json"));
+        let heartbeat = heartbeat_path(&audit);
+        std::fs::create_dir_all(heartbeat.parent().unwrap()).unwrap();
+        let reaper = Reaper {
+            principal: Arc::new(crate::policy::tests::policy()),
+            audit,
+            backend: Backend::Live(Arc::new(dummy)),
+            only_removed_from: None,
+            only_account: None,
+        };
+        let liveness = Liveness::default();
+        let _first = liveness
+            .arm(reaper.clone(), Some(Duration::from_secs(30)))
+            .unwrap();
+        // Wait for initial touch to land, then backdate heartbeat file.
+        for _ in 0..50 {
+            if heartbeat.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(120);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&heartbeat)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let before = heard_at(&heartbeat).unwrap();
+
+        // Reloading an existing principal must NOT touch the heartbeat file.
+        let _reloaded = liveness
+            .arm(reaper.clone(), Some(Duration::from_secs(45)))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(heard_at(&heartbeat).unwrap(), before);
+
+        // Retire missing registers a sweep token; re-arming cancels it.
+        liveness.retire_missing(&HashSet::new());
+        let cancel_rx = liveness
+            .sweeps
+            .lock()
+            .get(&reaper.principal.name)
+            .map(|tx| tx.subscribe());
+        let _rearmed = liveness.arm(reaper, Some(Duration::from_secs(30))).unwrap();
+        if let Some(rx) = cancel_rx {
+            assert!(*rx.borrow(), "re-arming must cancel any prior sweep");
+        }
+    }
+
+    #[tokio::test]
+    async fn outlive_client_exits_immediately_when_already_fired() {
+        let dir = tempfile::tempdir().unwrap();
+        let dummy = rustyschwab::SchwabClient::new(
+            rustyschwab::config::ConfigBuilder::new()
+                .oauth(rustyschwab::OAuthConfig {
+                    app_key: "x".repeat(32),
+                    app_secret: "y".repeat(16),
+                    tokens_file: dir.path().join("tokens.json"),
+                    ..rustyschwab::OAuthConfig::default()
+                })
+                .streaming(None)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        let audit = OrderJournal::new(dir.path().join("audit.json"));
+        let reaper = Reaper {
+            principal: Arc::new(crate::policy::tests::policy()),
+            audit,
+            backend: Backend::Live(Arc::new(dummy)),
+            only_removed_from: None,
+            only_account: None,
+        };
+        let beacon = Arc::new(Beacon {
+            window: Duration::from_secs(60),
+            reaper,
+            shared: Arc::new(SharedPulse {
+                pulse: watch::channel(Pulse {
+                    at: Instant::now(),
+                    in_flight: 0,
+                })
+                .0,
+            }),
+            retired: watch::channel(false).0,
+            heartbeat: dir.path().join("audit.alive"),
+            touched: Mutex::new(None),
+            touch_in_flight: Arc::new(AtomicBool::new(false)),
+            firings: watch::channel(0).1,
+            fired_since_last_pulse: Arc::new(AtomicBool::new(true)),
+        });
+        tokio::time::timeout(Duration::from_millis(200), beacon.outlive_client())
+            .await
+            .expect("outlive_client must return immediately when already fired");
+        // A new call clears fired_since_last_pulse.
+        drop(beacon.call());
+        assert!(!beacon.fired_since_last_pulse.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn reload_removing_account_sweeps_removed_account_only() {
+        use rustyschwab::auth::{FileTokenStore, TokenSet, TokenStore, TokenStoreKind};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let venue = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/trader/v1/accounts/B/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"orderId": "202", "status": "WORKING"}
+            ])))
+            .mount(&venue)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/trader/v1/accounts/B/orders/202"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&venue)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/trader/v1/accounts/A/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"orderId": "101", "status": "WORKING"}
+            ])))
+            .expect(0)
+            .mount(&venue)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens.json");
+        FileTokenStore::new(tokens.clone())
+            .save(&TokenSet::new(
+                "synthetic".into(),
+                "synthetic".into(),
+                "".into(),
+                "Bearer".into(),
+                1800,
+                "".into(),
+                jiff::Timestamp::now(),
+            ))
+            .unwrap();
+        let mut client = rustyschwab::ClientConfig::default();
+        client.base_url = venue.uri();
+        client.rate_limit.enabled = false;
+        let client = Arc::new(
+            rustyschwab::SchwabClient::new(
+                rustyschwab::config::ConfigBuilder::new()
+                    .oauth(rustyschwab::OAuthConfig {
+                        app_key: "k".repeat(32),
+                        app_secret: "s".repeat(16),
+                        token_store_kind: TokenStoreKind::File,
+                        tokens_file: tokens,
+                        auto_refresh: false,
+                        ..Default::default()
+                    })
+                    .client(client)
+                    .streaming(None)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        let audit = OrderJournal::new(dir.path().join("desk.json"));
+        let id = audit
+            .begin_once(
+                "desk",
+                "place_order",
+                json!({"arguments": {"account_hash": "B", "order": {"tag": "t-b"}}}),
+                None,
+            )
+            .await
+            .unwrap();
+        audit
+            .finish(
+                &id,
+                SubmissionOutcome::Accepted {
+                    order_id: Some("202".into()),
+                },
+            )
+            .await
+            .unwrap();
+
+        let liveness = Liveness::default();
+        let _initial = liveness
+            .arm(
+                Reaper {
+                    principal: Arc::new(policy(&["A", "B"])),
+                    audit: audit.clone(),
+                    backend: Backend::Live(client.clone()),
+                    only_removed_from: None,
+                    only_account: None,
+                },
+                Some(Duration::from_secs(60)),
+            )
+            .unwrap();
+        let _narrowed = liveness
+            .arm(
+                Reaper {
+                    principal: Arc::new(policy(&["A"])),
+                    audit,
+                    backend: Backend::Live(client),
+                    only_removed_from: None,
+                    only_account: None,
+                },
+                Some(Duration::from_secs(60)),
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        venue.verify().await;
     }
 }

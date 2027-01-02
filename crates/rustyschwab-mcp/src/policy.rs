@@ -430,10 +430,17 @@ fn exposure_under(
             // limit only floors what it fills at, and it triggers near its
             // stop.
             (true, Some(price)) => order.stop_price.map_or(price, |stop| price.max(stop)),
-            _ => entry
-                .filter(|(opened, _)| closes(leg, opened))
-                .map(|(_, price)| price)
-                .ok_or("Policy requires an order with a bounded limit price")?,
+            _ if matches!(
+                order.order_type,
+                Some(OrderType::Stop | OrderType::TrailingStop)
+            ) =>
+            {
+                entry
+                    .filter(|(opened, _)| closes(leg, opened))
+                    .map(|(_, price)| price)
+                    .ok_or("Policy requires an order with a bounded limit price")?
+            }
+            _ => return Err("Policy requires an order with a bounded limit price".into()),
         };
         quantity = quantity
             .checked_add(leg.quantity)
@@ -446,6 +453,20 @@ fn exposure_under(
         notional = notional.checked_add(exposure).ok_or("Notional overflow")?;
         child_entry =
             (bounded && leg.instruction.opens_long() == Some(true)).then_some((leg, price));
+        if let Some((opened, _)) = child_entry {
+            let mut closed = rust_decimal::Decimal::ZERO;
+            for child in &order.child_order_strategies {
+                closed = closed
+                    .checked_add(aggregate_closing_qty(child, opened)?)
+                    .ok_or("Quantity overflow")?;
+            }
+            if closed > opened.quantity {
+                return Err(format!(
+                    "Aggregate closing quantity {closed} exceeds entry quantity {}",
+                    opened.quantity
+                ));
+            }
+        }
     }
     for child in &order.child_order_strategies {
         let (q, n) = exposure_under(child, multipliers, child_entry)?;
@@ -454,6 +475,58 @@ fn exposure_under(
     }
 
     Ok((quantity, notional))
+}
+
+/// Aggregate closing quantity under `order` that flattens `entry`: takes `max`
+/// across `OCO` branches and `sum` across concurrent non-`OCO` children.
+/// Subtrees that open a new bounded long position or multi-leg strategy reset
+/// `entry` in [`exposure_under`] and do not contribute to the parent entry's
+/// closing total.
+fn aggregate_closing_qty(
+    order: &rustyschwab_types::trading::OrderRequest,
+    entry: &rustyschwab_types::trading::OrderRequestLeg,
+) -> Result<rust_decimal::Decimal, String> {
+    use rustyschwab_types::trading::{OrderStrategyType, OrderType};
+    if order.order_strategy_type == OrderStrategyType::Oco {
+        let mut max_branch = rust_decimal::Decimal::ZERO;
+        for child in &order.child_order_strategies {
+            max_branch = max_branch.max(aggregate_closing_qty(child, entry)?);
+        }
+        return Ok(max_branch);
+    }
+    if order.order_leg_collection.len() > 1 {
+        return Ok(rust_decimal::Decimal::ZERO);
+    }
+    let bounded = matches!(
+        order.order_type,
+        Some(
+            OrderType::Limit
+                | OrderType::StopLimit
+                | OrderType::LimitOnClose
+                | OrderType::NetDebit
+                | OrderType::NetCredit
+        )
+    );
+    let mut own = rust_decimal::Decimal::ZERO;
+    if let [leg] = order.order_leg_collection.as_slice() {
+        if bounded && leg.instruction.opens_long() == Some(true) {
+            return Ok(rust_decimal::Decimal::ZERO);
+        }
+        if entry.instruction.closing() == Some(leg.instruction)
+            && leg.instrument.symbol == entry.instrument.symbol
+            && leg.instrument.asset_type == entry.instrument.asset_type
+        {
+            own = leg.quantity;
+        }
+    }
+    let mut children = rust_decimal::Decimal::ZERO;
+    for child in &order.child_order_strategies {
+        children = children
+            .checked_add(aggregate_closing_qty(child, entry)?)
+            .ok_or("Quantity overflow")?;
+    }
+    own.checked_add(children)
+        .ok_or_else(|| "Quantity overflow".into())
 }
 
 /// Whether `leg` can only flatten what `entry` opened: the paired closing
@@ -574,7 +647,8 @@ pub const INTENT_TAG_PREFIX: &str = "mcp-";
 /// the model set none. Paper mode accepts at most 128 characters of
 /// `[A-Za-z0-9_-]`, which bounds the digest prefix.
 pub fn intent_tag(digest: &str) -> String {
-    format!("{INTENT_TAG_PREFIX}{}", &digest[..32])
+    let prefix: String = digest.chars().take(32).collect();
+    format!("{INTENT_TAG_PREFIX}{prefix}")
 }
 
 /// Default an untagged order's `tag` to its intent digest, so the SDK's
@@ -842,6 +916,88 @@ pub(crate) mod tests {
             assert!(exposure(&under(uncovered), &none).is_err());
         }
         assert!(exposure(&OrderRequest::market(entry()).triggers(stop()), &none).is_err());
+
+        // Market and MarketOnClose bracket exits must never use the stop exception.
+        let moc_exit: OrderRequest = serde_json::from_value(serde_json::json!({
+            "orderStrategyType": "SINGLE",
+            "orderType": "MARKET_ON_CLOSE",
+            "session": "NORMAL",
+            "duration": "DAY",
+            "orderLegCollection": [{
+                "quantity": 2,
+                "instruction": "SELL",
+                "instrument": {"symbol": "AAPL", "assetType": "EQUITY"}
+            }]
+        }))
+        .unwrap();
+        assert!(
+            exposure(
+                &under(OrderRequest::market(OrderRequestLeg::equity(
+                    OrderInstruction::Sell,
+                    "AAPL",
+                    2
+                ))),
+                &none
+            )
+            .is_err()
+        );
+        assert!(exposure(&under(moc_exit), &none).is_err());
+
+        // TrailingStop bracket exit IS permitted when flattening <= entry qty.
+        let trailing_exit: OrderRequest = serde_json::from_value(serde_json::json!({
+            "orderStrategyType": "SINGLE",
+            "orderType": "TRAILING_STOP",
+            "session": "NORMAL",
+            "duration": "DAY",
+            "stopPriceLinkBasis": "BID",
+            "stopPriceLinkType": "VALUE",
+            "stopPriceOffset": "1.0",
+            "orderLegCollection": [{
+                "quantity": 2,
+                "instruction": "SELL",
+                "instrument": {"symbol": "AAPL", "assetType": "EQUITY"}
+            }]
+        }))
+        .unwrap();
+        assert!(exposure(&under(trailing_exit), &none).is_ok());
+
+        // Concurrent non-OCO TRIGGER children whose aggregate closing qty exceeds
+        // entry.quantity fail closed, while OCO takes max across branches.
+        let mut double_trigger = OrderRequest::limit(entry(), d("50"));
+        double_trigger.order_strategy_type = rustyschwab_types::trading::OrderStrategyType::Trigger;
+        double_trigger.child_order_strategies = vec![
+            OrderRequest::limit(
+                OrderRequestLeg::equity(OrderInstruction::Sell, "AAPL", 2),
+                d("60"),
+            ),
+            stop(),
+        ];
+        let err = exposure(&double_trigger, &none).unwrap_err();
+        assert!(err.contains("Aggregate closing quantity"), "{err}");
+
+        // Split non-OCO exits summing to entry.quantity are allowed.
+        let mut split_trigger = OrderRequest::limit(entry(), d("50"));
+        split_trigger.order_strategy_type = rustyschwab_types::trading::OrderStrategyType::Trigger;
+        split_trigger.child_order_strategies = vec![
+            OrderRequest::stop(
+                OrderRequestLeg::equity(OrderInstruction::Sell, "AAPL", 1),
+                d("45"),
+            ),
+            OrderRequest::stop(
+                OrderRequestLeg::equity(OrderInstruction::Sell, "AAPL", 1),
+                d("44"),
+            ),
+        ];
+        assert!(exposure(&split_trigger, &none).is_ok());
+    }
+
+    #[test]
+    fn intent_tag_handles_short_and_non_ascii_digests() {
+        assert_eq!(intent_tag("abc"), "mcp-abc");
+        assert_eq!(intent_tag(""), "mcp-");
+        let utf8 = "é".repeat(40);
+        let tag = intent_tag(&utf8);
+        assert_eq!(tag, format!("mcp-{}", "é".repeat(32)));
     }
     /// A stop-limit counts at the higher of its prices, so a sell stop at 45
     /// with a penny limit counts what it sells near 45, not a penny; a buy's

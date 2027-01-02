@@ -266,6 +266,8 @@ impl AuthorizedServer {
             principal: self.principal.clone(),
             audit: self.audit.clone(),
             backend: self.inner.backend().clone(),
+            only_removed_from: None,
+            only_account: None,
         };
         self.dead_man = liveness.arm(reaper, window);
         self.liveness = liveness;
@@ -614,10 +616,22 @@ impl AuthorizedServer {
         let audit_id = (record.attempt.clone(), consumes_approval);
         let handed = handoff.set(record);
         debug_assert!(handed.is_ok(), "a call hands off one write");
+        let detached_alive = self.dead_man.as_ref().map(Beacon::call);
         let this = self.clone();
         tokio::spawn(async move {
             let _guard = guard;
-            this.audited(&name, args, &ctx, audit_id).await
+            let result = this.audited(&name, args, &ctx, audit_id).await;
+            if let Some(alive) = detached_alive {
+                let beacon = alive.beacon();
+                let was_retired = beacon.was_retired();
+                let reaper = beacon.reaper().clone();
+                let window = beacon.window();
+                drop(alive);
+                if was_retired {
+                    this.liveness.sweep_after_retired_write(reaper, window);
+                }
+            }
+            result
         })
     }
 }

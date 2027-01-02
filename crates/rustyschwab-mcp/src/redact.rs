@@ -78,12 +78,24 @@ const DROP_FIELDS: &[&str] = &[
 ///
 /// `AccountNumber` (PascalCase) appears in the JSON payload embedded in
 /// `ACCT_ACTIVITY` streamer frames (`messageData`).
-const MASK_ACCOUNT_FIELDS: &[&str] = &["accountNumber", "AccountNumber"];
+const MASK_ACCOUNT_FIELDS: &[&str] = &[
+    "accountNumber",
+    "AccountNumber",
+    "displayAcctId",
+    "DisplayAcctId",
+];
 
 /// Free-text fields that can name another account (a transfer's
-/// description, a journal's memo): 8- and 9-digit runs in them are masked
-/// as in error prose (see [`mask_accounts_in_text`]).
-const MASK_TEXT_FIELDS: &[&str] = &["description", "memo"];
+/// description, a journal's memo, or status/activity messages): 8- to
+/// 12-digit runs in them are masked as in error prose (see
+/// [`mask_accounts_in_text`]), while longer order/activity IDs stay readable.
+const MASK_TEXT_FIELDS: &[&str] = &[
+    "description",
+    "memo",
+    "statusDescription",
+    "activityMessage",
+    "message",
+];
 
 /// Whether account-number masking is on (the `SCHWAB_MCP_REDACT_PII`
 /// env var).
@@ -390,6 +402,29 @@ mod tests {
         assert_eq!(v[0]["accountNumber"], "***4321");
         assert_eq!(v[0]["hashValue"], "abc");
         assert_eq!(v[1]["securitiesAccount"]["accountNumber"], "***6789");
+    }
+
+    #[test]
+    fn masks_display_acct_id_and_free_text_status_and_activity_messages() {
+        let mut v = json!({
+            "displayAcctId": "123456789",
+            "DisplayAcctId": "987654321",
+            "statusDescription": "Insufficient funds in account 12345678 for order 1004055538123",
+            "activityMessage": "Transfer to 1234-5678 completed",
+            "message": "Account 123456789012 rejected; order 1004055538123 remains"
+        });
+        redact(&mut v);
+        assert_eq!(v["displayAcctId"], "***6789");
+        assert_eq!(v["DisplayAcctId"], "***4321");
+        assert_eq!(
+            v["statusDescription"],
+            "Insufficient funds in account ***5678 for order 1004055538123"
+        );
+        assert_eq!(v["activityMessage"], "Transfer to ***5678 completed");
+        assert_eq!(
+            v["message"],
+            "Account ***9012 rejected; order 1004055538123 remains"
+        );
     }
 
     #[test]

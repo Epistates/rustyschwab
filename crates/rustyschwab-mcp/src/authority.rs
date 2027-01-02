@@ -23,7 +23,7 @@ use rustyschwab::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Debug, Clone)]
 pub struct ServiceIdentity {
@@ -88,19 +88,6 @@ impl VerifiedAuth {
     }
 }
 
-/// Removes an in-flight local `attempt_id` when the dispatch task finishes or
-/// unwinds so `settle_stranded` never races an active dispatch.
-struct InFlightGuard {
-    set: Arc<parking_lot::Mutex<HashSet<String>>>,
-    attempt_id: String,
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.set.lock().remove(&self.attempt_id);
-    }
-}
-
 /// Re-read the policy for each request so removal applies without process restart.
 pub struct Authority {
     pub client: Arc<dyn TradingBackend>,
@@ -122,8 +109,8 @@ pub struct Authority {
     /// crowd out traders nor fail because traders are busy.
     probe_capacity: Arc<tokio::sync::Semaphore>,
     /// Active in-flight local gateway audit attempt IDs skipped by
-    /// `settle_stranded`.
-    in_flight_attempts: Arc<parking_lot::Mutex<HashSet<String>>>,
+    /// `settle_stranded` and awaited on graceful shutdown.
+    active_attempts: crate::journal::ActiveAttempts,
     pub required_accounts: Vec<String>,
     notifier: Option<crate::approvals::Notifier>,
     /// The live client, through which a worker's order is screened before
@@ -163,7 +150,7 @@ impl Authority {
             capacity: Arc::new(tokio::sync::Semaphore::new(16)),
             operator_capacity: Arc::new(tokio::sync::Semaphore::new(4)),
             probe_capacity: Arc::new(tokio::sync::Semaphore::new(4)),
-            in_flight_attempts: Arc::new(parking_lot::Mutex::new(HashSet::new())),
+            active_attempts: crate::journal::ActiveAttempts::new(),
             notifier: None,
         }
     }
@@ -186,7 +173,7 @@ impl Authority {
             capacity: Arc::new(tokio::sync::Semaphore::new(16)),
             operator_capacity: Arc::new(tokio::sync::Semaphore::new(4)),
             probe_capacity: Arc::new(tokio::sync::Semaphore::new(4)),
-            in_flight_attempts: Arc::new(parking_lot::Mutex::new(HashSet::new())),
+            active_attempts: crate::journal::ActiveAttempts::new(),
             notifier: None,
             market: None,
         }
@@ -198,8 +185,35 @@ impl Authority {
         self.notifier = notifier;
         self
     }
+    /// Shared tracker for local in-flight gateway dispatch tasks.
+    pub fn active_attempts(&self) -> &crate::journal::ActiveAttempts {
+        &self.active_attempts
+    }
     pub fn validate(&self) -> anyhow::Result<()> {
-        self.grants().map(|_| ())
+        let grants = self.grants()?;
+        for grant in &grants {
+            if grant.role == Role::Trader
+                && let Some(policy) = &grant.policy
+            {
+                if policy.all_accounts {
+                    anyhow::ensure!(
+                        !self.required_accounts.is_empty(),
+                        "Trader {} grants all_accounts but authority has no required_accounts",
+                        policy.name
+                    );
+                } else {
+                    for account in &policy.accounts {
+                        anyhow::ensure!(
+                            self.required_accounts.contains(account),
+                            "Trader {} references account {} not in authority required_accounts",
+                            policy.name,
+                            rustyschwab::utils::mask_account(account)
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
     fn grants(&self) -> anyhow::Result<Vec<Grant>> {
         load_grants(&self.policy_file)
@@ -311,6 +325,9 @@ async fn admit(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    if !crate::network::is_loopback_request(request.headers()) {
+        return response(Err(StatusCode::FORBIDDEN.into()));
+    }
     // A permit is held while the handler reads the body, so a lane open to
     // anyone could be filled with slow bodies and lock out every caller.
     // Only the probes, which take no body, are admitted unauthenticated.
@@ -620,6 +637,9 @@ async fn operator(
                         attempt,
                         evidence,
                     } => {
+                        if evidence.trim().is_empty() {
+                            return Err(StatusCode::BAD_REQUEST.into());
+                        }
                         let outcome = SubmissionOutcome::Reconciled {
                             evidence: format!("Verified operator {}: {evidence}", identity.subject),
                         };
@@ -669,23 +689,56 @@ async fn operator(
                             .client
                             .halt_submissions(&reason, &identity.subject)
                             .await?;
-                        let mut report = Vec::new();
-                        for account in &state.required_accounts {
-                            let orders = match state.client.cancel_working_orders(account).await {
-                                Ok(outcomes) => outcomes
-                                    .into_iter()
-                                    .map(|(id, outcome)| {
-                                        json!({"orderId": id, "cancelled": outcome.is_ok()})
-                                    })
-                                    .collect::<Vec<_>>(),
-                                Err(error) => {
-                                    tracing::warn!(%error, "kill switch could not list orders");
-                                    vec![json!({"error": "could not list working orders"})]
+                        let accounts = state.required_accounts.clone();
+                        let client = state.client.clone();
+                        let masked_accounts: Vec<Value> = accounts
+                            .iter()
+                            .map(|a| json!({"account": rustyschwab::utils::mask_account(a)}))
+                            .collect();
+                        let cancel_task = tokio::spawn(async move {
+                            let futs = accounts.into_iter().map(|account| {
+                                let client = client.clone();
+                                async move {
+                                    let masked = rustyschwab::utils::mask_account(&account);
+                                    let orders = match tokio::time::timeout(
+                                        Duration::from_secs(120),
+                                        client.cancel_working_orders(&account),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(outcomes)) => outcomes
+                                            .into_iter()
+                                            .map(|(id, outcome)| {
+                                                json!({"orderId": id, "cancelled": outcome.is_ok()})
+                                            })
+                                            .collect::<Vec<_>>(),
+                                        Ok(Err(error)) => {
+                                            tracing::warn!(account = %masked, %error, "kill switch could not list orders");
+                                            vec![json!({"error": "could not list working orders"})]
+                                        }
+                                        Err(_) => {
+                                            tracing::warn!(account = %masked, "kill switch cancel timed out");
+                                            vec![json!({"error": "cancel timed out"})]
+                                        }
+                                    };
+                                    json!({"account": masked, "orders": orders})
                                 }
-                            };
-                            report.push(json!({"orders": orders}));
+                            });
+                            futures_util::future::join_all(futs).await
+                        });
+                        // Wait up to the caller's remaining allowance; if it expires,
+                        // keep cancelling all remaining accounts detached.
+                        match tokio::time::timeout(allowance(identity), cancel_task).await {
+                            Ok(Ok(report)) => {
+                                return Ok(json!({"halted": true, "accounts": report}));
+                            }
+                            Ok(Err(_)) => {
+                                return Ok(json!({"halted": true, "accounts": masked_accounts, "error": "cancel task failed"}));
+                            }
+                            Err(_) => {
+                                return Ok(json!({"halted": true, "continuing": true, "accounts": masked_accounts}));
+                            }
                         }
-                        return Ok(json!({"halted": true, "accounts": report}));
                     }
                 }
                 Ok(json!({"ok":true}))
@@ -786,11 +839,12 @@ async fn order(
             {
                 return Err(StatusCode::BAD_REQUEST.into());
             }
-            let mut principal = grants
+            let base_principal = grants
                 .iter()
                 .find(|g| g.subject == identity.subject)
                 .and_then(|g| g.policy.clone())
                 .ok_or(StatusCode::FORBIDDEN)?;
+            let mut principal = base_principal.clone();
             let cancel = matches!(request.action, GatewayAction::Cancel { .. });
             let (tool, args) = match &request.action {
                 GatewayAction::Place { order } => (
@@ -826,14 +880,13 @@ async fn order(
                 // first, from the venue's journal, where that decides it.
                 // Skip attempts currently active in this process so a live
                 // dispatch is never settled out from under itself.
-                let active: HashSet<String> = state.in_flight_attempts.lock().clone();
                 let venue = state.client.execution_store();
                 for record in audit
                     .unresolved_records(&principal.name)
                     .await
                     .unwrap_or_default()
                 {
-                    if active.contains(&record.attempt_id) {
+                    if state.active_attempts.contains(&record.attempt_id) {
                         continue;
                     }
                     if let Err(e) =
@@ -850,13 +903,16 @@ async fn order(
                 crate::delegation::apply(&mut principal, &audit).await?;
             }
             principal.approved_intents.clear();
+            let mut approved_digest = false;
             if audit.is_approved(&principal.name, &digest).await? {
                 let operator = audit.approval_operator(&digest).await?;
-                if grants
-                    .iter()
-                    .any(|g| g.role == Role::Operator && Some(&g.subject) == operator.as_ref())
-                {
+                if grants.iter().any(|g| {
+                    g.role == Role::Operator
+                        && g.subject != identity.subject
+                        && Some(&g.subject) == operator.as_ref()
+                }) {
                     principal.approved_intents.insert(digest.clone());
+                    approved_digest = true;
                 }
             }
             if let Err(failure) = principal.authorize(tool, &args) {
@@ -885,7 +941,24 @@ async fn order(
             if !cancel {
                 // As on the MCP path: the price collar, before the audit
                 // consumes an approval.
-                crate::guardrails::check_collar(&principal, state.client.as_ref(), &args).await?;
+                crate::guardrails::check_collar(
+                    &principal,
+                    state.client.as_ref(),
+                    &args,
+                    state.clock.now().as_millisecond(),
+                )
+                .await?;
+                // Re-check delegation right before `begin_once()` in case a
+                // grant lapsed or was revoked while `check_collar` ran.
+                principal = base_principal;
+                crate::delegation::apply(&mut principal, &audit).await?;
+                principal.approved_intents.clear();
+                if approved_digest {
+                    principal.approved_intents.insert(digest.clone());
+                }
+                if principal.authorize(tool, &args).is_err() {
+                    return Err(StatusCode::FORBIDDEN.into());
+                }
             }
             // As on the MCP path: an untagged order is tagged with its intent
             // digest, so resubmitting the identical order under a fresh
@@ -930,13 +1003,9 @@ async fn order(
                     Some(key),
                 )
                 .await?;
-            // Guard against premature `settle_stranded` for the entire
-            // lifetime of this dispatch, even if the HTTP caller disconnects.
-            state.in_flight_attempts.lock().insert(attempt.clone());
-            let in_flight = InFlightGuard {
-                set: state.in_flight_attempts.clone(),
-                attempt_id: attempt.clone(),
-            };
+            // Guard against premature `settle_stranded` and track for graceful
+            // shutdown drain for the entire lifetime of this dispatch.
+            let in_flight = state.active_attempts.track(attempt.clone());
             // From the audit record on, the dispatch runs on its own task:
             // a caller that disconnects or times out abandons only the
             // answer, and the record still reaches its outcome.
@@ -1136,5 +1205,307 @@ mod tests {
         let other = response(Err(rustyschwab::Error::Storage("disk".into()).into()));
         assert_eq!(other.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(other.headers().get(RETRY_AFTER).is_none());
+    }
+
+    struct StaticIdentity(&'static str);
+    #[async_trait::async_trait]
+    impl IdentityVerifier for StaticIdentity {
+        async fn verify(&self, _token: &str) -> anyhow::Result<ServiceIdentity> {
+            Ok(ServiceIdentity {
+                subject: self.0.into(),
+                expires_at: jiff::Timestamp::now().as_second() as u64 + 120,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_rejects_trader_accounts_not_in_required_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            json!([{
+                "subject": "trader",
+                "role": "trader",
+                "policy": {
+                    "name": "desk",
+                    "identity_subject": "trader",
+                    "tools": ["place_order"],
+                    "accounts": ["A", "UNLISTED"],
+                    "max_quantity": "1",
+                    "max_notional": "100",
+                    "price_collar_bps": 500
+                }
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let client = Arc::new(
+            rustyschwab::SchwabClient::new(
+                rustyschwab::config::ConfigBuilder::new()
+                    .oauth(rustyschwab::OAuthConfig {
+                        app_key: "k".repeat(32),
+                        app_secret: "s".repeat(16),
+                        tokens_file: dir.path().join("tokens.json"),
+                        ..Default::default()
+                    })
+                    .streaming(None)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        let risk = Arc::new(rustyschwab::risk::PortfolioRisk::new(
+            client.order_journal().database().clone(),
+            std::collections::HashMap::new(),
+        ));
+        let auth = Authority::new(
+            client,
+            risk,
+            Arc::new(StaticIdentity("operator")),
+            policy_path,
+            vec!["A".into()],
+        );
+        let err = auth.validate().unwrap_err().to_string();
+        assert!(err.contains("required_accounts"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn router_rejects_foreign_host_and_origin_and_blank_resolve_evidence() {
+        use axum::{body::Body, extract::Request};
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            json!([
+                {"subject": "ops", "role": "operator"},
+                {
+                    "subject": "trader",
+                    "role": "trader",
+                    "policy": {
+                        "name": "desk",
+                        "identity_subject": "trader",
+                        "tools": ["place_order"],
+                        "accounts": ["A"],
+                        "max_quantity": "1",
+                        "max_notional": "100",
+                        "price_collar_bps": 500
+                    }
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let client = Arc::new(
+            rustyschwab::SchwabClient::new(
+                rustyschwab::config::ConfigBuilder::new()
+                    .oauth(rustyschwab::OAuthConfig {
+                        app_key: "k".repeat(32),
+                        app_secret: "s".repeat(16),
+                        tokens_file: dir.path().join("tokens.json"),
+                        ..Default::default()
+                    })
+                    .streaming(None)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        let risk = Arc::new(rustyschwab::risk::PortfolioRisk::new(
+            client.order_journal().database().clone(),
+            std::collections::HashMap::new(),
+        ));
+        let app = router(Arc::new(Authority::new(
+            client,
+            risk,
+            Arc::new(StaticIdentity("ops")),
+            policy_path,
+            vec!["A".into()],
+        )));
+        let foreign_host = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/livez")
+                    .header("host", "evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(foreign_host.status(), StatusCode::FORBIDDEN);
+        let with_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/livez")
+                    .header("host", "127.0.0.1")
+                    .header("origin", "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_origin.status(), StatusCode::FORBIDDEN);
+        let blank_resolve = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/operator")
+                    .header("host", "127.0.0.1")
+                    .header("authorization", format!("Bearer {}", "o".repeat(32)))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"action": "resolve", "principal": "desk", "attempt": "a1", "evidence": "   "})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blank_resolve.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn kill_cancels_accounts_concurrently_and_masks_account_ids() {
+        use axum::{body::Body, extract::Request};
+        use tower::ServiceExt;
+        struct SlowKillBackend {
+            db: rustyschwab::storage::StateDatabase,
+            active: Arc<std::sync::atomic::AtomicUsize>,
+            max_active: Arc<std::sync::atomic::AtomicUsize>,
+            dir: std::path::PathBuf,
+        }
+        #[async_trait::async_trait]
+        impl TradingBackend for SlowKillBackend {
+            fn mode(&self) -> &'static str {
+                "live"
+            }
+            fn execution_store(&self) -> Arc<dyn rustyschwab::execution::ExecutionStore> {
+                Arc::new(OrderJournal::new(self.dir.join("orders.json")))
+            }
+            fn coordinator(&self) -> Arc<dyn rustyschwab::coordination::Coordinator> {
+                panic!("unused")
+            }
+            fn principal_journal_path(&self, digest: &str) -> PathBuf {
+                self.dir.join(format!("{digest}.json"))
+            }
+            fn begin_drain(&self) {}
+            async fn readiness(
+                &self,
+                _accounts: &[String],
+                _max_age_ms: i64,
+            ) -> rustyschwab::Result<rustyschwab::readiness::Readiness> {
+                panic!("unused")
+            }
+            async fn place_order_fenced(
+                &self,
+                _account: &str,
+                _order: &OrderRequest,
+                _lease: &Lease,
+            ) -> rustyschwab::Result<rustyschwab_types::trading::OrderSubmitResponse> {
+                panic!("unused")
+            }
+            async fn replace_order_fenced(
+                &self,
+                _account: &str,
+                _id: &str,
+                _order: &OrderRequest,
+                _lease: &Lease,
+            ) -> rustyschwab::Result<rustyschwab_types::trading::OrderSubmitResponse> {
+                panic!("unused")
+            }
+            async fn cancel_order(&self, _account: &str, _id: &str) -> rustyschwab::Result<()> {
+                Ok(())
+            }
+            async fn working_orders(&self, _account: &str) -> rustyschwab::Result<Vec<String>> {
+                Ok(vec!["12345".into()])
+            }
+            async fn cancel_working_orders(
+                &self,
+                _account: &str,
+            ) -> rustyschwab::Result<Vec<(String, rustyschwab::Result<()>)>> {
+                let cur = self
+                    .active
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                self.max_active
+                    .fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                self.active
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(vec![("12345".into(), Ok(()))])
+            }
+            async fn halt_submissions(
+                &self,
+                reason: &str,
+                operator: &str,
+            ) -> rustyschwab::Result<()> {
+                let _ = (reason, operator, &self.db);
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            json!([{"subject": "ops", "role": "operator"}]).to_string(),
+        )
+        .unwrap();
+        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = Arc::new(SlowKillBackend {
+            db: rustyschwab::storage::StateDatabase::new(dir.path().join("state.json")),
+            active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active: max_active.clone(),
+            dir: dir.path().to_owned(),
+        });
+        let state = Arc::new(Authority {
+            client: backend,
+            risk: None,
+            identity: Arc::new(StaticIdentity("ops")),
+            policy_file: policy_path,
+            auth_capacity: Arc::new(tokio::sync::Semaphore::new(4)),
+            operator_auth_capacity: Arc::new(tokio::sync::Semaphore::new(4)),
+            capacity: Arc::new(tokio::sync::Semaphore::new(4)),
+            operator_capacity: Arc::new(tokio::sync::Semaphore::new(4)),
+            probe_capacity: Arc::new(tokio::sync::Semaphore::new(4)),
+            active_attempts: crate::journal::ActiveAttempts::new(),
+            required_accounts: vec!["HASH_ONE_9999".into(), "HASH_TWO_8888".into()],
+            notifier: None,
+            market: None,
+            clock: Arc::new(rustyschwab::clock::SystemClock),
+        });
+        let res = router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/operator")
+                    .header("host", "127.0.0.1")
+                    .header("authorization", format!("Bearer {}", "o".repeat(32)))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"action": "kill", "reason": "test"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["halted"], true);
+        assert!(max_active.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        let serialized = body.to_string();
+        assert!(!serialized.contains("HASH_ONE_9999"), "{serialized}");
+        assert!(!serialized.contains("HASH_TWO_8888"), "{serialized}");
+        assert!(
+            serialized.contains("9999") && serialized.contains("8888"),
+            "{serialized}"
+        );
     }
 }

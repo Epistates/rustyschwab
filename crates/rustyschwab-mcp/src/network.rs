@@ -338,6 +338,53 @@ pub fn allowed_hosts_from_env() -> Vec<String> {
     parse_allowed_hosts(std::env::var(ALLOWED_HOSTS_ENV).ok().as_deref())
 }
 
+/// Validate that `headers` carry a single loopback `Host` header and no
+/// `Origin` header (protecting loopback-only HTTP endpoints such as the
+/// authority and health listener from DNS rebinding and browser CSRF).
+pub fn is_loopback_request(headers: &axum::http::HeaderMap) -> bool {
+    if headers.contains_key(axum::http::header::ORIGIN) {
+        return false;
+    }
+    let mut hosts = headers.get_all(axum::http::header::HOST).iter();
+    let (Some(host), None) = (hosts.next(), hosts.next()) else {
+        return false;
+    };
+    let Ok(host) = host.to_str() else {
+        return false;
+    };
+    is_loopback_host(host)
+}
+
+fn is_loopback_host(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains(['@', '/', '\\', ' ', '\t']) {
+        return false;
+    }
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty()
+            && !after
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+        addr
+    } else if let Some((name, port)) = raw.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        name
+    } else {
+        raw
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// What a network transport needs: the dispatcher over every principal and
 /// the authenticator that names them.
 #[derive(Debug, Clone)]
@@ -425,6 +472,7 @@ impl Network {
             .serve(
                 Http::listener(listener).with_config(
                     self.http_config()
+                        .with_request_timeout(std::time::Duration::from_secs(120))
                         .with_shutdown(shutdown)
                         .with_websocket(WebSocketConfig::new(WEBSOCKET_PATH)),
                 ),
@@ -537,9 +585,11 @@ pub fn network_reloadable(
                     hub.shutdown().await;
                     stream_owner = next_owner;
                 }
-                let kept_names: std::collections::HashSet<String> =
-                    policies.iter().map(|p| p.name.clone()).collect();
-                liveness.retire_missing(&kept_names);
+                if valid {
+                    let kept_names: std::collections::HashSet<String> =
+                        policies.iter().map(|p| p.name.clone()).collect();
+                    liveness.retire_missing(&kept_names);
+                }
                 let servers = policies
                     .into_iter()
                     .map(|policy| {
@@ -1010,7 +1060,10 @@ mod tests {
             "AAPL",
             json!({"quote": {"bidPrice": 100.0, "askPrice": 101.0, "quoteTime": now}})
         ));
+        hub.cache()
+            .record_test_event(json!({"seq": 1, "messageType": "OrderFill"}));
         assert!(!hub.cache().snapshot("LEVELONE_EQUITIES", None).is_empty());
+        assert_eq!(hub.cache().events()["events"].as_array().unwrap().len(), 1);
 
         std::fs::write(&path, serde_json::to_vec(&vec![&*a.principal]).unwrap()).unwrap();
         let _app = router_reloadable(vec![a], None, Some(path.clone()));
@@ -1019,6 +1072,114 @@ mod tests {
         assert!(
             hub.cache().snapshot("LEVELONE_EQUITIES", None).is_empty(),
             "cache must be cleared when streaming owner changes"
+        );
+        assert!(
+            hub.cache().events()["events"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "events must be cleared when streaming owner changes"
+        );
+    }
+
+    #[test]
+    fn loopback_request_guard_checks_host_and_rejects_origin() {
+        use axum::http::{HeaderMap, header};
+        let req = |host: Option<&str>, origin: Option<&str>| {
+            let mut h = HeaderMap::new();
+            if let Some(host) = host {
+                h.insert(header::HOST, host.parse().unwrap());
+            }
+            if let Some(origin) = origin {
+                h.insert(header::ORIGIN, origin.parse().unwrap());
+            }
+            h
+        };
+        assert!(is_loopback_request(&req(Some("127.0.0.1:8766"), None)));
+        assert!(is_loopback_request(&req(Some("localhost:8766"), None)));
+        assert!(is_loopback_request(&req(Some("[::1]:8766"), None)));
+        assert!(is_loopback_request(&req(Some("[::1]"), None)));
+        assert!(!is_loopback_request(&req(None, None)));
+        assert!(!is_loopback_request(&req(Some("evil.example"), None)));
+        assert!(!is_loopback_request(&req(
+            Some("127.0.0.1@evil.example"),
+            None
+        )));
+        assert!(!is_loopback_request(&req(
+            Some("127.0.0.1:8766"),
+            Some("https://evil.example")
+        )));
+        assert!(!is_loopback_request(&req(
+            Some("127.0.0.1:8766"),
+            Some("http://127.0.0.1:3000")
+        )));
+    }
+
+    #[tokio::test]
+    async fn invalid_policy_reload_revokes_credentials_without_retiring_beacons() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        let policy: PrincipalPolicy = serde_json::from_value(serde_json::json!({
+            "name": "trader",
+            "token_sha256": digest("a".repeat(32).as_bytes()),
+            "token_expires_at": jiff::Timestamp::now().as_second() + 3600,
+            "tools": ["place_order"],
+            "accounts": ["A"],
+            "max_quantity": "10",
+            "max_notional": "1000",
+            "price_collar_bps": 500,
+            "dead_man_secs": 60
+        }))
+        .unwrap();
+        let client = rustyschwab::SchwabClient::new(
+            rustyschwab::config::ConfigBuilder::new()
+                .oauth(rustyschwab::OAuthConfig {
+                    app_key: "k".repeat(32),
+                    app_secret: "s".repeat(16),
+                    token_store_kind: rustyschwab::auth::TokenStoreKind::File,
+                    tokens_file: dir.path().join("tokens.json"),
+                    ..Default::default()
+                })
+                .streaming(None)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        let liveness = crate::dead_man::Liveness::default();
+        let srv = AuthorizedServer::with_stream_hub_and_liveness(
+            crate::backend::Backend::Live(Arc::new(client)),
+            crate::server::Switches::default(),
+            policy,
+            crate::server::StreamHub::new(),
+            liveness.clone(),
+        );
+        // Hold a clone representing an in-flight request so the `Weak<Beacon>` stays
+        // alive across `replace(&registry, vec![])`, proving `retire_missing` did not fire.
+        let _held = srv.clone();
+        std::fs::write(&path, serde_json::to_vec(&vec![&*srv.principal]).unwrap()).unwrap();
+        let net = network_reloadable(vec![srv], None, Some(path.clone()));
+        let app = net.http_router();
+        std::fs::write(&path, "not valid json").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+        // Credentials are revoked.
+        let response = app
+            .oneshot(post(Some(&"a".repeat(32)), list_tools()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        // Dead-man beacon must NOT have been retired by invalid reload.
+        assert!(
+            net.credentials
+                .principals
+                .registry
+                .read()
+                .servers
+                .is_empty()
+        );
+        assert_eq!(
+            liveness.armed_count_for_test(),
+            1,
+            "invalid reload must not call retire_missing"
         );
     }
 }

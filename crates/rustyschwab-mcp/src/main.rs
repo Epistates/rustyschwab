@@ -28,25 +28,45 @@ use turbomcp::prelude::stdio;
 /// Env var that opts a network transport into binding beyond loopback.
 const ALLOW_REMOTE_ENV: &str = "SCHWAB_MCP_ALLOW_REMOTE";
 
+/// Separate env var that opts the Prometheus metrics endpoint into binding beyond loopback.
+const METRICS_ALLOW_REMOTE_ENV: &str = "SCHWAB_METRICS_ALLOW_REMOTE";
+
 /// Env vars that select paper mode: the venue's configuration and its
 /// durable state file, the same pair `rustyschwab-paper` and `rustyschwab-authority
 /// --paper` take.
 const PAPER_CONFIG_ENV: &str = "SCHWAB_MCP_PAPER_CONFIG";
 const PAPER_STATE_ENV: &str = "SCHWAB_MCP_PAPER_STATE";
 
-fn remote_bind_allowed() -> bool {
+fn env_flag(name: &str) -> bool {
     matches!(
-        std::env::var(ALLOW_REMOTE_ENV).as_deref(),
+        std::env::var(name).as_deref(),
         Ok("1" | "true" | "TRUE" | "yes" | "YES")
     )
+}
+
+fn remote_bind_allowed() -> bool {
+    env_flag(ALLOW_REMOTE_ENV)
+}
+
+fn metrics_remote_bind_allowed() -> bool {
+    env_flag(METRICS_ALLOW_REMOTE_ENV)
 }
 
 /// Remote binds require an explicit deployment opt-in and TLS termination.
 /// Every network request is authenticated by `network::Credentials`.
 fn guard_network_bind(transport: &str, addr: SocketAddr, allow_remote: bool) -> anyhow::Result<()> {
+    guard_bind_with_env(transport, addr, allow_remote, ALLOW_REMOTE_ENV)
+}
+
+fn guard_bind_with_env(
+    transport: &str,
+    addr: SocketAddr,
+    allow_remote: bool,
+    env_var: &str,
+) -> anyhow::Result<()> {
     if !addr.ip().is_loopback() && !allow_remote {
         anyhow::bail!(
-            "Remote {transport} bind {addr} requires SCHWAB_MCP_ALLOW_REMOTE=1 \
+            "Remote {transport} bind {addr} requires {env_var}=1 \
              and a TLS-terminating proxy"
         );
     }
@@ -64,7 +84,12 @@ fn metrics_bind() -> anyhow::Result<Option<SocketAddr>> {
             let addr: SocketAddr = bind.parse().with_context(|| {
                 format!("SCHWAB_METRICS_BIND={bind:?} is not a valid host:port")
             })?;
-            guard_network_bind("metrics", addr, remote_bind_allowed())?;
+            guard_bind_with_env(
+                "metrics",
+                addr,
+                metrics_remote_bind_allowed(),
+                METRICS_ALLOW_REMOTE_ENV,
+            )?;
             Ok(addr)
         })
         .transpose()
@@ -176,6 +201,22 @@ async fn main() -> anyhow::Result<()> {
         (None, None) => live_backend(switches).await?,
     };
     tracing::info!(mode = backend.mode(), "MCP execution backend ready");
+    let _metrics_refresh = if std::env::var_os("SCHWAB_METRICS_BIND").is_some() {
+        let refresh_backend = backend.clone();
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+            loop {
+                ticker.tick().await;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    refresh_backend.readiness(rustyschwab_mcp::status::baseline_max_age_ms()),
+                )
+                .await;
+            }
+        }))
+    } else {
+        None
+    };
     let _health = if let Ok(bind) = std::env::var("SCHWAB_HEALTH_BIND") {
         let addr: SocketAddr = bind.parse()?;
         anyhow::ensure!(
@@ -183,6 +224,7 @@ async fn main() -> anyhow::Result<()> {
             "Health listener must bind to loopback; expose it through your operations gateway"
         );
         let readiness_backend = backend.clone();
+        let probe_capacity = Arc::new(tokio::sync::Semaphore::new(4));
         let health = axum::Router::new()
             .route("/livez", axum::routing::get(|| async { "ok" }))
             .route(
@@ -225,7 +267,27 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                 }),
-            );
+            )
+            .layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let cap = probe_capacity.clone();
+                    async move {
+                        if !rustyschwab_mcp::network::is_loopback_request(req.headers()) {
+                            return axum::response::IntoResponse::into_response((
+                                axum::http::StatusCode::FORBIDDEN,
+                                "forbidden",
+                            ));
+                        }
+                        let Ok(_permit) = cap.try_acquire_owned() else {
+                            return axum::response::IntoResponse::into_response((
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                "busy",
+                            ));
+                        };
+                        next.run(req).await
+                    }
+                },
+            ));
         let listener = tokio::net::TcpListener::bind(addr).await?;
         Some(tokio::spawn(async move {
             let _ = axum::serve(listener, health).await;
@@ -504,5 +566,19 @@ mod tests {
     #[test]
     fn non_loopback_allowed_with_opt_in() {
         assert!(guard_network_bind("HTTP", addr("0.0.0.0:8765"), true).is_ok());
+    }
+
+    #[test]
+    fn metrics_remote_bind_names_separate_env_var() {
+        let err = guard_bind_with_env(
+            "metrics",
+            addr("0.0.0.0:9090"),
+            false,
+            METRICS_ALLOW_REMOTE_ENV,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("SCHWAB_METRICS_ALLOW_REMOTE"), "{err}");
+        assert!(!err.contains("SCHWAB_MCP_ALLOW_REMOTE"), "{err}");
     }
 }

@@ -86,6 +86,25 @@ impl AuthorizedServer {
                 Some(waited_ms(started))
             }
         };
+        if submission {
+            // Re-check delegation and authorization right before `begin_once()`
+            // so a grant revoked or lapsed while `check_collar` ran takes effect.
+            let mut rechecked = (*self.principal).clone();
+            crate::delegation::apply(&mut rechecked, &self.audit)
+                .await
+                .map_err(|e| ToolFailure::internal("Delegation store unavailable", e))?;
+            if rechecked.require_approval
+                && self
+                    .audit
+                    .is_approved(&rechecked.name, &digest)
+                    .await
+                    .map_err(|e| ToolFailure::internal("Approval store unavailable", e))?
+            {
+                rechecked.approved_intents.insert(digest.clone());
+            }
+            rechecked.authorize(name, &args)?;
+            approval_applies = rechecked.approval_applies(name, &args);
+        }
         let write = submission || name == "cancel_order";
         // The last point a call can be called off. A cancellation is a
         // token the handler is told about, not something that stops it, so
@@ -261,9 +280,14 @@ impl AuthorizedServer {
     /// The principal's price collar on the order in `args`; see
     /// [`crate::guardrails`].
     async fn check_collar(&self, args: &Value) -> Result<(), ToolFailure> {
-        crate::guardrails::check_collar(&self.principal, self.inner.backend().trading(), args)
-            .await
-            .map_err(ToolFailure::from)
+        crate::guardrails::check_collar(
+            &self.principal,
+            self.inner.backend().trading(),
+            args,
+            self.inner.backend().clock().now().as_millisecond(),
+        )
+        .await
+        .map_err(ToolFailure::from)
     }
 
     /// Record an intent that needs the operator's approval, as it would be
@@ -400,7 +424,8 @@ impl AuthorizedServer {
             crate::approvals::describe(name, &dispatched)
         );
         if let Some(rationale) = args.get("rationale").and_then(Value::as_str) {
-            let _ = write!(message, "\nThe model's reason, in its words: {rationale:?}");
+            let safe = crate::approvals::shown(rationale);
+            let _ = write!(message, "\nThe model's reason, in its words: {safe:?}");
         }
         let schema = serde_json::json!({
             "type": "object",

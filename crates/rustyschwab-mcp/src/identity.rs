@@ -185,74 +185,88 @@ impl JwtVerifier {
     /// (rate limited separately) when the key is unknown, as after a
     /// rotation. Fetches happen outside the cache lock and one at a time.
     async fn key(&self, kid: &str) -> anyhow::Result<DecodingKey> {
-        let refresh_reason = {
+        let (cached_within_grace, refresh_reason) = {
             let cache = self.keys.read();
+            let within_grace = cache.fetched.elapsed() <= STALE_GRACE;
+            let known = cache.set.find(kid);
             let scheduled_due = cache.fetched.elapsed() > REFRESH_AFTER
                 && cache.attempted.elapsed() >= MIN_FETCH_INTERVAL;
-            let unknown_due = cache.set.find(kid).is_none()
+            let unknown_due = known.is_none()
                 && plausible_kid(kid)
                 && !cache.unknown_kids_seen.contains(kid)
                 && cache
                     .unknown_kid_attempted
                     .is_none_or(|at| at.elapsed() >= MIN_UNKNOWN_KID_FETCH_INTERVAL);
-            if scheduled_due {
+            let reason = if scheduled_due {
                 Some(false)
             } else if unknown_due {
                 Some(true)
             } else {
                 None
-            }
+            };
+            let cached = if within_grace { known.cloned() } else { None };
+            (cached, reason)
         };
         if let Some(triggered_by_unknown_kid) = refresh_reason {
-            let _single = self.refreshing.lock().await;
-            // Someone else may have just refreshed or recorded this unknown kid.
-            let still_reason = {
-                let cache = self.keys.read();
-                let scheduled_due = cache.fetched.elapsed() > REFRESH_AFTER
-                    && cache.attempted.elapsed() >= MIN_FETCH_INTERVAL;
-                let unknown_due = triggered_by_unknown_kid
-                    && cache.set.find(kid).is_none()
-                    && !cache.unknown_kids_seen.contains(kid)
-                    && cache
-                        .unknown_kid_attempted
-                        .is_none_or(|at| at.elapsed() >= MIN_UNKNOWN_KID_FETCH_INTERVAL);
-                if scheduled_due {
-                    Some(false)
-                } else if unknown_due {
-                    Some(true)
-                } else {
-                    None
-                }
+            // Known cached keys within `STALE_GRACE` must never block on the
+            // refresh mutex behind unauthenticated unknown-`kid` probes.
+            let guard = if cached_within_grace.is_some() {
+                self.refreshing.try_lock().ok()
+            } else {
+                Some(self.refreshing.lock().await)
             };
-            if let Some(is_unknown_kid) = still_reason {
-                let fetched = fetch(&self.http, &self.config.jwks_uri).await;
-                let now = Instant::now();
-                let mut cache = self.keys.write();
-                if is_unknown_kid {
-                    cache.unknown_kid_attempted = Some(now);
-                } else {
-                    cache.attempted = now;
-                }
-                match fetched {
-                    Ok(set) => {
-                        let found_after_refresh = set.find(kid).is_some();
-                        cache.set = set;
-                        cache.fetched = now;
-                        cache.unknown_kids_seen.clear();
-                        if !found_after_refresh && is_unknown_kid {
-                            cache.unknown_kids_seen.insert(kid.to_owned());
-                        }
+            if let Some(_single) = guard {
+                // Someone else may have just refreshed or recorded this unknown kid.
+                let still_reason = {
+                    let cache = self.keys.read();
+                    let scheduled_due = cache.fetched.elapsed() > REFRESH_AFTER
+                        && cache.attempted.elapsed() >= MIN_FETCH_INTERVAL;
+                    let unknown_due = triggered_by_unknown_kid
+                        && cache.set.find(kid).is_none()
+                        && !cache.unknown_kids_seen.contains(kid)
+                        && cache
+                            .unknown_kid_attempted
+                            .is_none_or(|at| at.elapsed() >= MIN_UNKNOWN_KID_FETCH_INTERVAL);
+                    if scheduled_due {
+                        Some(false)
+                    } else if unknown_due {
+                        Some(true)
+                    } else {
+                        None
                     }
-                    Err(error) => {
-                        if is_unknown_kid {
-                            if cache.unknown_kids_seen.len() >= MAX_UNKNOWN_KIDS {
-                                cache.unknown_kids_seen.clear();
+                };
+                if let Some(is_unknown_kid) = still_reason {
+                    let fetched = fetch(&self.http, &self.config.jwks_uri).await;
+                    let now = Instant::now();
+                    let mut cache = self.keys.write();
+                    if is_unknown_kid {
+                        cache.unknown_kid_attempted = Some(now);
+                    } else {
+                        cache.attempted = now;
+                    }
+                    match fetched {
+                        Ok(set) => {
+                            let found_after_refresh = set.find(kid).is_some();
+                            cache.set = set;
+                            cache.fetched = now;
+                            cache.unknown_kids_seen.clear();
+                            if !found_after_refresh && is_unknown_kid {
+                                cache.unknown_kids_seen.insert(kid.to_owned());
                             }
-                            cache.unknown_kids_seen.insert(kid.to_owned());
                         }
-                        tracing::warn!(%error, "JWKS refresh failed; keeping the last good keys")
+                        Err(error) => {
+                            if is_unknown_kid {
+                                if cache.unknown_kids_seen.len() >= MAX_UNKNOWN_KIDS {
+                                    cache.unknown_kids_seen.clear();
+                                }
+                                cache.unknown_kids_seen.insert(kid.to_owned());
+                            }
+                            tracing::warn!(%error, "JWKS refresh failed; keeping the last good keys")
+                        }
                     }
                 }
+            } else if let Some(jwk) = cached_within_grace {
+                return decoding_key_from_rsa_jwk(&jwk);
             }
         }
         let cache = self.keys.read();
@@ -469,5 +483,26 @@ mod tests {
         }))
         .unwrap();
         assert!(decoding_key_from_rsa_jwk(&ec).is_err());
+    }
+
+    #[tokio::test]
+    async fn known_kid_within_grace_verifies_without_blocking_on_refresh_lock() {
+        let verifier = verifier();
+        verifier.keys.write().fetched = Instant::now() - REFRESH_AFTER - Duration::from_secs(1);
+        verifier.keys.write().attempted =
+            Instant::now() - MIN_FETCH_INTERVAL - Duration::from_secs(1);
+        // Simulate an in-flight unknown-kid refresh holding the mutex.
+        let held = verifier.refreshing.lock().await;
+        let now = jiff::Timestamp::now().as_second();
+        let claims = serde_json::json!({"sub":"ops","iss":"https://issuer.example","aud":"https://mcp.example","iat":now,"exp":now+600});
+        let verified = tokio::time::timeout(
+            Duration::from_millis(200),
+            verifier.verify(&token(&claims, "test")),
+        )
+        .await
+        .expect("known kid must not block on refreshing lock")
+        .unwrap();
+        assert_eq!(verified.sub, "ops");
+        drop(held);
     }
 }
