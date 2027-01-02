@@ -140,7 +140,7 @@ explains why, not what.
    `gh attestation verify <file> --repo Epistates/rustyschwab`.
 4. Run `publish.yml` for the tag. After approval in the `crates-io`
    environment it checks that CI and `release.yml` passed on the tagged
-   commit, packages the five crates, and publishes them in dependency
+   commit, packages the six crates, and publishes them in dependency
    order through crates.io trusted publishing.
 5. The same tag push starts `publish-python.yml`, which builds the
    `rustyschwab` abi3 wheels and sdist, tests the Linux wheel, and after

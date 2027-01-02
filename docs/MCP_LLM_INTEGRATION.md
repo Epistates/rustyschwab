@@ -1,7 +1,7 @@
 # MCP server and LLM integration
 
 Reviewed 2026-09-10; transport updated 2026-10-11. The MCP server runs on
-TurboMCP 4.0.0 (see [TurboMCP v4](#turbomcp-v4)), with
+TurboMCP 4.1.0 (see [TurboMCP v4](#turbomcp-v4)), with
 explicit behavior annotations for all 45 tools (`build_order`, which expands
 an `OrderSpec` locally, `check_order`, the local pre-flight described below,
 `get_server_status`, the three projection tools, `get_portfolio_summary`,
@@ -861,7 +861,7 @@ release.
 
 ## TurboMCP v4
 
-The server runs on TurboMCP `4.0.0`. One set of handlers answers the `2025-06-18` and
+The server runs on TurboMCP `4.1.0`. One set of handlers answers the `2025-06-18` and
 `2025-11-25` session revisions and the stateless `2026-07-28` revision; a
 client picks by the version it sends. On the stateless revision there is no
 `initialize` or session: each request carries its protocol version and

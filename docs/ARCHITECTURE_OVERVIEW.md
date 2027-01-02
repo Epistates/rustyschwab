@@ -464,7 +464,7 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check`,
 `cargo test --workspace --all-targets --all-features --locked`,
 `cargo test --workspace --doc --all-features --locked`, the SDK's feature
 combinations (no default features, `native-tls` alone with no rustls in its
-graph, `callback-server` alone), `cargo package` for the five crates,
+graph, `callback-server` alone), `cargo package` for the six crates,
 `cargo deny check advisories bans licenses sources` (`deny.toml`),
 `actionlint` (with shellcheck) on the workflows, an MSRV
 (1.95) build, `cargo-semver-checks`, and the stream soak harness

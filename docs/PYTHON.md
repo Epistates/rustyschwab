@@ -24,11 +24,11 @@
 ## Install
 
 ```sh
-pip install ./crates/schwab-py     # from a clone of the repository, for now
-pip install rustyschwab            # once the package is on PyPI
+pip install rustyschwab            # abi3 wheels for CPython 3.10+
+pip install ./crates/schwab-py     # from a clone (needs a Rust toolchain)
 ```
 
-The package is not on PyPI yet. Until it is, install it from a clone: pip builds the extension with maturin, which needs a Rust toolchain ([rustup](https://rustup.rs)). The published wheels will be abi3: one wheel per platform (Linux x86_64 and aarch64, macOS arm64 and x86_64, Windows x86_64) works on CPython 3.10 and every later release. The package is typed (`py.typed`, with stubs for the native module).
+Published abi3 wheels on PyPI cover Linux (`x86_64` and `aarch64`), macOS (`arm64` and `x86_64`) and Windows (`x86_64`) on CPython 3.10 and every later release. Installing from source builds the extension with maturin, which needs a Rust toolchain ([rustup](https://rustup.rs)). The package is typed (`py.typed`, with stubs for the native module).
 
 ## Authorization
 

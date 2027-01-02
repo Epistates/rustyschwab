@@ -6,10 +6,8 @@ The work happens in Rust, so everything the SDK guarantees holds here. Orders go
 
 > **Risk warning.** Automated trading involves significant risk of financial loss. This software is provided as is, without warranty. Test against the paper venue before using real capital.
 
-> **Note:** `rustyschwab` is not on PyPI yet. Build and install it from a clone of this repository with `pip install ./crates/schwab-py` (needs a Rust toolchain and maturin).
-
 ```sh
-pip install ./crates/schwab-py # CPython 3.10+; abi3 wheels for Linux, macOS and Windows
+pip install rustyschwab # CPython 3.10+; abi3 wheels for Linux, macOS and Windows
 ```
 
 ## A quick look
@@ -66,7 +64,7 @@ The [Python guide](https://github.com/epistates/rustyschwab/blob/main/docs/PYTHO
 
 ## Development
 
-The crate is outside the Cargo workspace and builds with [maturin](https://www.maturin.rs/):
+The crate is outside the Cargo workspace and builds from source with `pip install ./crates/schwab-py` or [maturin](https://www.maturin.rs/):
 
 ```sh
 maturin develop && pytest      # offline; a local mock server stands in for Schwab

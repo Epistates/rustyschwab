@@ -5,7 +5,7 @@ An unofficial Rust SDK, Python package and MCP server for the Charles Schwab Tra
 > [!WARNING]
 > Automated trading can lose money. This software is provided as is, without warranty. Start with the [paper venue](docs/PAPER_TRADING.md), which runs locally and does not connect to thinkorswim paperMoney. Not affiliated with or endorsed by Charles Schwab & Co., Inc.
 
-**Status:** 0.4.0. The Rust crates are on [crates.io](https://crates.io/crates/rustyschwab); the Python package is not on PyPI yet, so build it from this repository. One maintainer. Everything is tested against recorded Schwab responses and local fakes, but no live-account run has been recorded yet, so treat live trading as unproven. See [what is core, what is experimental, and what has run live](docs/SUPPORT.md).
+**Status:** 0.4.0. The Rust crates are on [crates.io](https://crates.io/crates/rustyschwab), and the Python package is on [PyPI](https://pypi.org/project/rustyschwab/). One maintainer. Everything is tested against recorded Schwab responses and local fakes, but no live-account run has been recorded yet, so treat live trading as unproven. See [what is core, what is experimental, and what has run live](docs/SUPPORT.md).
 
 ## What is in it
 
@@ -59,7 +59,7 @@ Placing orders, brackets and options: [ORDERS.md](docs/ORDERS.md). Streaming: [S
 ### Python
 
 ```bash
-pip install ./crates/schwab-py   # from the clone; builds the extension, needs a Rust toolchain
+pip install rustyschwab   # abi3 wheels for CPython 3.10+ (or pip install ./crates/schwab-py from source)
 ```
 
 ```python

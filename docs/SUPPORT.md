@@ -16,6 +16,7 @@ There is no response-time SLA, on-call coverage or regulatory certification. Pro
 | Order journal (never-resend), risk limits, operator halt | `rustyschwab` order path |
 | Streaming: connect, subscribe, reconnect, backpressure | `rustyschwab::streaming` |
 | Paper venue v2 (`PaperBroker`) | `rustyschwab::paper`, `rustyschwab-paper` |
+| Shared operator control plane, policy, guardrails, redaction | `rustyschwab-control` |
 | MCP server, stdio transport, tool surface and policy | `rustyschwab-mcp` |
 | Python client, auth, orders, streaming, paper | `rustyschwab` (top-level modules) |
 
@@ -27,7 +28,7 @@ There is no response-time SLA, on-call coverage or regulatory certification. Pro
 | NautilusTrader adapter, `rustyschwab.nautilus` | Tracks a fast-moving upstream (developed against 1.231). Not run live. |
 | History cache (`rustyschwab::history`) and performance analytics (`get_performance`, `rustyschwab.performance`) | New in 0.2. |
 | Shared authority and broker gateway (`rustyschwab-authority`, `rustyschwab-remote`, `RemoteBackend`) | Single writer; needs deployment and failover qualification. |
-| MCP network transports (HTTP, WebSocket) | Built on TurboMCP `4.0.0`. |
+| MCP network transports (HTTP, WebSocket) | Built on TurboMCP `4.1.0`. |
 | Operator console and dashboard (`rustyschwab-console`, `rustyschwab-dash`) and run-time delegation | Added in 0.3.0. The approval and delegation paths are tested over the paper venue; not run against a live account. |
 | OpenTelemetry export (`otel` feature) | Optional; the Prometheus endpoint is the supported metrics path. |
 

@@ -7,17 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.4.0] - 2026-12-28
+## [0.4.0] - 2027-01-02
 
 ### Upgrading from 0.3
 
 What to change when you upgrade. The entries below give the details and
 each migration.
 
-- **Rust 1.95** is the minimum, for the five crates and for building the
+- **Rust 1.95** is the minimum, for the six crates and for building the
   Python bindings from source. Release binaries and wheels build with Rust
   `1.101.0`.
-- **Breaking (Rust, all crates) — `jiff 1.1.1` replaces `chrono` /
+- **New crate (`rustyschwab-control`):** extracted the shared operator
+  control plane (`policy`, `delegation`, `guardrails`, `backend`,
+  `approvals`, `contract`, `dispatch`, `redact`, `text`, `net`,
+  `order_status`, `projection`, `query`) out of `rustyschwab-mcp`,
+  decoupling `rustyschwab-console`, `rustyschwab-dash`, and `fuzz` from
+  `rustyschwab-mcp`, `turbomcp`, `axum`, `jsonwebtoken`, and `schemars`.
+- **First PyPI release (`rustyschwab`):** abi3 wheels for Linux (`x86_64`,
+  `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`), plus
+  sdist (CPython 3.10+).
+- **Breaking (Rust, all crates) — `jiff 1.2.0` replaces `chrono` /
   `chrono-tz` / `humantime-serde`:** `chrono::DateTime<Utc>` /
   `DateTime<FixedOffset>` are now `jiff::Timestamp`, `chrono::NaiveDate` is
   now `jiff::civil::Date`, and `Clock::now()` returns `jiff::Timestamp`.
@@ -25,6 +34,11 @@ each migration.
   `rustyschwab::clock::new_york()` returns the bundled `America/New_York`
   time zone. Configuration durations now use
   `jiff::fmt::serde::unsigned_duration::friendly::compact::required`.
+- **Breaking (Rust, legacy shim removals):** removed the
+  `AccountsResponse` type alias (use `Vec<Account>`), removed the typo
+  field `OptionContract::is_divident` (use `is_dividend`), and changed
+  `AuthManager::get_http_client()` to return `reqwest::Client` directly
+  instead of `Arc<RwLock<reqwest::Client>>`.
 - **Breaking (Rust, `rustyschwab-types`):** `OrderSettings` has five new
   public fields (`release_time`, `cancel_time`, `activation_price`,
   `price_link_basis`, `price_link_type`). A struct literal that names every
@@ -84,17 +98,19 @@ each migration.
 
 ### Security — audit & hardening
 
-- **Upgraded `turbomcp` to `4.0.0` GA** (dropping the `=4.0.0-beta.4`
+- **Upgraded `turbomcp` to `4.1.0` GA** (dropping the `=4.0.0-beta.4`
   prerelease pin and shedding unused transitive dependencies) and
-  `serde_json` 1.0.157 (RUSTSEC-2026-0650 / RUSTSEC-2026-0649).
+  `serde_json` 1.0.158 (RUSTSEC-2026-0650 / RUSTSEC-2026-0649).
 - **Fixed yanked crates in `fuzz/Cargo.lock`** (`serde`/`serde_core`/`serde_derive`
   `1.0.229` -> `1.0.230`) and added `fuzz/deny.toml` + `license` so CI and
   daily `security.yml` audit all three lockfiles with `--locked`.
-- **CI workflow hardening:** bumped `github/codeql-action/*` to `v4.39.7`
-  (`GHSA-r4rr-x8p7-qv2x`), `trufflesecurity/trufflehog` to `v3.101.0`, added
-  `python` to CodeQL, added `persist-credentials: false` to all checkouts,
-  fixed `release.yml` `SHA256SUMS` asset names, and validated `publish.yml`
-  tags.
+- **CI & release workflow hardening:** bumped `github/codeql-action/*` to
+  `v4.39.7` (`GHSA-r4rr-x8p7-qv2x`), `trufflesecurity/trufflehog` to
+  `v3.101.0`, `pip-audit==2.10.1`, added `python` to CodeQL, added
+  `persist-credentials: false` to all checkouts, fixed `release.yml`
+  `SHA256SUMS` asset names and Windows Python setup for `tools/sbom.py`,
+  validated `publish.yml` tags, and made `publish.yml` skip already-published
+  crate versions.
 - **MCP price collar & transport guards:** `SELL STOP_LIMIT` orders now have
   both `price` and `stop_price` collared against the bid (closing a bypass on
   marketable sells); live collar quotes enforce a 60 s staleness bound; HTTP
@@ -122,7 +138,7 @@ each migration.
 
 ### Dependencies & Toolchains
 
-- **Breaking — migrated `chrono` / `chrono-tz` / `humantime-serde` → `jiff 1.1.1`**
+- **Breaking — migrated `chrono` / `chrono-tz` / `humantime-serde` → `jiff 1.2.0`**
   (with `serde` and `tzdb-bundle-always`) across every crate, `crates/schwab-py`,
   `examples/*`, and `fuzz`; cleared `[advisories] ignore = []` in `deny.toml`
   and `fuzz/deny.toml` (zero ignored RustSec notices). Public APIs now use
@@ -139,17 +155,27 @@ each migration.
 - **Migrated off `ring`:** replaced `ring` with pure-Rust `sha2 0.11.3` and
   `getrandom 0.4.4`, and switched `rcgen 0.14` to `default-features = false,
   features = ["aws_lc_rs", "pem"]` to match `rustls` and `jsonwebtoken`.
+- **Centralized and trimmed dependencies:** moved `rust_decimal` into
+  workspace dependencies, trimmed `tokio` and example feature sets so
+  `rustyschwab` normal deps exclude `full`, `process`, `signal`, `io-std`,
+  and `rt-multi-thread`, and verified `rustyschwab-dash` normal deps omit
+  `rustyschwab-mcp`, `turbomcp`, `axum`, `jsonwebtoken`, and `schemars`.
 - **Bumped `windows-sys` `0.61.2 → 0.101`** in `crates/rustyschwab` (verified
   signature-compatible against all 82 Win32/WDK symbols and 25 functions used
   in `security_windows.rs`).
 - Bumped `rust-toolchain.toml` to `1.101.0` (MSRV remains `1.95.0`),
-  `tokio` to `1.55`, `uuid` to `1.30`, and semver-compatible patches across
-  root, `crates/schwab-py`, and `fuzz` lockfiles.
+  `tokio` to `1.55`, `uuid` to `1.30`, `turbomcp` to `4.1.0`, `jiff` to
+  `1.2.0`, `reqwest` to `0.13.6`, `serde_json` to `1.0.158`, `thiserror` to
+  `2.0.31`, `anyhow` to `1.0.106`, `tracing` to `0.1.45`,
+  `tracing-subscriber` to `0.3.24`, `rustix` to `1.1.7`, `async-trait` to
+  `0.1.96`, and semver-compatible patches across root, `crates/schwab-py`,
+  and `fuzz` lockfiles.
 - Refreshed `crates/schwab-py/requirements/{ci,ci-nautilus,runtime}.txt` to
-  latest stable releases without cooldown (`maturin 1.17.1`, `mypy 2.5.0`,
-  `pyarrow 27.0.0`, `pygments 2.21.1`, `portion 2.6.4`, `tqdm 4.70.2`;
-  `nautilus-trader` held at `1.231.0`).
-- Bumped `taiki-e/install-action` to `v2.91.11` (all other pinned GitHub
+  latest stable releases without cooldown (`maturin 1.17.3`, `numpy 2.6.0`,
+  `mypy 2.5.0`, `pyarrow 27.0.0`, `pygments 2.21.1`, `portion 2.6.4`,
+  `tqdm 4.70.2`; `nautilus-trader` held at `1.231.0`), and bumped
+  `pip-audit==2.10.1`.
+- Bumped `taiki-e/install-action` to `v2.91.16` (all other pinned GitHub
   Actions confirmed at latest stable tags).
 - `rusqlite` 0.44, `metrics` 0.25 with `metrics-exporter-prometheus` 0.19,
   `metrics-util` 0.21 and `metrics-opentelemetry` 0.25033, `rustls`
@@ -192,6 +218,13 @@ each migration.
   recursion, `utcoffset()`, `Decimal`, `PyBool`, timeout, and `py.detach`
   guards; `OrderOptions` schedule fields and `market_on_close`/`limit_on_close`
   helpers.
+- **Enterprise audit Wave 1 & Wave 2 remediations:** hardened wire types
+  (`StreamFrame`, `defined_risk`, order validation, `accounts`, `market_data`,
+  `trading`), SDK foundation (`auth`, `token_store`, `circuit_breaker`,
+  `coordination`, `remote`, `retry`, `storage`, `security`,
+  `security_windows`, `transport`), trading/risk/reconciliation/audit-chain/
+  paper/streaming paths, MCP security/authority/dead-man/backtest/
+  stream-cache, `schwab-py` / Nautilus / trader / CLI, and console/dash/ops/CI.
 - **Console, dashboard, ops, fuzz & docs:** `Console::open` opens paper
   venues strictly read-only (lazy write upgrade on mutating commands) and
   decouples live HTTP from urgent `Halt`/`Kill`; `Command::Deny` validates
@@ -199,8 +232,10 @@ each migration.
   uses stable-ID selection, weekend-aware non-GTC `Until::MarketClose`,
   control/bidi sanitization, pinned confirm footer, inline delegate errors,
   modifier filtering, and `SIGTERM`/`SIGHUP` terminal restore; added missing
-  Prometheus alerts/panels, expanded fuzz targets, cleaned examples, and
-  aligned docs (`45` MCP tools, `5` crates, `turbomcp 4.0.0`).
+  Prometheus alerts/panels, expanded `fuzz/` to 6 targets (`auth_security`,
+  `control_policy_redact`, `mcp_parsers`, `broker_response`, `order_request`,
+  `stream_frame`) with seeds and `fuzz/schwab.dict`, cleaned examples, and
+  aligned docs (`45` MCP tools, `6` crates, `turbomcp 4.1.0`).
 
 ### Fixed — found auditing the changes below
 

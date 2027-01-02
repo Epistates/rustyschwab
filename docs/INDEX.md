@@ -6,7 +6,7 @@
 - [Callback URL rules](APP_CALLBACK.md) — what Schwab accepts as a redirect URI; the [setup guide](SETUP_GUIDE.md#3-choose-how-the-sign-in-comes-back) covers local HTTPS, including a trusted certificate.
 - [Placing orders](ORDERS.md) — constructors for single-leg, option, multi-leg and composite orders; the JSON `OrderSpec`.
 - [Real-time streaming](STREAMING.md) — services, field selection, backpressure and reconnect semantics.
-- [Python bindings](PYTHON.md) — not on PyPI yet; install from this repository (`pip install ./crates/schwab-py`): authorization, quotes, order templates, streaming (async, blocking, market-hours scheduled), strategies in backtest, paper and live, performance reports, NautilusTrader, and error handling.
+- [Python bindings](PYTHON.md) — `pip install rustyschwab`: authorization, quotes, order templates, streaming (async, blocking, market-hours scheduled), strategies in backtest, paper and live, performance reports, NautilusTrader, and error handling.
 - [Coming from Schwabdev](MIGRATING_FROM_SCHWABDEV.md) — every Schwabdev call and its equivalent, Trader Context included, and what behaves differently.
 - [Troubleshooting](TROUBLESHOOTING.md) — 401s, symbol formatting, TLS, async pitfalls.
 
