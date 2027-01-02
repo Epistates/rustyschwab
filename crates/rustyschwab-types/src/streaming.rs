@@ -103,6 +103,42 @@ impl std::fmt::Debug for StreamParameters {
     }
 }
 
+/// Multi-section wire envelope for a Schwab streamer WebSocket frame.
+///
+/// Unlike [`StreamMessage`] (which keeps only the first matching key for
+/// backwards compatibility), `StreamFrame` preserves every section present
+/// in a combined frame and [`StreamFrame::into_messages`] emits them in
+/// strict `response` -> `notify` -> `data` order.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct StreamFrame {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response: Option<Vec<ResponseItem>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify: Option<Vec<NotifyItem>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Vec<DataItem>>,
+}
+
+impl StreamFrame {
+    /// Emit each present section as a [`StreamMessage`] in strict
+    /// `response` -> `notify` -> `data` order.
+    pub fn into_messages(self) -> Vec<StreamMessage> {
+        let mut messages = Vec::new();
+        if let Some(response) = self.response {
+            messages.push(StreamMessage::Response(StreamResponse { response }));
+        }
+        if let Some(notify) = self.notify {
+            messages.push(StreamMessage::Notify(StreamNotify { notify }));
+        }
+        if let Some(data) = self.data {
+            messages.push(StreamMessage::Data(StreamData { data }));
+        }
+        messages
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(untagged)]
@@ -216,8 +252,11 @@ pub struct StreamData {
 #[non_exhaustive]
 pub struct DataItem {
     pub service: String,
+    #[serde(default, deserialize_with = "crate::common::integral_i64_or_default")]
     pub timestamp: i64,
+    #[serde(default, deserialize_with = "crate::common::null_or_default")]
     pub command: String,
+    #[serde(default, deserialize_with = "crate::common::null_or_default")]
     pub content: Vec<DataContent>,
 }
 

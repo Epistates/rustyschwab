@@ -299,6 +299,150 @@ where
     Ok(value.and_then(|v| serde_json::from_value(v).ok()))
 }
 
+const EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
+
+fn is_non_finite_float_str(s: &str) -> bool {
+    s.eq_ignore_ascii_case("nan")
+        || s.eq_ignore_ascii_case("infinity")
+        || s.eq_ignore_ascii_case("-infinity")
+        || s.eq_ignore_ascii_case("+infinity")
+}
+
+/// Zero-allocation lenient `Option<f64>` deserializer accepting JSON numbers,
+/// `null`, and `"NaN"`/`"Infinity"`/`"-Infinity"`/`"+Infinity"` strings
+/// (mapping non-finite numbers, those strings, and `null` to `None`).
+pub(crate) fn lenient_opt_f64<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<f64>, D::Error> {
+    use serde::de::{self, Visitor};
+    use std::fmt;
+
+    struct LenientF64;
+
+    impl Visitor<'_> for LenientF64 {
+        type Value = Option<f64>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a number, null, or \"NaN\"/\"Infinity\"/\"-Infinity\"")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v as f64))
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v as f64))
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(v.is_finite().then_some(v))
+        }
+
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+            if is_non_finite_float_str(s) {
+                Ok(None)
+            } else {
+                Err(E::invalid_value(de::Unexpected::Str(s), &self))
+            }
+        }
+    }
+
+    de.deserialize_any(LenientF64)
+}
+
+/// Zero-allocation lenient `f64` deserializer mapping `null` and non-finite
+/// values/strings to `0.0`.
+pub(crate) fn lenient_f64_or_default<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<f64, D::Error> {
+    Ok(lenient_opt_f64(de)?.unwrap_or(0.0))
+}
+
+/// Zero-allocation `Option<i64>` deserializer accepting JSON integers, exact
+/// integral `f64` values within `±2^53`, and `null` (`None`).
+pub(crate) fn integral_opt_i64<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<i64>, D::Error> {
+    use serde::de::{self, Visitor};
+    use std::fmt;
+
+    struct IntegralI64;
+
+    impl Visitor<'_> for IntegralI64 {
+        type Value = Option<i64>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an integer, an exact integral float within +-2^53, or null")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            i64::try_from(v)
+                .map(Some)
+                .map_err(|_| E::invalid_value(de::Unexpected::Unsigned(v), &self))
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            if v.is_finite() && v.fract() == 0.0 && v.abs() <= EXACT_F64_INT {
+                Ok(Some(v as i64))
+            } else {
+                Err(E::invalid_value(de::Unexpected::Float(v), &self))
+            }
+        }
+    }
+
+    de.deserialize_any(IntegralI64)
+}
+
+/// Zero-allocation `i64` deserializer accepting JSON integers, exact integral
+/// `f64` values within `±2^53`, and `null` (`0`).
+pub(crate) fn integral_i64_or_default<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<i64, D::Error> {
+    Ok(integral_opt_i64(de)?.unwrap_or(0))
+}
+
+/// Zero-allocation `Option<i32>` deserializer accepting JSON integers, exact
+/// integral `f64` values within `±2^53` that fit in `i32`, and `null` (`None`).
+pub(crate) fn integral_opt_i32<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<i32>, D::Error> {
+    match integral_opt_i64(de)? {
+        None => Ok(None),
+        Some(n) => i32::try_from(n)
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom(format!("integer {n} out of i32 range"))),
+    }
+}
+
+/// Deserialize `T`, mapping explicit JSON `null` to `T::default()`.
+pub(crate) fn null_or_default<'de, D, T>(de: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(de)?.unwrap_or_default())
+}
+
 /// Deserialize a request decimal exactly.
 ///
 /// Accepts a plain decimal string (`"150.25"`) or a JSON integer. A JSON

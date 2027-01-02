@@ -13,11 +13,11 @@
 //! assigned while its long hedge is not exercised, which the hedge still
 //! bounds), dividends, or legs at different expirations, which need a
 //! pricing model and are refused.
-use super::{OptionSymbol, OrderRequest, OrderStrategyType, OrderType};
+use super::{OptionSymbol, OrderInstruction, OrderRequest, OrderStrategyType, OrderType};
 use crate::common::{AssetType, PutCall};
 use crate::validation::{ValidationError, ValidationErrorKind as K};
 use rust_decimal::Decimal;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// Most legs accepted by [`defined_risk`].
 const MAX_DEFINED_RISK_LEGS: usize = 32;
@@ -43,8 +43,9 @@ pub struct DefinedRisk {
 /// Refused, with the reason and the field at fault where there is one: a
 /// leg that is not an option or not in OSI form, mixed underlyings or
 /// expirations, fractional or mixed multipliers, a missing or non-positive
-/// net price, an instruction that neither buys nor sells, and a strategy
-/// whose loss has no bound.
+/// net price, an instruction that is not `BUY_TO_OPEN` or `SELL_TO_OPEN`,
+/// opposing legs on the same option symbol, and a strategy whose loss has
+/// no bound.
 pub fn defined_risk(
     order: &OrderRequest,
     multiplier: impl Fn(&str) -> Option<Decimal>,
@@ -81,6 +82,7 @@ pub fn defined_risk(
         );
     }
     let mut parsed = Vec::with_capacity(legs.len());
+    let mut sides: HashMap<&str, Decimal> = HashMap::with_capacity(legs.len());
     let mut contract = None;
     for (index, leg) in legs.iter().enumerate() {
         let at = |field: &str| format!("orderLegCollection[{index}].{field}");
@@ -117,17 +119,28 @@ pub fn defined_risk(
                 "A strategy's legs must share one contract multiplier",
             );
         }
-        let sign = match leg.instruction.buys() {
-            Some(true) => Decimal::ONE,
-            Some(false) => Decimal::NEGATIVE_ONE,
-            None => {
+        let sign = match leg.instruction {
+            OrderInstruction::BuyToOpen => Decimal::ONE,
+            OrderInstruction::SellToOpen => Decimal::NEGATIVE_ONE,
+            _ => {
                 return refuse(
                     K::Unsupported,
                     Some(&at("instruction")),
-                    "A leg must buy or sell",
+                    "Defined risk accepts BUY_TO_OPEN and SELL_TO_OPEN option legs only",
                 );
             }
         };
+        if let Some(&prev_sign) = sides.get(leg.instrument.symbol.as_str()) {
+            if prev_sign != sign {
+                return refuse(
+                    K::Structure,
+                    Some(&format!("orderLegCollection[{index}]")),
+                    "Opposing legs on the same option symbol are not allowed",
+                );
+            }
+        } else {
+            sides.insert(leg.instrument.symbol.as_str(), sign);
+        }
         if leg.quantity <= Decimal::ZERO || !leg.quantity.fract().is_zero() {
             return refuse(
                 K::NotWhole,
@@ -513,5 +526,37 @@ mod tests {
             defined_risk(&too_many, hundred).unwrap_err().kind(),
             K::Structure
         );
+    }
+
+    #[test]
+    fn closing_legs_and_opposing_same_symbol_legs_are_refused() {
+        for closing in ["BUY_TO_CLOSE", "SELL_TO_CLOSE"] {
+            let spoofed = spread(
+                "NET_CREDIT",
+                Some("1"),
+                &[("SELL_TO_OPEN", C100, 1), (closing, C105, 1)],
+            );
+            let err = defined_risk(&spoofed, hundred).unwrap_err();
+            assert_eq!(err.kind(), K::Unsupported, "{closing}: {err}");
+            assert_eq!(err.field(), Some("orderLegCollection[1].instruction"));
+        }
+
+        let equity_like = spread(
+            "NET_DEBIT",
+            Some("1"),
+            &[("BUY", C100, 1), ("SELL", C105, 1)],
+        );
+        let err = defined_risk(&equity_like, hundred).unwrap_err();
+        assert_eq!(err.kind(), K::Unsupported);
+        assert_eq!(err.field(), Some("orderLegCollection[0].instruction"));
+
+        let opposing = spread(
+            "NET_DEBIT",
+            Some("1"),
+            &[("BUY_TO_OPEN", C100, 1), ("SELL_TO_OPEN", C100, 1)],
+        );
+        let err = defined_risk(&opposing, hundred).unwrap_err();
+        assert_eq!(err.kind(), K::Structure);
+        assert_eq!(err.field(), Some("orderLegCollection[1]"));
     }
 }

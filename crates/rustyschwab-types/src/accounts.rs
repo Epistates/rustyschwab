@@ -277,16 +277,33 @@ pub struct AccountPreferences {
     pub extra: Extra,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct StreamerInfo {
+    #[serde(default, deserialize_with = "crate::common::null_or_default")]
     pub streamer_socket_url: String,
+    #[serde(default, deserialize_with = "crate::common::null_or_default")]
     pub schwab_client_customer_id: String,
+    #[serde(default, deserialize_with = "crate::common::null_or_default")]
     pub schwab_client_correl_id: String,
+    #[serde(default, deserialize_with = "crate::common::null_or_default")]
     pub schwab_client_channel: String,
+    #[serde(default, deserialize_with = "crate::common::null_or_default")]
     pub schwab_client_function_id: String,
+}
+
+impl std::fmt::Debug for StreamerInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamerInfo")
+            .field("streamer_socket_url", &self.streamer_socket_url)
+            .field("schwab_client_customer_id", &"[REDACTED]")
+            .field("schwab_client_correl_id", &"[REDACTED]")
+            .field("schwab_client_channel", &self.schwab_client_channel)
+            .field("schwab_client_function_id", &self.schwab_client_function_id)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -300,4 +317,38 @@ pub struct Offer {
     pub mkt_data_permission: Option<String>,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streamer_info_redacts_ids_in_debug_and_defaults_missing_or_null_fields() {
+        let info: StreamerInfo = serde_json::from_str(
+            r#"{
+                "streamerSocketUrl": "wss://streamer.example/ws",
+                "schwabClientCustomerId": "secret-cust-123",
+                "schwabClientCorrelId": "secret-correl-456",
+                "schwabClientChannel": "N9",
+                "schwabClientFunctionId": "APIAPP"
+            }"#,
+        )
+        .unwrap();
+        let dbg = format!("{info:?}");
+        assert!(!dbg.contains("secret-cust-123"), "{dbg}");
+        assert!(!dbg.contains("secret-correl-456"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+        assert!(dbg.contains("wss://streamer.example/ws"), "{dbg}");
+        assert!(dbg.contains("N9"), "{dbg}");
+
+        let empty: StreamerInfo = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.streamer_socket_url, "");
+        assert_eq!(empty.schwab_client_customer_id, "");
+        let nulled: StreamerInfo = serde_json::from_str(
+            r#"{"streamerSocketUrl":null,"schwabClientCustomerId":null,"schwabClientCorrelId":null,"schwabClientChannel":null,"schwabClientFunctionId":null}"#,
+        )
+        .unwrap();
+        assert_eq!(nulled, empty);
+    }
 }

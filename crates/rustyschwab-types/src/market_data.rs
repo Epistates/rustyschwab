@@ -104,8 +104,10 @@ pub struct QuoteQuote {
     pub ask_mic_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_price: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i32")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_size: Option<i32>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_time: Option<i64>,
     #[serde(rename = "bidMICId")]
@@ -113,8 +115,10 @@ pub struct QuoteQuote {
     pub bid_mic_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bid_price: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i32")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bid_size: Option<i32>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bid_time: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,6 +132,7 @@ pub struct QuoteQuote {
     pub last_mic_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_price: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i32")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_size: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,16 +141,20 @@ pub struct QuoteQuote {
     pub mark: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub net_change: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_volume: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_price: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_time: Option<i64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trade_time: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volatility: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i32")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub short_interest: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -212,18 +221,22 @@ pub struct QuoteFundamental {
 pub struct QuoteExtended {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_price: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i32")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_size: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bid_price: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i32")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bid_size: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_price: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i32")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_size: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mark: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trade_time: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -232,10 +245,13 @@ pub struct QuoteExtended {
     pub extended_change: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extended_change_percent: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extended_price_time: Option<i64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_time: Option<i64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_volume: Option<i64>,
     #[serde(flatten)]
@@ -289,9 +305,11 @@ pub struct QuoteRegular {
 #[non_exhaustive]
 pub struct PriceHistoryResponse {
     pub symbol: String,
+    #[serde(default, deserialize_with = "crate::common::null_or_default")]
     pub empty: bool,
     pub previous_close: Option<f64>,
     pub previous_close_date: Option<i64>,
+    #[serde(default, deserialize_with = "crate::common::null_or_default")]
     pub candles: Vec<Candle>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -349,20 +367,27 @@ impl PriceHistoryResponse {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct OptionChainResponse {
+    #[serde(default, deserialize_with = "crate::common::null_or_default")]
     pub symbol: String,
     pub status: Option<String>,
     pub strategy: Option<String>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     pub interval: Option<f64>,
     pub is_delayed: Option<bool>,
     pub underlying: Option<UnderlyingQuote>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i32")]
     pub number_of_contracts: Option<i32>,
     /// Schwab returned only part of the chain asked for: narrow the
     /// request (strike count, range, dates) to see the rest.
     pub is_chain_truncated: Option<bool>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     pub underlying_price: Option<f64>,
     pub is_index: Option<bool>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     pub interest_rate: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     pub volatility: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     pub days_to_expiration: Option<f64>,
     pub call_exp_date_map: Option<ExpDateStrikeMap>,
     pub put_exp_date_map: Option<ExpDateStrikeMap>,
@@ -379,16 +404,22 @@ pub type ExpDateStrikeMap = HashMap<String, HashMap<String, Vec<OptionContract>>
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct UnderlyingQuote {
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i32")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_size: Option<i32>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bid: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i32")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bid_size: Option<i32>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub close: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -397,32 +428,93 @@ pub struct UnderlyingQuote {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exchange_name: Option<String>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fifty_two_week_high: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fifty_two_week_low: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub high_price: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub low_price: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mark: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mark_change: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mark_percent_change: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_price: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub percent_change: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_time: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Zero-allocation deserializer for `OptionContract::expiration_date`,
+/// tolerating `null` (`""`) and integer epoch-ms (converted to Schwab UTC
+/// RFC 3339 string when in `Timestamp` range, otherwise decimal string).
+fn expiration_date_or_default<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    use serde::de::{self, Visitor};
+    use std::fmt;
+
+    struct ExpirationDate;
+
+    impl Visitor<'_> for ExpirationDate {
+        type Value = String;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an expiration date string, integer epoch milliseconds, or null")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(String::new())
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(String::new())
+        }
+
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+            Ok(s.to_owned())
+        }
+
+        fn visit_string<E: de::Error>(self, s: String) -> Result<Self::Value, E> {
+            Ok(s)
+        }
+
+        fn visit_i64<E: de::Error>(self, ms: i64) -> Result<Self::Value, E> {
+            Ok(Timestamp::from_millisecond(ms)
+                .map(crate::common::schwab_timestamp)
+                .unwrap_or_else(|_| ms.to_string()))
+        }
+
+        fn visit_u64<E: de::Error>(self, ms: u64) -> Result<Self::Value, E> {
+            Ok(i64::try_from(ms)
+                .ok()
+                .and_then(|v| Timestamp::from_millisecond(v).ok())
+                .map(crate::common::schwab_timestamp)
+                .unwrap_or_else(|| ms.to_string()))
+        }
+    }
+
+    de.deserialize_any(ExpirationDate)
 }
 
 /// A single option contract with pricing and Greeks.
@@ -437,44 +529,64 @@ pub struct OptionContract {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exchange_name: Option<String>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bid: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mark: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i32")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bid_size: Option<i32>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i32")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_size: Option<i32>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i32")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_size: Option<i32>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub high_price: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub low_price: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_price: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub close_price: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_volume: Option<i64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trade_time_in_long: Option<i64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_time_in_long: Option<i64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub net_change: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volatility: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theoretical_option_value: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theoretical_volatility: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_value: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i32")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_interest: Option<i32>,
     #[serde(rename = "inTheMoney")]
@@ -488,32 +600,40 @@ pub struct OptionContract {
     pub penny_pilot: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mini: Option<bool>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intrinsic_value: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extrinsic_value: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub option_root: Option<String>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub percent_change: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mark_change: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mark_percent_change: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exercise_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deliverable_note: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::common::lenient_f64_or_default")]
     pub strike_price: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "expiration_date_or_default")]
     pub expiration_date: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expiration_type: Option<String>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i32")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub days_to_expiration: Option<i32>,
+    #[serde(default, deserialize_with = "crate::common::integral_opt_i64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_trading_day: Option<i64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multiplier: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -533,14 +653,19 @@ pub struct OptionContract {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Greeks {
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delta: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gamma: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theta: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vega: Option<f64>,
+    #[serde(default, deserialize_with = "crate::common::lenient_opt_f64")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rho: Option<f64>,
 }
@@ -552,7 +677,11 @@ pub struct Greeks {
 #[non_exhaustive]
 pub struct ExpirationChainResponse {
     pub symbol: Option<String>,
-    #[serde(rename = "expirationList")]
+    #[serde(
+        default,
+        rename = "expirationList",
+        deserialize_with = "crate::common::null_or_default"
+    )]
     pub expirations: Vec<ExpirationItem>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -585,6 +714,7 @@ pub struct ExpirationItem {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct MoversResponse {
+    #[serde(default, deserialize_with = "crate::common::null_or_default")]
     pub screeners: Vec<MoverItem>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -657,6 +787,7 @@ pub enum Direction {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct InstrumentsResponse {
+    #[serde(default, deserialize_with = "crate::common::null_or_default")]
     pub instruments: Vec<Instrument>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -1382,6 +1513,24 @@ impl PriceHistoryParams {
         if self.symbol.trim().is_empty() {
             return Err(VE::new(K::Missing, Some("symbol"), "symbol is required"));
         }
+        if let Some(period) = self.period
+            && period <= 0
+        {
+            return Err(VE::new(
+                K::OutOfRange,
+                Some("period"),
+                "period must be positive",
+            ));
+        }
+        if let Some(frequency) = self.frequency
+            && frequency <= 0
+        {
+            return Err(VE::new(
+                K::OutOfRange,
+                Some("frequency"),
+                "frequency must be positive",
+            ));
+        }
         if let (Some(period_type), Some(period)) = (self.period_type, self.period)
             && !period_type.valid_periods().contains(&period)
         {
@@ -1747,7 +1896,7 @@ impl MarketHours {
                     let parse = |bound: &Option<String>| {
                         bound
                             .as_deref()
-                            .and_then(|text| text.parse::<Timestamp>().ok())
+                            .and_then(|text| crate::common::parse_schwab_time(text).ok())
                     };
                     if let (Some(start), Some(end)) = (parse(&window.start), parse(&window.end))
                         && start < end
@@ -1930,5 +2079,211 @@ mod tests {
             "OnlyTitle"
         );
         assert_eq!(ApiError::default().to_string(), "");
+    }
+
+    #[test]
+    fn option_chain_decodes_non_finite_strings_integral_floats_and_nulls_without_dom() {
+        let raw = r#"{
+            "symbol": null,
+            "interval": "NaN",
+            "numberOfContracts": 12.0,
+            "underlyingPrice": "Infinity",
+            "interestRate": "-Infinity",
+            "volatility": "+Infinity",
+            "daysToExpiration": null,
+            "underlying": {
+                "bid": "NaN",
+                "ask": 200.5,
+                "bidSize": 5.0,
+                "askSize": null,
+                "quoteTime": 1700000000000.0
+            },
+            "callExpDateMap": {
+                "2026-01-16:10": {
+                    "200.0": [{
+                        "putCall": "CALL",
+                        "symbol": "AAPL  260116C00200000",
+                        "bid": "NaN",
+                        "ask": "Infinity",
+                        "last": "-Infinity",
+                        "mark": null,
+                        "volatility": "NaN",
+                        "theoreticalOptionValue": "Infinity",
+                        "theoreticalVolatility": "-Infinity",
+                        "bidSize": 3.0,
+                        "askSize": 4.0,
+                        "lastSize": 1.0,
+                        "totalVolume": 9007199254740992.0,
+                        "openInterest": 250.0,
+                        "daysToExpiration": 10.0,
+                        "tradeTimeInLong": 1700000000000.0,
+                        "quoteTimeInLong": null,
+                        "lastTradingDay": 1768597200000.0,
+                        "strikePrice": null,
+                        "expirationDate": 1768597200000,
+                        "delta": "NaN",
+                        "gamma": "Infinity",
+                        "theta": "-Infinity",
+                        "vega": null,
+                        "rho": 0.05
+                    }]
+                }
+            }
+        }"#;
+        let chain: OptionChainResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(chain.symbol, "");
+        assert_eq!(chain.interval, None);
+        assert_eq!(chain.number_of_contracts, Some(12));
+        assert_eq!(chain.underlying_price, None);
+        assert_eq!(chain.interest_rate, None);
+        assert_eq!(chain.volatility, None);
+        assert_eq!(chain.days_to_expiration, None);
+        let underlying = chain.underlying.unwrap();
+        assert_eq!(underlying.bid, None);
+        assert_eq!(underlying.ask, Some(200.5));
+        assert_eq!(underlying.bid_size, Some(5));
+        assert_eq!(underlying.ask_size, None);
+        assert_eq!(underlying.quote_time, Some(1_700_000_000_000));
+        let contract = &chain.call_exp_date_map.unwrap()["2026-01-16:10"]["200.0"][0];
+        assert_eq!(contract.bid, None);
+        assert_eq!(contract.ask, None);
+        assert_eq!(contract.last, None);
+        assert_eq!(contract.mark, None);
+        assert_eq!(contract.volatility, None);
+        assert_eq!(contract.theoretical_option_value, None);
+        assert_eq!(contract.theoretical_volatility, None);
+        assert_eq!(contract.bid_size, Some(3));
+        assert_eq!(contract.ask_size, Some(4));
+        assert_eq!(contract.last_size, Some(1));
+        assert_eq!(contract.total_volume, Some(9_007_199_254_740_992));
+        assert_eq!(contract.open_interest, Some(250));
+        assert_eq!(contract.days_to_expiration, Some(10));
+        assert_eq!(contract.trade_time_in_long, Some(1_700_000_000_000));
+        assert_eq!(contract.quote_time_in_long, None);
+        assert_eq!(contract.last_trading_day, Some(1_768_597_200_000));
+        assert_eq!(contract.strike_price, 0.0);
+        assert!(contract.expiration_date.starts_with("2026-01-16T"));
+        assert_eq!(contract.greeks.delta, None);
+        assert_eq!(contract.greeks.gamma, None);
+        assert_eq!(contract.greeks.theta, None);
+        assert_eq!(contract.greeks.vega, None);
+        assert_eq!(contract.greeks.rho, Some(0.05));
+
+        // Rejects non-integral floats, out-of-range floats, i32 overflow, and bogus strings.
+        assert!(
+            serde_json::from_str::<OptionContract>(
+                r#"{"putCall":"CALL","symbol":"X","openInterest":12.5}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<OptionContract>(
+                r#"{"putCall":"CALL","symbol":"X","totalVolume":1e20}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<OptionContract>(
+                r#"{"putCall":"CALL","symbol":"X","openInterest":3000000000.0}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<OptionContract>(
+                r#"{"putCall":"CALL","symbol":"X","bid":"not-a-number"}"#
+            )
+            .is_err()
+        );
+
+        let quote: QuoteQuote = serde_json::from_str(
+            r#"{"askSize":2.0,"bidSize":4.0,"lastSize":1.0,"totalVolume":1000.0,"shortInterest":50.0}"#
+        ).unwrap();
+        assert_eq!(quote.ask_size, Some(2));
+        assert_eq!(quote.bid_size, Some(4));
+        assert_eq!(quote.last_size, Some(1));
+        assert_eq!(quote.total_volume, Some(1000));
+        assert_eq!(quote.short_interest, Some(50));
+
+        let ext: QuoteExtended = serde_json::from_str(
+            r#"{"askSize":2.0,"bidSize":null,"lastSize":3.0,"totalVolume":500.0}"#,
+        )
+        .unwrap();
+        assert_eq!(ext.ask_size, Some(2));
+        assert_eq!(ext.bid_size, None);
+        assert_eq!(ext.last_size, Some(3));
+        assert_eq!(ext.total_volume, Some(500));
+
+        // Null expirationDate and strikePrice default safely.
+        let nulled: OptionContract = serde_json::from_str(
+            r#"{"putCall":"PUT","symbol":"X","expirationDate":null,"strikePrice":"NaN"}"#,
+        )
+        .unwrap();
+        assert_eq!(nulled.expiration_date, "");
+        assert_eq!(nulled.strike_price, 0.0);
+    }
+
+    #[test]
+    fn response_wrappers_default_when_fields_are_missing_or_null() {
+        for raw in [r#"{}"#, r#"{"screeners":null}"#] {
+            let m: MoversResponse = serde_json::from_str(raw).unwrap();
+            assert!(m.screeners.is_empty());
+        }
+        for raw in [
+            r#"{"symbol":"AAPL"}"#,
+            r#"{"symbol":"AAPL","empty":null,"candles":null}"#,
+        ] {
+            let h: PriceHistoryResponse = serde_json::from_str(raw).unwrap();
+            assert!(!h.empty);
+            assert!(h.candles.is_empty());
+        }
+        for raw in [r#"{}"#, r#"{"expirationList":null}"#] {
+            let e: ExpirationChainResponse = serde_json::from_str(raw).unwrap();
+            assert!(e.expirations.is_empty());
+        }
+        for raw in [r#"{}"#, r#"{"instruments":null}"#] {
+            let i: InstrumentsResponse = serde_json::from_str(raw).unwrap();
+            assert!(i.instruments.is_empty());
+        }
+        let chain: OptionChainResponse = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(chain.symbol, "");
+    }
+
+    #[test]
+    fn price_history_rejects_non_positive_period_and_frequency_without_parent_type() {
+        for bad in [0, -1] {
+            let p = PriceHistoryParams {
+                period: Some(bad),
+                ..PriceHistoryParams::new("AAPL")
+            };
+            let err = p.validate().unwrap_err();
+            assert_eq!(err.kind(), K::OutOfRange);
+            assert_eq!(err.field(), Some("period"));
+
+            let p = PriceHistoryParams {
+                frequency: Some(bad),
+                ..PriceHistoryParams::new("AAPL")
+            };
+            let err = p.validate().unwrap_err();
+            assert_eq!(err.kind(), K::OutOfRange);
+            assert_eq!(err.field(), Some("frequency"));
+        }
+    }
+
+    #[test]
+    fn market_hours_phase_at_accepts_compact_schwab_offsets() {
+        let hours: MarketHours = serde_json::from_value(serde_json::json!({
+            "isOpen": true,
+            "sessionHours": {
+                "regularMarket": [{
+                    "start": "2026-01-05T09:30:00-0500",
+                    "end": "2026-01-05T16:00:00-0500"
+                }]
+            }
+        }))
+        .unwrap();
+        let inside = crate::common::parse_schwab_time("2026-01-05T15:00:00+0000").unwrap();
+        let after = crate::common::parse_schwab_time("2026-01-05T21:00:00+0000").unwrap();
+        assert_eq!(hours.phase_at(inside).0, SessionPhase::Regular);
+        assert_eq!(hours.phase_at(after).0, SessionPhase::Closed);
     }
 }

@@ -1517,6 +1517,23 @@ const MAX_STRATEGY_NODES: usize = 64;
 /// journal and the operator's approval view.
 const MAX_TAG_CHARS: usize = 128;
 
+/// Maximum length in characters for non-option instrument symbols.
+const MAX_SYMBOL_CHARS: usize = 64;
+
+/// Unicode Format (`Cf`) and BiDi control characters that can visually spoof
+/// tags or symbols in approval UIs and terminals.
+fn is_format_or_bidi(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
 /// What an executable order type takes. `true` means required, `false`
 /// forbidden; the trailing link fields are required together.
 struct TypeRules {
@@ -1642,13 +1659,16 @@ impl OrderRequest {
         known("requestedDestination", self.requested_destination.as_ref())?;
         known("orderStrategyType", Some(&self.order_strategy_type))?;
         if let Some(tag) = &self.tag
-            && (tag.chars().any(char::is_control) || tag.chars().count() > MAX_TAG_CHARS)
+            && (tag.trim().is_empty()
+                || tag.chars().any(|c| c.is_control() || is_format_or_bidi(c))
+                || tag.chars().count() > MAX_TAG_CHARS)
         {
             return Err(VE::new(
                 K::Structure,
                 Some("tag"),
                 format!(
-                    "tag must be at most {MAX_TAG_CHARS} characters and free of control characters"
+                    "tag must be non-blank, at most {MAX_TAG_CHARS} characters, and free of \
+                     control characters or format/BiDi characters"
                 ),
             ));
         }
@@ -2007,6 +2027,8 @@ impl OrderRequest {
             ));
         }
         let mut seen = std::collections::HashSet::with_capacity(legs.len());
+        let mut sides: std::collections::HashMap<&str, bool> =
+            std::collections::HashMap::with_capacity(legs.len());
         for (i, leg) in legs.iter().enumerate() {
             if !seen.insert((leg.instrument.symbol.as_str(), leg.instruction)) {
                 return Err(VE::new(
@@ -2015,9 +2037,50 @@ impl OrderRequest {
                     "A leg repeats another; trade the combined quantity on one leg",
                 ));
             }
+            if let Some(buys) = leg.instruction.buys() {
+                if let Some(&prev_buys) = sides.get(leg.instrument.symbol.as_str()) {
+                    if prev_buys != buys {
+                        return Err(VE::new(
+                            K::Structure,
+                            Some(&format!("orderLegCollection[{i}]")),
+                            "Opposing instructions on the same symbol are not allowed in one order",
+                        ));
+                    }
+                } else {
+                    sides.insert(leg.instrument.symbol.as_str(), buys);
+                }
+            }
         }
         use ComplexOrderStrategyType as C;
         if let Some(strategy) = self.complex_order_strategy_type {
+            let pure_option = matches!(
+                strategy,
+                C::Vertical
+                    | C::BackRatio
+                    | C::Calendar
+                    | C::Diagonal
+                    | C::Straddle
+                    | C::Strangle
+                    | C::Butterfly
+                    | C::Condor
+                    | C::IronCondor
+                    | C::DoubleDiagonal
+                    | C::UnbalancedButterfly
+                    | C::UnbalancedCondor
+                    | C::UnbalancedIronCondor
+                    | C::UnbalancedVerticalRoll
+            );
+            if pure_option {
+                for (i, leg) in legs.iter().enumerate() {
+                    if leg.instrument.asset_type != AssetType::Option {
+                        return Err(VE::new(
+                            K::Structure,
+                            Some(&format!("orderLegCollection[{i}].instrument.assetType")),
+                            format!("{strategy:?} requires OPTION assetType on every leg"),
+                        ));
+                    }
+                }
+            }
             let expected = match strategy {
                 C::Vertical
                 | C::BackRatio
@@ -2136,19 +2199,48 @@ impl OrderRequestLeg {
         known("quantityType", self.quantity_type.as_ref())?;
         known("divCapGains", self.div_cap_gains.as_ref())?;
         let symbol = &self.instrument.symbol;
+        let is_option = self.instrument.asset_type == AssetType::Option;
         if symbol.trim().is_empty()
             || symbol.trim() != symbol
             || symbol.bytes().any(|b| b.is_ascii_lowercase())
-            || symbol.chars().any(char::is_control)
+            || symbol
+                .chars()
+                .any(|c| c.is_control() || is_format_or_bidi(c))
+            || (!is_option
+                && (symbol.chars().count() > MAX_SYMBOL_CHARS
+                    || symbol.chars().any(char::is_whitespace)))
         {
             return Err(VE::new(
                 K::Symbol,
                 Some("instrument.symbol"),
                 format!(
-                    "Instrument symbol {symbol:?} must be non-empty, upper case, unpadded and \
-                     free of control characters"
+                    "Instrument symbol {symbol:?} must be non-empty, upper case, unpadded, \
+                     at most {MAX_SYMBOL_CHARS} characters (for non-options), and free of \
+                     control characters, format/BiDi characters, or internal whitespace"
                 ),
             ));
+        }
+        if let Some(effect) = self.position_effect {
+            let contradicts = matches!(
+                (self.instruction, effect),
+                (
+                    I::BuyToOpen | I::SellToOpen | I::SellShort | I::SellShortExempt,
+                    PositionEffect::Closing,
+                ) | (
+                    I::BuyToClose | I::SellToClose | I::BuyToCover,
+                    PositionEffect::Opening,
+                )
+            );
+            if contradicts {
+                return Err(VE::new(
+                    K::Structure,
+                    Some("positionEffect"),
+                    format!(
+                        "positionEffect {effect:?} contradicts instruction {:?}",
+                        self.instruction
+                    ),
+                ));
+            }
         }
         if self.quantity <= rust_decimal::Decimal::ZERO {
             return Err(VE::new(
@@ -2241,14 +2333,18 @@ impl OrderRequestLeg {
             if to_symbol.trim().is_empty()
                 || to_symbol.trim() != to_symbol
                 || to_symbol.bytes().any(|b| b.is_ascii_lowercase())
-                || to_symbol.chars().any(char::is_control)
+                || to_symbol
+                    .chars()
+                    .any(|c| c.is_control() || is_format_or_bidi(c) || c.is_whitespace())
+                || to_symbol.chars().count() > MAX_SYMBOL_CHARS
             {
                 return Err(VE::new(
                     K::Symbol,
                     Some("toSymbol"),
                     format!(
                         "Destination symbol {to_symbol:?} must be non-empty, upper case, \
-                         unpadded and free of control characters"
+                         unpadded, at most {MAX_SYMBOL_CHARS} characters, and free of \
+                         control characters, format/BiDi characters, or internal whitespace"
                     ),
                 ));
             }

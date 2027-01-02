@@ -170,6 +170,57 @@ impl DataContent {
     }
 }
 
+/// Per-type optional field decoder used by [`field_table!`] so numeric fields
+/// reuse the crate's zero-allocation lenient `f64` and integral deserializers.
+trait StreamOptDecode: Sized {
+    fn deserialize_opt<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Self>, D::Error>;
+}
+
+impl StreamOptDecode for f64 {
+    fn deserialize_opt<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Self>, D::Error> {
+        crate::common::lenient_opt_f64(de)
+    }
+}
+
+impl StreamOptDecode for i64 {
+    fn deserialize_opt<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Self>, D::Error> {
+        crate::common::integral_opt_i64(de)
+    }
+}
+
+impl StreamOptDecode for i32 {
+    fn deserialize_opt<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Self>, D::Error> {
+        crate::common::integral_opt_i32(de)
+    }
+}
+
+macro_rules! impl_default_opt_decode {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl StreamOptDecode for $ty {
+            fn deserialize_opt<'de, D: serde::Deserializer<'de>>(
+                de: D,
+            ) -> Result<Option<Self>, D::Error> {
+                Option::<Self>::deserialize(de)
+            }
+        }
+    )+};
+}
+
+impl_default_opt_decode!(
+    String,
+    bool,
+    AssetMainType,
+    AssetSubType,
+    Vec<BookLevel>,
+    Vec<ScreenerItem>,
+);
+
+fn deserialize_opt_field<'de, T: StreamOptDecode, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize_opt(de)
+}
+
 /// Declares one service's field table and typed payload from a single row
 /// list: `number CONSTANT field_name "wireName": Type`.
 ///
@@ -234,12 +285,21 @@ macro_rules! field_table {
             /// The subscription key (field 0).
             pub key: String,
             $(
-                #[serde(default, skip_serializing_if = "Option::is_none")]
+                #[serde(
+                    default,
+                    deserialize_with = "deserialize_opt_field",
+                    skip_serializing_if = "Option::is_none"
+                )]
                 pub $env: Option<$env_ty>,
             )*
             $(
                 $(#[$field_doc])*
-                #[serde(rename = $name, default, skip_serializing_if = "Option::is_none")]
+                #[serde(
+                    rename = $name,
+                    default,
+                    deserialize_with = "deserialize_opt_field",
+                    skip_serializing_if = "Option::is_none"
+                )]
                 pub $field: Option<$ty>,
             )*
             /// Fields the table does not describe, by wire key.
@@ -578,9 +638,12 @@ field_table! {
 #[serde(rename_all = "camelCase", default)]
 #[non_exhaustive]
 pub struct BookMarketMaker {
+    #[serde(deserialize_with = "crate::common::null_or_default")]
     pub market_maker_id: String,
+    #[serde(deserialize_with = "crate::common::integral_i64_or_default")]
     pub size: i64,
     /// As sent by the venue; not an epoch timestamp.
+    #[serde(deserialize_with = "crate::common::integral_i64_or_default")]
     pub quote_time: i64,
 }
 
@@ -599,9 +662,13 @@ impl BookMarketMaker {
 #[serde(rename_all = "camelCase", default)]
 #[non_exhaustive]
 pub struct BookLevel {
+    #[serde(deserialize_with = "crate::common::lenient_f64_or_default")]
     pub price: f64,
+    #[serde(deserialize_with = "crate::common::integral_i64_or_default")]
     pub aggregate_size: i64,
+    #[serde(deserialize_with = "crate::common::integral_i64_or_default")]
     pub market_maker_count: i64,
+    #[serde(deserialize_with = "crate::common::null_or_default")]
     pub market_makers: Vec<BookMarketMaker>,
 }
 
@@ -673,19 +740,47 @@ pub struct ScreenerItem {
     pub symbol: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::common::lenient_opt_f64",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_price: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::common::lenient_opt_f64",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub net_change: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::common::lenient_opt_f64",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub net_percent_change: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::common::lenient_opt_f64",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub market_share: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::common::integral_opt_i64",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub total_volume: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::common::integral_opt_i64",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub volume: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::common::integral_opt_i64",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub trades: Option<i64>,
     #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
     pub extra: HashMap<String, Value>,
@@ -1090,5 +1185,107 @@ mod tests {
             other => panic!("expected response, got {other:?}"),
         }
         assert!(serde_json::from_value::<super::super::StreamMessage>(json!({})).is_err());
+    }
+
+    #[test]
+    fn stream_frame_emits_sections_in_order_and_data_item_defaults() {
+        use super::super::{StreamFrame, StreamMessage};
+        let frame: StreamFrame = serde_json::from_value(json!({
+            "data": [{"service": "LEVELONE_EQUITIES"}],
+            "notify": [{"heartbeat": "123"}],
+            "response": [{"content": {"code": 0}}]
+        }))
+        .unwrap();
+        let msgs = frame.into_messages();
+        assert_eq!(msgs.len(), 3);
+        assert!(matches!(msgs[0], StreamMessage::Response(_)));
+        assert!(matches!(msgs[1], StreamMessage::Notify(_)));
+        match &msgs[2] {
+            StreamMessage::Data(d) => {
+                assert_eq!(d.data[0].service, "LEVELONE_EQUITIES");
+                assert_eq!(d.data[0].timestamp, 0);
+                assert_eq!(d.data[0].command, "");
+                assert!(d.data[0].content.is_empty());
+            }
+            other => panic!("expected data, got {other:?}"),
+        }
+
+        let nulled: DataItem = serde_json::from_value(json!({
+            "service": "LEVELONE_EQUITIES",
+            "timestamp": null,
+            "command": null,
+            "content": null
+        }))
+        .unwrap();
+        assert_eq!(nulled.timestamp, 0);
+        assert_eq!(nulled.command, "");
+        assert!(nulled.content.is_empty());
+
+        let empty: StreamFrame = serde_json::from_str("{}").unwrap();
+        assert!(empty.into_messages().is_empty());
+    }
+
+    #[test]
+    fn payloads_and_book_records_handle_non_finite_floats_integral_floats_and_nulls() {
+        let eq = LevelOneEquity::from_content(&content(json!({
+            "key": "AAPL",
+            "1": "NaN",
+            "2": "Infinity",
+            "3": "-Infinity",
+            "4": 10.0,
+            "5": null,
+            "8": 500000.0,
+            "10": 150.25
+        })))
+        .unwrap();
+        assert_eq!(eq.bid_price, None);
+        assert_eq!(eq.ask_price, None);
+        assert_eq!(eq.last_price, None);
+        assert_eq!(eq.bid_size, Some(10));
+        assert_eq!(eq.ask_size, None);
+        assert_eq!(eq.total_volume, Some(500_000));
+        assert_eq!(eq.high_price, Some(150.25));
+
+        assert!(LevelOneEquity::from_content(&content(json!({"key": "AAPL", "8": 12.5}))).is_err());
+
+        let screener: ScreenerItem = serde_json::from_value(json!({
+            "symbol": "AAPL",
+            "lastPrice": "NaN",
+            "trades": 42.0
+        }))
+        .unwrap();
+        assert_eq!(screener.last_price, None);
+        assert_eq!(screener.trades, Some(42));
+
+        let level: BookLevel = serde_json::from_value(json!({
+            "price": null,
+            "aggregateSize": null,
+            "marketMakerCount": null,
+            "marketMakers": null
+        }))
+        .unwrap();
+        assert_eq!(level.price, 0.0);
+        assert_eq!(level.aggregate_size, 0);
+        assert_eq!(level.market_maker_count, 0);
+        assert!(level.market_makers.is_empty());
+
+        let mm: BookMarketMaker = serde_json::from_value(json!({
+            "marketMakerId": null,
+            "size": null,
+            "quoteTime": null
+        }))
+        .unwrap();
+        assert_eq!(mm.market_maker_id, "");
+        assert_eq!(mm.size, 0);
+        assert_eq!(mm.quote_time, 0);
+
+        let mm_float: BookMarketMaker = serde_json::from_value(json!({
+            "marketMakerId": "NSDQ",
+            "size": 100.0,
+            "quoteTime": 12345.0
+        }))
+        .unwrap();
+        assert_eq!(mm_float.size, 100);
+        assert_eq!(mm_float.quote_time, 12345);
     }
 }

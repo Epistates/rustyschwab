@@ -500,20 +500,27 @@ impl OrderRequest {
     /// of the entry leg.
     ///
     /// Fails if the entry is not a single-leg `SINGLE` order, if its
-    /// instruction does not open a position, or if the exits are on the
-    /// wrong sides for the position's direction: of each other always, and
-    /// of the entry's price: its limit (`LIMIT`, `STOP_LIMIT`), or for a
-    /// `STOP` entry its trigger. A long entry at 150 needs its stop below
-    /// 150 and its target above; otherwise an exit is marketable the moment
-    /// the entry fills. A market entry has no price to compare, so only the
-    /// ordering of the exits is checked. A refusal is a
-    /// [`ValidationErrorKind::Structure`](K::Structure).
+    /// instruction does not open a position, if either exit price is not
+    /// positive, or if the exits are on the wrong sides for the position's
+    /// direction: of each other always, and of the entry's price: its limit
+    /// (`LIMIT`), its trigger (`STOP`), or both (`STOP_LIMIT`, which must
+    /// lie strictly inside the exits). A long entry at 150 needs its stop
+    /// below 150 and its target above; otherwise an exit is marketable the
+    /// moment the entry fills. A market entry has no price to compare, so
+    /// only positivity and the ordering of the exits are checked. A refusal
+    /// is a [`ValidationErrorKind::Structure`](K::Structure).
     pub fn bracket(
         self,
         take_profit: Decimal,
         stop_loss: Decimal,
     ) -> Result<Self, ValidationError> {
         let refuse = |message: String| Err(ValidationError::new(K::Structure, None, message));
+        if take_profit <= Decimal::ZERO || stop_loss <= Decimal::ZERO {
+            return refuse(format!(
+                "Bracket exit prices must be positive: \
+                 take profit {take_profit}, stop loss {stop_loss}"
+            ));
+        }
         if self.order_strategy_type != OrderStrategyType::Single
             || !self.child_order_strategies.is_empty()
         {
@@ -536,7 +543,21 @@ impl OrderRequest {
                  take profit {take_profit}, stop loss {stop_loss}"
             ));
         }
-        if let Some(entry) = self.price.or(self.stop_price) {
+        if let (Some(limit), Some(stop)) = (self.price, self.stop_price) {
+            let (low, high) = (limit.min(stop), limit.max(stop));
+            let (below, above) = if long {
+                (stop_loss, take_profit)
+            } else {
+                (take_profit, stop_loss)
+            };
+            if !(below < low && high < above) {
+                let side = if long { "long" } else { "short" };
+                return refuse(format!(
+                    "Bracket exits must straddle a {side} STOP_LIMIT entry \
+                     [{low}, {high}]: take profit {take_profit}, stop loss {stop_loss}"
+                ));
+            }
+        } else if let Some(entry) = self.price.or(self.stop_price) {
             let (below, above) = if long {
                 (stop_loss, take_profit)
             } else {
@@ -872,5 +893,42 @@ mod tests {
         for closing in [Sell, BuyToCover, BuyToClose, SellToClose, Exchange] {
             assert_eq!(closing.closing(), None);
         }
+    }
+
+    #[test]
+    fn bracket_requires_positive_exits_and_stop_limit_straddle() {
+        let mkt = OrderRequest::market(OrderRequestLeg::equity(OrderInstruction::Buy, "AAPL", 1));
+        assert!(mkt.clone().bracket(d("0"), d("-1")).is_err());
+        assert!(mkt.clone().bracket(d("10"), d("0")).is_err());
+        assert!(mkt.bracket(d("10"), d("-5")).is_err());
+
+        let short_mkt = OrderRequest::market(OrderRequestLeg::equity(
+            OrderInstruction::SellShort,
+            "AAPL",
+            1,
+        ));
+        assert!(short_mkt.bracket(d("0"), d("10")).is_err());
+
+        // Long STOP_LIMIT with stop=150, limit=155 => exits must straddle [150, 155].
+        let sl_long = OrderRequest::stop_limit(
+            OrderRequestLeg::equity(OrderInstruction::Buy, "AAPL", 1),
+            d("150"),
+            d("155"),
+        );
+        assert!(sl_long.clone().bracket(d("160"), d("151")).is_err());
+        assert!(sl_long.clone().bracket(d("154"), d("145")).is_err());
+        assert!(sl_long.clone().bracket(d("155"), d("145")).is_err());
+        assert!(sl_long.clone().bracket(d("160"), d("150")).is_err());
+        sl_long.bracket(d("160"), d("149")).unwrap();
+
+        // Short STOP_LIMIT with stop=150, limit=145 => exits must straddle [145, 150].
+        let sl_short = OrderRequest::stop_limit(
+            OrderRequestLeg::equity(OrderInstruction::SellShort, "AAPL", 1),
+            d("150"),
+            d("145"),
+        );
+        assert!(sl_short.clone().bracket(d("146"), d("155")).is_err());
+        assert!(sl_short.clone().bracket(d("140"), d("149")).is_err());
+        sl_short.bracket(d("144"), d("151")).unwrap();
     }
 }

@@ -661,3 +661,183 @@ fn wave2b_order_conversion_validation_and_defaults() {
     spread.quantity = Some(d("2"));
     spread.validate().unwrap();
 }
+
+#[test]
+fn tags_symbols_position_effects_and_leg_sets_enforce_strict_safety() {
+    use rustyschwab_types::trading::{ComplexOrderStrategyType, PositionEffect};
+
+    let order = || OrderRequest::limit(buy(1), d("10"));
+    for blank in ["", " ", "   ", "\t"] {
+        let err = order().with_tag(blank).validate().unwrap_err();
+        assert_eq!(err.kind(), ValidationErrorKind::Structure);
+        assert_eq!(err.field(), Some("tag"));
+    }
+    for bidi in [
+        '\u{00AD}', '\u{061C}', '\u{200B}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2060}',
+        '\u{2066}', '\u{2069}', '\u{206F}', '\u{FEFF}',
+    ] {
+        let tag = format!("ok{bidi}tag");
+        let err = order().with_tag(tag).validate().unwrap_err();
+        assert_eq!(err.field(), Some("tag"), "U+{:04X}", bidi as u32);
+        let sym = format!("AA{bidi}PL");
+        let err = OrderRequest::limit(
+            OrderRequestLeg::equity(OrderInstruction::Buy, sym, 1),
+            d("10"),
+        )
+        .validate()
+        .unwrap_err();
+        assert_eq!(err.kind(), ValidationErrorKind::Symbol);
+        assert_eq!(
+            err.field(),
+            Some("orderLegCollection[0].instrument.symbol"),
+            "U+{:04X}",
+            bidi as u32
+        );
+    }
+
+    // Non-option symbol length cap and internal whitespace.
+    OrderRequest::limit(
+        OrderRequestLeg::equity(OrderInstruction::Buy, "A".repeat(64), 1),
+        d("10"),
+    )
+    .validate()
+    .unwrap();
+    for bad_sym in ["A".repeat(65), "AA PL".into(), "AA\tPL".into()] {
+        let err = OrderRequest::limit(
+            OrderRequestLeg::equity(OrderInstruction::Buy, bad_sym, 1),
+            d("10"),
+        )
+        .validate()
+        .unwrap_err();
+        assert_eq!(err.kind(), ValidationErrorKind::Symbol);
+    }
+
+    // Contradictory instruction vs positionEffect.
+    for inst in [
+        OrderInstruction::BuyToOpen,
+        OrderInstruction::SellToOpen,
+        OrderInstruction::SellShort,
+        OrderInstruction::SellShortExempt,
+    ] {
+        let leg = match inst {
+            OrderInstruction::BuyToOpen | OrderInstruction::SellToOpen => {
+                OrderRequestLeg::option(inst, "AAPL  240517P00190000", 1)
+            }
+            _ => OrderRequestLeg::equity(inst, "AAPL", 1),
+        }
+        .with_position_effect(PositionEffect::Closing);
+        let err = leg.validate().unwrap_err();
+        assert_eq!(err.kind(), ValidationErrorKind::Structure, "{inst:?}");
+        assert_eq!(err.field(), Some("positionEffect"));
+    }
+    for inst in [
+        OrderInstruction::BuyToClose,
+        OrderInstruction::SellToClose,
+        OrderInstruction::BuyToCover,
+    ] {
+        let leg = match inst {
+            OrderInstruction::BuyToClose | OrderInstruction::SellToClose => {
+                OrderRequestLeg::option(inst, "AAPL  240517P00190000", 1)
+            }
+            _ => OrderRequestLeg::equity(inst, "AAPL", 1),
+        }
+        .with_position_effect(PositionEffect::Opening);
+        let err = leg.validate().unwrap_err();
+        assert_eq!(err.kind(), ValidationErrorKind::Structure, "{inst:?}");
+        assert_eq!(err.field(), Some("positionEffect"));
+    }
+
+    // Opposing instructions on the exact same symbol within one order.
+    let opposing_eq = OrderRequest::market(buy(1));
+    let mut opposing_eq = opposing_eq;
+    opposing_eq
+        .order_leg_collection
+        .push(OrderRequestLeg::equity(OrderInstruction::Sell, "AAPL", 1));
+    let err = opposing_eq.validate().unwrap_err();
+    assert_eq!(err.kind(), ValidationErrorKind::Structure);
+    assert_eq!(err.field(), Some("orderLegCollection[1]"));
+
+    let opposing_opt = OrderRequest::net_debit(
+        vec![
+            OrderRequestLeg::option(OrderInstruction::BuyToOpen, "AAPL  240517C00150000", 1),
+            OrderRequestLeg::option(OrderInstruction::SellToClose, "AAPL  240517C00150000", 1),
+        ],
+        d("1.00"),
+    );
+    let err = opposing_opt.validate().unwrap_err();
+    assert_eq!(err.kind(), ValidationErrorKind::Structure);
+    assert_eq!(err.field(), Some("orderLegCollection[1]"));
+
+    // Pure option complex strategies require OPTION on every leg.
+    for strategy in [
+        ComplexOrderStrategyType::Vertical,
+        ComplexOrderStrategyType::BackRatio,
+        ComplexOrderStrategyType::Calendar,
+        ComplexOrderStrategyType::Diagonal,
+        ComplexOrderStrategyType::Straddle,
+        ComplexOrderStrategyType::Strangle,
+        ComplexOrderStrategyType::Butterfly,
+        ComplexOrderStrategyType::Condor,
+        ComplexOrderStrategyType::IronCondor,
+        ComplexOrderStrategyType::DoubleDiagonal,
+        ComplexOrderStrategyType::UnbalancedButterfly,
+        ComplexOrderStrategyType::UnbalancedCondor,
+        ComplexOrderStrategyType::UnbalancedIronCondor,
+        ComplexOrderStrategyType::UnbalancedVerticalRoll,
+    ] {
+        let legs = match strategy {
+            ComplexOrderStrategyType::Butterfly | ComplexOrderStrategyType::UnbalancedButterfly => {
+                vec![
+                    OrderRequestLeg::equity(OrderInstruction::Buy, "AAPL", 1),
+                    OrderRequestLeg::option(
+                        OrderInstruction::SellToOpen,
+                        "AAPL  240517C00150000",
+                        2,
+                    ),
+                    OrderRequestLeg::option(
+                        OrderInstruction::BuyToOpen,
+                        "AAPL  240517C00160000",
+                        1,
+                    ),
+                ]
+            }
+            ComplexOrderStrategyType::Condor
+            | ComplexOrderStrategyType::IronCondor
+            | ComplexOrderStrategyType::DoubleDiagonal
+            | ComplexOrderStrategyType::UnbalancedCondor
+            | ComplexOrderStrategyType::UnbalancedIronCondor
+            | ComplexOrderStrategyType::UnbalancedVerticalRoll => vec![
+                OrderRequestLeg::equity(OrderInstruction::Buy, "AAPL", 1),
+                OrderRequestLeg::option(OrderInstruction::SellToOpen, "AAPL  240517C00150000", 1),
+                OrderRequestLeg::option(OrderInstruction::SellToOpen, "AAPL  240517P00140000", 1),
+                OrderRequestLeg::option(OrderInstruction::BuyToOpen, "AAPL  240517P00130000", 1),
+            ],
+            _ => vec![
+                OrderRequestLeg::equity(OrderInstruction::Buy, "AAPL", 1),
+                OrderRequestLeg::option(OrderInstruction::SellToOpen, "AAPL  240517C00150000", 1),
+            ],
+        };
+        let err = OrderRequest::net_debit(legs, d("1.00"))
+            .with_complex_strategy(strategy)
+            .validate()
+            .unwrap_err();
+        assert_eq!(err.kind(), ValidationErrorKind::Structure, "{strategy:?}");
+        assert_eq!(
+            err.field(),
+            Some("orderLegCollection[0].instrument.assetType"),
+            "{strategy:?}"
+        );
+    }
+
+    // Covered still allows an equity leg paired with an option leg.
+    OrderRequest::net_credit(
+        vec![
+            OrderRequestLeg::equity(OrderInstruction::Buy, "AAPL", 100),
+            OrderRequestLeg::option(OrderInstruction::SellToOpen, "AAPL  240517C00150000", 1),
+        ],
+        d("100.00"),
+    )
+    .with_complex_strategy(ComplexOrderStrategyType::Covered)
+    .validate()
+    .unwrap();
+}

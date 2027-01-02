@@ -369,7 +369,9 @@ impl InstrumentSpec {
                 right: None,
                 strike: None,
             } => {
-                let parsed: OptionSymbol = symbol.parse()?;
+                let parsed: OptionSymbol = symbol
+                    .parse()
+                    .map_err(|e: ValidationError| e.within("symbol"))?;
                 Ok(OrderRequestInstrument::option(parsed))
             }
             Self::Option {
@@ -393,7 +395,11 @@ impl InstrumentSpec {
 
 impl LegSpec {
     fn build(self) -> Result<OrderRequestLeg, ValidationError> {
-        let leg = OrderRequestLeg::new(self.instruction, self.instrument.build()?, self.quantity);
+        let instrument = self
+            .instrument
+            .build()
+            .map_err(|e| e.within("instrument"))?;
+        let leg = OrderRequestLeg::new(self.instruction, instrument, self.quantity);
         Ok(match self.position_effect {
             Some(effect) => leg.with_position_effect(effect),
             None => leg,
@@ -401,8 +407,16 @@ impl LegSpec {
     }
 }
 
+fn build_leg(leg: LegSpec, index: usize) -> Result<OrderRequestLeg, ValidationError> {
+    leg.build()
+        .map_err(|e| e.within(&format!("orderLegCollection[{index}]")))
+}
+
 fn build_legs(legs: Vec<LegSpec>) -> Result<Vec<OrderRequestLeg>, ValidationError> {
-    legs.into_iter().map(LegSpec::build).collect()
+    legs.into_iter()
+        .enumerate()
+        .map(|(i, leg)| build_leg(leg, i))
+        .collect()
 }
 
 impl OrderSpec {
@@ -417,31 +431,37 @@ impl OrderSpec {
 
     fn expand(self) -> Result<OrderRequest, ValidationError> {
         Ok(match self {
-            Self::Market { leg, settings } => settings.apply(OrderRequest::market(leg.build()?)),
+            Self::Market { leg, settings } => {
+                settings.apply(OrderRequest::market(build_leg(leg, 0)?))
+            }
             Self::Limit {
                 leg,
                 price,
                 settings,
-            } => settings.apply(OrderRequest::limit(leg.build()?, price)),
+            } => settings.apply(OrderRequest::limit(build_leg(leg, 0)?, price)),
             Self::MarketOnClose { leg, settings } => {
-                settings.apply(OrderRequest::market_on_close(leg.build()?))
+                settings.apply(OrderRequest::market_on_close(build_leg(leg, 0)?))
             }
             Self::LimitOnClose {
                 leg,
                 price,
                 settings,
-            } => settings.apply(OrderRequest::limit_on_close(leg.build()?, price)),
+            } => settings.apply(OrderRequest::limit_on_close(build_leg(leg, 0)?, price)),
             Self::Stop {
                 leg,
                 stop_price,
                 settings,
-            } => settings.apply(OrderRequest::stop(leg.build()?, stop_price)),
+            } => settings.apply(OrderRequest::stop(build_leg(leg, 0)?, stop_price)),
             Self::StopLimit {
                 leg,
                 stop_price,
                 price,
                 settings,
-            } => settings.apply(OrderRequest::stop_limit(leg.build()?, stop_price, price)),
+            } => settings.apply(OrderRequest::stop_limit(
+                build_leg(leg, 0)?,
+                stop_price,
+                price,
+            )),
             Self::TrailingStop {
                 leg,
                 basis,
@@ -449,7 +469,7 @@ impl OrderSpec {
                 offset,
                 settings,
             } => settings.apply(OrderRequest::trailing_stop(
-                leg.build()?,
+                build_leg(leg, 0)?,
                 basis,
                 link,
                 offset,
@@ -467,10 +487,22 @@ impl OrderSpec {
             Self::NetZero { legs, settings } => {
                 settings.apply(OrderRequest::net_zero(build_legs(legs)?))
             }
-            Self::Oco { first, second } => {
-                OrderRequest::one_cancels_other(first.expand()?, second.expand()?)
-            }
+            Self::Oco { first, second } => OrderRequest::one_cancels_other(
+                first
+                    .expand()
+                    .map_err(|e| e.within("childOrderStrategies[0]"))?,
+                second
+                    .expand()
+                    .map_err(|e| e.within("childOrderStrategies[1]"))?,
+            ),
             Self::Trigger { entry, children } => {
+                if matches!(*entry, Self::Oco { .. }) {
+                    return Err(ValidationError::new(
+                        K::Structure,
+                        Some("orderStrategyType"),
+                        "An OCO order cannot be the entry of a TRIGGER",
+                    ));
+                }
                 if children.is_empty() {
                     return Err(ValidationError::new(
                         K::Missing,
@@ -478,11 +510,15 @@ impl OrderSpec {
                         "A trigger needs at least one child order",
                     ));
                 }
-                children
-                    .into_iter()
-                    .try_fold(entry.expand()?, |order, child| {
-                        Ok::<_, ValidationError>(order.triggers(child.expand()?))
-                    })?
+                children.into_iter().enumerate().try_fold(
+                    entry.expand()?,
+                    |order, (j, child)| {
+                        let expanded = child
+                            .expand()
+                            .map_err(|e| e.within(&format!("childOrderStrategies[{j}]")))?;
+                        Ok::<_, ValidationError>(order.triggers(expanded))
+                    },
+                )?
             }
             Self::Bracket {
                 entry,
@@ -741,5 +777,54 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn expand_attaches_paths_and_rejects_oco_trigger_entry() {
+        let bad_opt = json!({"instruction": "BUY_TO_OPEN", "quantity": "1",
+            "instrument": {"asset_type": "OPTION", "symbol": "BAD"}});
+        let good_opt = json!({"instruction": "SELL_TO_OPEN", "quantity": "1",
+            "instrument": {"asset_type": "OPTION", "symbol": "AAPL  240517P00190000"}});
+        let spec: OrderSpec = serde_json::from_value(json!({
+            "kind": "net_debit",
+            "price": "1.00",
+            "legs": [good_opt, bad_opt]
+        }))
+        .unwrap();
+        let err = spec.build().unwrap_err();
+        assert_eq!(err.kind(), K::Symbol);
+        assert_eq!(err.field(), Some("orderLegCollection[1].instrument.symbol"));
+
+        let eq = json!({"instruction": "BUY", "quantity": "1",
+            "instrument": {"asset_type": "EQUITY", "symbol": "AAPL"}});
+        let nested: OrderSpec = serde_json::from_value(json!({
+            "kind": "trigger",
+            "entry": {"kind": "market", "leg": eq},
+            "children": [
+                {"kind": "market", "leg": eq},
+                {"kind": "market", "leg": bad_opt}
+            ]
+        }))
+        .unwrap();
+        let err = nested.build().unwrap_err();
+        assert_eq!(err.kind(), K::Symbol);
+        assert_eq!(
+            err.field(),
+            Some("childOrderStrategies[1].orderLegCollection[0].instrument.symbol")
+        );
+
+        let oco_entry: OrderSpec = serde_json::from_value(json!({
+            "kind": "trigger",
+            "entry": {
+                "kind": "oco",
+                "first": {"kind": "limit", "leg": eq, "price": "10"},
+                "second": {"kind": "limit", "leg": eq, "price": "11"}
+            },
+            "children": [{"kind": "market", "leg": eq}]
+        }))
+        .unwrap();
+        let err = oco_entry.build().unwrap_err();
+        assert_eq!(err.kind(), K::Structure);
+        assert_eq!(err.field(), Some("orderStrategyType"));
     }
 }
